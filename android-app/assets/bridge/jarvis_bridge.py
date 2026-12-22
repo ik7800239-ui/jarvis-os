@@ -1,0 +1,1631 @@
+#!/usr/bin/env python3
+"""JarvisOS Standalone Zero-Dependency Termux / Linux Bridge Server.
+
+Runs inside Termux (`com.termux`) or AntiGem Linux userland on 127.0.0.1:18765
+(auto-fallback 18765..18769) so it never collides with port 8765.
+To give JarvisOS APK full Python, Git, Node, pkg/apt, `agy` CLI, file tools,
+and live interactive PTY terminal streaming over localhost HTTP.
+"""
+
+from __future__ import annotations
+
+import collections
+import datetime
+import fcntl
+import fnmatch
+import http.server
+import html
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import socketserver
+import sqlite3
+import struct
+import subprocess
+import termios
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+def _find_bin(name: str) -> str:
+    extra = [
+        str(Path.home() / ".local" / "bin" / name),
+        f"/data/data/com.termux/files/usr/bin/{name}",
+        f"/data/user/0/ai.antigem/files/usr/bin/{name}",
+    ]
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in extra:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+class PtySession:
+    def __init__(self, sid: str, shell: str, cwd: str, rows: int, cols: int) -> None:
+        self.id = sid
+        self.cwd = cwd
+        self.buf: collections.deque[str] = collections.deque(maxlen=400)
+        self.lock = threading.Lock()
+        self.done = False
+        self.exit_code = -1
+
+        master, slave = pty.openpty()
+        self.master_fd = master
+        self.resize(rows, cols)
+
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        local_bin = str(Path.home() / ".local" / "bin")
+        if local_bin not in env.get("PATH", ""):
+            env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+
+        def _child_setup() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        self.proc = subprocess.Popen(
+            [shell, "-i"],
+            cwd=cwd,
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            preexec_fn=_child_setup,
+            close_fds=True,
+        )
+        os.close(slave)
+        threading.Thread(target=self._reader_loop, daemon=True).start()
+
+    def _reader_loop(self) -> None:
+        try:
+            while True:
+                rlist, _, _ = select.select([self.master_fd], [], [], 0.25)
+                if rlist:
+                    try:
+                        data = os.read(self.master_fd, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    text = data.decode("utf-8", errors="replace")
+                    with self.lock:
+                        self.buf.append(text)
+                if self.proc.poll() is not None:
+                    # drain any remaining bytes briefly
+                    while True:
+                        r2, _, _ = select.select([self.master_fd], [], [], 0.05)
+                        if not r2:
+                            break
+                        try:
+                            d2 = os.read(self.master_fd, 4096)
+                        except OSError:
+                            break
+                        if not d2:
+                            break
+                        with self.lock:
+                            self.buf.append(d2.decode("utf-8", errors="replace"))
+                    break
+        finally:
+            self.exit_code = self.proc.poll() if self.proc.poll() is not None else -1
+            self.done = True
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+            self.master_fd = -1
+
+    def write(self, text: str) -> None:
+        if self.master_fd >= 0 and text:
+            os.write(self.master_fd, text.encode("utf-8"))
+
+    def drain(self) -> str:
+        with self.lock:
+            out = "".join(self.buf)
+            self.buf.clear()
+            return out
+
+    def resize(self, rows: int, cols: int) -> None:
+        if self.master_fd >= 0:
+            ws = struct.pack("HHHH", max(8, rows), max(20, cols), 0, 0)
+            try:
+                fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, ws)
+            except OSError:
+                pass
+
+    def kill(self) -> None:
+        try:
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        try:
+            self.proc.wait(timeout=1.5)
+        except Exception:
+            pass
+        self.done = True
+
+
+class BridgeState:
+    def __init__(self) -> None:
+        self.cwd = str(Path.home())
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.pty_sessions: dict[str, PtySession] = {}
+        self.lock = threading.Lock()
+
+    def resolve_path(self, raw: str, req_cwd: str = "") -> Path:
+        base = Path(os.path.expanduser(req_cwd or self.cwd or str(Path.home())))
+        s = (raw or "").strip()
+        if not s or s == "~":
+            return base
+        p = Path(os.path.expanduser(s))
+        return p if p.is_absolute() else (base / p)
+
+
+STATE = BridgeState()
+
+
+def run_shell_command(cmd: str, req_cwd: str = "", timeout_sec: int = 45, background: bool = False) -> dict[str, Any]:
+    work_dir = STATE.resolve_path(req_cwd)
+    if not work_dir.is_dir():
+        work_dir = Path.home()
+    shell = _find_bin("bash") or _find_bin("sh") or "/system/bin/sh"
+
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+
+    if background:
+        tid = "task-" + uuid.uuid4().hex[:8]
+        proc = subprocess.Popen(
+            [shell, "-lc", cmd],
+            cwd=str(work_dir),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        rec: dict[str, Any] = {
+            "id": tid,
+            "command": cmd,
+            "cwd": str(work_dir),
+            "proc": proc,
+            "logs": collections.deque(maxlen=400),
+            "done": False,
+            "exit_code": -1,
+        }
+        STATE.tasks[tid] = rec
+
+        def _watch() -> None:
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    rec["logs"].append(ln.rstrip("\n"))
+                rec["exit_code"] = proc.wait()
+            finally:
+                rec["done"] = True
+
+        threading.Thread(target=_watch, daemon=True).start()
+        return {"ok": True, "background": True, "task_id": tid, "cwd": str(work_dir), "output": f"Started background task {tid}"}
+
+    marker = "__JARVIS_CWD__="
+    wrapped = f"{cmd}\n__JRC=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__JRC"
+    try:
+        proc = subprocess.run(
+            [shell, "-lc", wrapped],
+            cwd=str(work_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(2, min(180, timeout_sec)),
+        )
+        combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        lines = []
+        new_cwd = str(work_dir)
+        for ln in combined.splitlines():
+            if ln.startswith(marker):
+                cand = ln[len(marker):].strip()
+                if cand and os.path.isdir(cand):
+                    new_cwd = cand
+                    STATE.cwd = new_cwd
+            else:
+                lines.append(ln)
+        return {
+            "ok": proc.returncode == 0,
+            "command": cmd,
+            "exit_code": proc.returncode,
+            "cwd": new_cwd,
+            "output": "\n".join(lines).strip(),
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "command": cmd,
+            "exit_code": -1,
+            "timed_out": True,
+            "cwd": str(work_dir),
+            "output": ((exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + f"\n[Timed out after {timeout_sec}s]",
+        }
+
+
+def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    req_cwd = str(args.get("cwd") or "")
+    if tool == "read_file":
+        p = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        s = max(1, int(args.get("start_line") or 1))
+        e = min(len(lines), int(args.get("end_line") or (s + 240)))
+        chunk = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s, e + 1))
+        return {"ok": True, "path": str(p), "total_lines": len(lines), "content": chunk[:24000]}
+
+    if tool == "write_file":
+        p = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        content = str(args.get("content", ""))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return {"ok": True, "written": str(p), "bytes": len(content.encode("utf-8"))}
+
+    if tool == "edit_file":
+        p = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        target = str(args.get("target", ""))
+        if target not in raw:
+            return {"ok": False, "error": f"Target text not found in {p}"}
+        p.write_text(raw.replace(target, str(args.get("replacement", "")), 1), encoding="utf-8")
+        return {"ok": True, "edited": str(p)}
+
+    if tool == "multi_edit":
+        p = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}"}
+        edits = args.get("edits") or []
+        if not isinstance(edits, list) or not edits:
+            return {"ok": False, "error": "edits must be a non-empty list"}
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        upd = raw
+        for idx, ed in enumerate(edits):
+            t = str(ed.get("target", "")) if isinstance(ed, dict) else ""
+            r = str(ed.get("replacement", "")) if isinstance(ed, dict) else ""
+            if not t or t not in upd:
+                return {"ok": False, "error": f"Edit #{idx} target not found in {p}"}
+            upd = upd.replace(t, r, 1)
+        p.write_text(upd, encoding="utf-8")
+        return {"ok": True, "edited": str(p), "edits_applied": len(edits), "bytes": len(upd.encode("utf-8"))}
+
+    if tool == "find_files":
+        root = STATE.resolve_path(str(args.get("root", "")), req_cwd)
+        if not root.exists():
+            return {"ok": False, "error": f"Path not found: {root}"}
+        skip = {".git", "node_modules", "__pycache__", "build", ".gradle", "dist", ".venv"}
+        exts = {("." + e.strip().lstrip(".").lower()) for e in str(args.get("ext", "")).split(",") if e.strip()}
+        pat = str(args.get("pattern", "")).strip().lower()
+        cap = max(1, min(300, int(args.get("max_results") or 80)))
+        hits = []
+        if root.is_file():
+            st = root.stat()
+            hits.append((st.st_mtime, {"path": str(root), "size": st.st_size, "mtime": round(st.st_mtime, 1)}))
+        else:
+            for p in root.rglob("*"):
+                if any(part in skip for part in p.parts) or not p.is_file():
+                    continue
+                if exts and p.suffix.lower() not in exts:
+                    continue
+                rel = str(p.relative_to(root))
+                if pat:
+                    if ("*" in pat or "?" in pat):
+                        if not (fnmatch.fnmatch(p.name.lower(), pat) or fnmatch.fnmatch(rel.lower(), pat)):
+                            continue
+                    elif pat not in rel.lower():
+                        continue
+                try:
+                    st = p.stat()
+                    hits.append((st.st_mtime, {"path": str(p), "rel": rel, "size": st.st_size, "mtime": round(st.st_mtime, 1)}))
+                except Exception:
+                    continue
+        hits.sort(key=lambda x: x[0], reverse=True)
+        return {"ok": True, "root": str(root), "count": min(len(hits), cap), "files": [x[1] for x in hits[:cap]]}
+
+    if tool == "code_symbols":
+        tgt = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not tgt.exists():
+            return {"ok": False, "error": f"Path not found: {tgt}"}
+        skip = {".git", "node_modules", "__pycache__", "build", ".gradle", "dist", ".venv"}
+        exts = {".py", ".java", ".kt", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".c", ".cpp", ".h", ".html", ".sh"}
+        rxs = [
+            re.compile(r"^\s*(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+            re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"),
+            re.compile(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"),
+            re.compile(r"^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|override|suspend)\s+)+(?:class|interface|enum|object|fun|[A-Za-z0-9_<>\[\],.?]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+        ]
+        q = str(args.get("query", "")).strip().lower()
+        files = [tgt] if tgt.is_file() else [p for p in sorted(tgt.rglob("*")) if p.is_file() and p.suffix.lower() in exts and not any(k in skip for k in p.parts)][:150]
+        syms = []
+        for f in files:
+            for idx, ln in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                s = ln.strip()
+                if not s or s.startswith(("//", "#", "/*", "*")):
+                    continue
+                if any(rx.match(ln) for rx in rxs):
+                    sig = re.sub(r"\s+", " ", s)[:110]
+                    if not q or q in sig.lower() or q in str(f).lower():
+                        syms.append(f"{f}:{idx} | {sig}")
+                        if len(syms) >= 120:
+                            return {"ok": True, "target": str(tgt), "count": len(syms), "symbols": syms}
+        return {"ok": True, "target": str(tgt), "count": len(syms), "symbols": syms}
+
+    if tool == "git_tool":
+        rp = str(STATE.resolve_path(str(args.get("repo_path", "")), req_cwd))
+        op = str(args.get("op", "status")).strip().lower()
+        extra = str(args.get("args", "")).strip()
+        qrp = shlex.quote(rp)
+        cmds = {
+            "status": f"git -C {qrp} status -sb",
+            "diff": f"git -C {qrp} diff --stat && git -C {qrp} diff {extra}".strip(),
+            "log": f"git -C {qrp} log --oneline -n 20 {extra}".strip(),
+            "branch": f"git -C {qrp} branch -vv {extra}".strip(),
+            "checkout": f"git -C {qrp} checkout {extra}".strip(),
+            "stash": f"git -C {qrp} stash {extra}".strip(),
+            "pull": f"git -C {qrp} pull --ff-only",
+            "commit": f"git -C {qrp} add -A && git -C {qrp} commit -m {shlex.quote(str(args.get('message') or 'Update via JarvisOS'))}",
+        }
+        if op not in cmds:
+            return {"ok": False, "error": f"Unsupported git op: {op}"}
+        res = run_shell_command(cmds[op], req_cwd=rp, timeout_sec=60)
+        return {"op": op, **res}
+
+    if tool == "project_check":
+        proj = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not proj.is_dir():
+            proj = proj.parent
+        explicit = str(args.get("cmd", "")).strip()
+        stack = "custom"
+        cmd = explicit
+        if not cmd:
+            if (proj / "core" / "tests").is_dir() and (proj / "core" / "jarvis_os_core").is_dir():
+                stack, cmd = "python_jarvis_core", "PYTHONPATH=core python3 -m unittest discover -s core/tests -v"
+            elif (proj / "package.json").is_file():
+                pm = "npm" if (proj / "package-lock.json").is_file() else "pnpm"
+                stack, cmd = f"node_{pm}", f"{pm} test"
+            elif (proj / "Cargo.toml").is_file():
+                stack, cmd = "rust_cargo", "cargo check --message-format=short"
+            elif (proj / "go.mod").is_file():
+                stack, cmd = "golang", "go test ./..."
+            elif (proj / "android-app" / "build.py").is_file():
+                stack, cmd = "android_apk", "python3 android-app/build.py"
+            else:
+                stack, cmd = "python_compileall", "python3 -m compileall -q ."
+        res = run_shell_command(cmd, req_cwd=str(proj), timeout_sec=120)
+        return {"detected_stack": stack, **res}
+
+    if tool == "list_files":
+        d = STATE.resolve_path(str(args.get("path", "")), req_cwd)
+        if not d.is_dir():
+            return {"ok": False, "error": f"Not a directory: {d}"}
+        children = sorted(d.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:150]
+        entries = [
+            {"name": c.name, "path": str(c), "isDir": c.is_dir(), "size": c.stat().st_size if c.is_file() else 0}
+            for c in children
+        ]
+        return {"ok": True, "cwd": str(d), "entries": entries}
+
+    if tool == "grep_search":
+        root = STATE.resolve_path(str(args.get("root", "")), req_cwd)
+        pat = str(args.get("pattern", ""))
+        if not root.exists() or not pat:
+            return {"ok": False, "error": f"Invalid root or pattern: {root}"}
+        rx = re.compile(pat)
+        matches = []
+        for p in root.rglob("*"):
+            if not p.is_file() or any(part in (".git", "node_modules", "__pycache__", "build") for part in p.parts):
+                continue
+            try:
+                for idx, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if rx.search(line):
+                        matches.append(f"{p}:{idx}: {line.strip()[:160]}")
+                        if len(matches) >= 60:
+                            return {"ok": True, "matches": matches}
+            except Exception:
+                continue
+        return {"ok": True, "matches": matches}
+
+    if tool == "run_command":
+        return run_shell_command(
+            cmd=str(args.get("command", "")),
+            req_cwd=req_cwd,
+            timeout_sec=int(args.get("timeout_sec") or 45),
+            background=bool(args.get("background", False)),
+        )
+
+    if tool == "manage_task":
+        act = str(args.get("action", "list"))
+        tid = str(args.get("task_id", ""))
+        if act == "list":
+            arr = [
+                {"id": k, "command": v["command"], "cwd": v["cwd"], "done": v["done"], "exit_code": v["exit_code"]}
+                for k, v in STATE.tasks.items()
+            ]
+            return {"ok": True, "tasks": arr}
+        rec = STATE.tasks.get(tid)
+        if not rec:
+            return {"ok": False, "error": f"Unknown task: {tid}"}
+        if act in ("status", "logs"):
+            return {"ok": True, "id": tid, "done": rec["done"], "exit_code": rec["exit_code"], "output": "\n".join(rec["logs"])}
+        if act == "kill":
+            rec["proc"].kill()
+            rec["done"] = True
+            return {"ok": True, "killed": tid}
+        if act == "send_input" and rec["proc"].stdin:
+            rec["proc"].stdin.write(str(args.get("input", "")) + "\n")
+            rec["proc"].stdin.flush()
+            return {"ok": True}
+
+    return {"ok": False, "error": f"Unsupported bridge tool: {tool}"}
+
+
+class AgyBridgeHandler:
+    QUOTA_RE = re.compile(
+        r"^(?P<group>.+?)(?:\t+|\s{2,})(?P<window>(?:Weekly|Five Hour|5h|7d|Daily).*?Limit\s*Remaining)(?:\t+|\s{2,})(?P<pct>\d+(?:\.\d+)?)%(?:\t+|\s{2,})(?P<reset>.+)$",
+        re.IGNORECASE,
+    )
+    ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
+    DEFAULT_MODELS: list[dict[str, str]] = [
+        {"id": "gemini-4-hydrogen-xhigh", "name": "Gemini Hydrogen (XHigh)", "effort": "xhigh", "family": "hydrogen"},
+        {"id": "gemini-4-hydrogen-high", "name": "Gemini Hydrogen (High)", "effort": "high", "family": "hydrogen"},
+        {"id": "gemini-4-hydrogen-medium", "name": "Gemini Hydrogen (Medium)", "effort": "medium", "family": "hydrogen"},
+        {"id": "gemini-4-hydrogen-low", "name": "Gemini Hydrogen (Low)", "effort": "low", "family": "hydrogen"},
+        {"id": "gemini-helium-xhigh", "name": "Gemini Helium (XHigh)", "effort": "xhigh", "family": "helium"},
+        {"id": "gemini-helium-high", "name": "Gemini Helium (High)", "effort": "high", "family": "helium"},
+        {"id": "gemini-helium-medium", "name": "Gemini Helium (Medium)", "effort": "medium", "family": "helium"},
+        {"id": "gemini-helium-low", "name": "Gemini Helium (Low)", "effort": "low", "family": "helium"},
+    ]
+
+    def __init__(self) -> None:
+        self.home = Path.home()
+        self.profiles_dir = self.home / ".jarvis-agy-profiles"
+        self.accounts_file = self.profiles_dir / "accounts.json"
+        self.token_file = self.home / ".gemini" / "jetski-standalone-oauth-token"
+        self.antigem_accts_dir = self.home / ".gemini" / "antigem-accounts"
+        self.lock = threading.Lock()
+        self._cache: dict[str, Any] = {"fetched_at": 0.0, "email": "", "version": "", "models": [], "usage": {}}
+        self._refreshing: bool = False
+        self._login_proc: Any = None
+        self._login_tmp: str = ""
+        self._login_state: dict[str, Any] = {"pending": False, "done": False, "ok": False, "error": "", "email": ""}
+        self._jobs: dict[str, dict[str, Any]] = {}
+        try:
+            cf = self.profiles_dir / "status_cache.json"
+            if cf.is_file():
+                d = json.loads(cf.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    self._cache.update(d)
+        except Exception:
+            pass
+
+    def _candidate_token_files(self) -> list[Path]:
+        cli_dir = self.token_file.parent / "antigravity-cli"
+        return [
+            cli_dir / "antigravity-oauth-token-unified",
+            cli_dir / "antigravity-oauth-token",
+            self.token_file,
+        ]
+
+    def _read_tok(self) -> dict[str, Any]:
+        for tf in self._candidate_token_files():
+            try:
+                if tf.is_file() and tf.stat().st_size > 2:
+                    d = json.loads(tf.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict) and d:
+                        return d
+            except Exception:
+                continue
+        return {}
+
+    def active_email(self) -> str:
+        for tf in self._candidate_token_files():
+            try:
+                if not tf.is_file() or tf.stat().st_size <= 2:
+                    continue
+                d = json.loads(tf.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    em = str(d.get("id_token_email") or d.get("email") or d.get("account_email") or "").strip()
+                    if em:
+                        return em
+            except Exception:
+                continue
+        return str(self._cache.get("email") or "").strip()
+
+    def is_signed_in(self) -> bool:
+        for tf in self._candidate_token_files():
+            try:
+                if not tf.is_file() or tf.stat().st_size <= 2:
+                    continue
+                t = json.loads(tf.read_text(encoding="utf-8", errors="ignore"))
+                if not isinstance(t, dict):
+                    continue
+                inner = t.get("token") if isinstance(t.get("token"), dict) else {}
+                if inner.get("refresh_token") or inner.get("access_token") or t.get("id_token_email") or t.get("email"):
+                    return True
+            except Exception:
+                continue
+        u = self._cache.get("usage") if isinstance(self._cache.get("usage"), dict) else {}
+        return bool(u.get("quotas") or u.get("five_hour_left") is not None)
+
+    def active_tier(self) -> str:
+        tok = self._read_tok()
+        tier = str(tok.get("tier_display_name") or tok.get("tier") or "").strip()
+        if tier:
+            return tier
+        return "Google AI Pro" if self.active_email() else ""
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        cur = self.active_email().lower()
+        merged: dict[str, dict[str, Any]] = {}
+        try:
+            if self.accounts_file.is_file():
+                st = json.loads(self.accounts_file.read_text(encoding="utf-8"))
+                for a in st.get("accounts", []):
+                    em = str(a.get("email") or "").strip()
+                    if em:
+                        merged[em.lower()] = {**a, "active": em.lower() == cur and bool(cur)}
+        except Exception:
+            pass
+        if self.antigem_accts_dir.is_dir():
+            for fp in sorted(self.antigem_accts_dir.glob("*.json")):
+                try:
+                    raw = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+                    em = str(raw.get("email") or fp.stem).strip()
+                    if em and em.lower() not in merged:
+                        merged[em.lower()] = {"id": em.lower(), "email": em, "name": str(raw.get("name") or em.split("@")[0]), "source": "discovered", "active": em.lower() == cur and bool(cur)}
+                except Exception:
+                    continue
+        if cur and cur not in merged:
+            merged[cur] = {"id": cur, "email": self.active_email(), "name": self.active_email().split("@")[0], "source": "active_token", "active": True}
+        return sorted(merged.values(), key=lambda x: (not x.get("active"), x.get("email", "")))
+
+    def snapshot_account(self, label: str = "") -> dict[str, Any]:
+        tok = self._read_tok()
+        if not tok:
+            return {"ok": False, "error": "No active Antigravity token to snapshot"}
+        em = (label or self.active_email() or f"account_{int(time.time())}").strip()
+        aid = re.sub(r"[^a-z0-9@._-]+", "_", em.lower())
+        pdir = self.profiles_dir / aid
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "jetski_token.json").write_text(json.dumps(tok, indent=2), encoding="utf-8")
+        try:
+            st = json.loads(self.accounts_file.read_text(encoding="utf-8")) if self.accounts_file.is_file() else {"accounts": []}
+        except Exception:
+            st = {"accounts": []}
+        if not any(str(a.get("email", "")).lower() == em.lower() for a in st["accounts"]):
+            st["accounts"].append({"id": aid, "email": em, "name": em.split("@")[0], "source": "jarvis"})
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        self.accounts_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        return {"ok": True, "email": em, "accounts": self.list_accounts()}
+
+    def switch_account(self, q: str) -> dict[str, Any]:
+        ql = (q or "").strip().lower()
+        payload = None
+        cand = self.profiles_dir / re.sub(r"[^a-z0-9@._-]+", "_", ql) / "jetski_token.json"
+        if cand.is_file():
+            payload = json.loads(cand.read_text(encoding="utf-8"))
+        elif self.antigem_accts_dir.is_dir():
+            for fp in self.antigem_accts_dir.glob("*.json"):
+                try:
+                    raw = json.loads(fp.read_text(encoding="utf-8"))
+                    if str(raw.get("email") or fp.stem).strip().lower() == ql and isinstance(raw.get("token"), dict):
+                        cur = self._read_tok()
+                        payload = dict(raw["token"])
+                        if cur.get("writer_id") and not payload.get("writer_id"):
+                            payload["writer_id"] = cur["writer_id"]
+                        break
+                except Exception:
+                    continue
+        if payload is None:
+            return {"ok": False, "error": f"Account not found: {q}"}
+        if self.is_signed_in():
+            self.snapshot_account()
+        for target_tf in self._candidate_token_files():
+            if target_tf == self.token_file or target_tf.exists():
+                target_tf.parent.mkdir(parents=True, exist_ok=True)
+                target_tf.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                try:
+                    os.chmod(target_tf, 0o600)
+                except Exception:
+                    pass
+        self._cache["fetched_at"] = 0.0
+        st = self.get_status(force_refresh=True)
+        return {"ok": True, "email": st.get("email", ""), "status": st}
+
+    def delete_account(self, q: str) -> dict[str, Any]:
+        ql = (q or "").strip().lower()
+        try:
+            st = json.loads(self.accounts_file.read_text(encoding="utf-8")) if self.accounts_file.is_file() else {"accounts": []}
+            st["accounts"] = [a for a in st.get("accounts", []) if str(a.get("email", "")).lower() != ql]
+            self.accounts_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        shutil.rmtree(self.profiles_dir / re.sub(r"[^a-z0-9@._-]+", "_", ql), ignore_errors=True)
+        return {"ok": True, "accounts": self.list_accounts()}
+
+    def _refresh_status_worker(self, agy: str, target_email: str) -> None:
+        try:
+            ver_h = [""]
+            mod_h: list[list[dict[str, str]]] = [[]]
+            use_h: list[dict[str, Any]] = [{}]
+
+            def _v() -> None:
+                try:
+                    p = subprocess.run([agy, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6)
+                    ver_h[0] = next((l for l in (p.stdout + "\n" + p.stderr).splitlines() if l.strip() and "server_zerog" not in l and "ERROR:" not in l), "").strip()
+                except Exception:
+                    pass
+
+            def _m() -> None:
+                mods: list[dict[str, str]] = []
+                try:
+                    pm = subprocess.run([agy, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=32)
+                    for l in (pm.stdout + "\n" + pm.stderr).splitlines():
+                        cl = self.ANSI_RE.sub("", l).strip()
+                        m = re.match(r"^(gemini-[a-z0-9._-]+)\s+(.+)$", cl, re.I)
+                        if m:
+                            mid = m.group(1).strip()
+                            mods.append({"id": mid, "name": m.group(2).strip(), "effort": mid.split("-")[-1]})
+                except Exception:
+                    pass
+                mod_h[0] = mods
+
+            def _u() -> None:
+                quotas: list[dict[str, Any]] = []
+                u_lines: list[str] = []
+                f_left, s_left, f_rst, s_rst = None, None, "", ""
+                try:
+                    pu = subprocess.run([agy, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=32)
+                    for l in (pu.stdout + "\n" + pu.stderr).splitlines():
+                        cl = self.ANSI_RE.sub("", l).strip()
+                        if not cl or cl.startswith(("ERROR:", "Fetching")) or "server_zerog" in cl:
+                            continue
+                        u_lines.append(cl)
+                        qm = self.QUOTA_RE.match(cl)
+                        if qm:
+                            grp, win, pct, rst = qm.group("group").strip(), qm.group("window").strip(), float(qm.group("pct")), qm.group("reset").strip()
+                            kind = "five_hour" if ("five" in win.lower() or "5h" in win.lower()) else ("seven_day" if ("week" in win.lower() or "7d" in win.lower()) else "other")
+                            quotas.append({"group": grp, "window": win, "kind": kind, "percent_left": pct, "resets_at": rst})
+                            if kind == "five_hour" and (f_left is None or grp.lower().startswith("gemini")):
+                                f_left, f_rst = pct, rst
+                            elif kind == "seven_day" and (s_left is None or grp.lower().startswith("gemini")):
+                                s_left, s_rst = pct, rst
+                except Exception:
+                    pass
+                use_h[0] = {"quotas": quotas, "five_hour_left": f_left, "five_hour_reset": f_rst, "seven_day_left": s_left, "seven_day_reset": s_rst, "usage_raw": "\n".join(u_lines)}
+
+            ts = [threading.Thread(target=fn, daemon=True) for fn in (_v, _m, _u)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(timeout=34)
+
+            with self.lock:
+                mods = mod_h[0] if mod_h[0] else list(self._cache.get("models") or self.DEFAULT_MODELS)
+                usage = use_h[0] if (use_h[0].get("quotas") or use_h[0].get("five_hour_left") is not None) else dict(self._cache.get("usage") or {})
+                self._cache = {
+                    "fetched_at": time.time(),
+                    "email": target_email,
+                    "version": ver_h[0] or self._cache.get("version", ""),
+                    "models": mods,
+                    "usage": usage,
+                }
+            try:
+                self.profiles_dir.mkdir(parents=True, exist_ok=True)
+                (self.profiles_dir / "status_cache.json").write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        finally:
+            with self.lock:
+                self._refreshing = False
+
+    def get_status(self, force_refresh: bool = False) -> dict[str, Any]:
+        agy = _find_bin("agy")
+        signed = self.is_signed_in()
+        email = self.active_email()
+        now = time.time()
+        with self.lock:
+            email_changed = bool(email and self._cache.get("email") and self._cache.get("email") != email)
+            if email_changed:
+                self._cache["fetched_at"] = 0.0
+                self._cache["usage"] = {}
+            stale = (now - float(self._cache.get("fetched_at") or 0.0) > 90.0) or not (self._cache.get("usage") or {}).get("quotas")
+            should_refresh = bool(agy and signed and (force_refresh or stale or email_changed) and not self._refreshing)
+            if should_refresh:
+                self._refreshing = True
+            refreshing = bool(self._refreshing)
+            ver = str(self._cache.get("version") or ("1.6.1" if agy else ""))
+            models = list(self._cache.get("models") or (self.DEFAULT_MODELS if (agy and signed) else []))
+            u = dict(self._cache.get("usage") or {})
+        if should_refresh and agy:
+            threading.Thread(target=self._refresh_status_worker, args=(agy, email), daemon=True).start()
+        return {
+            "ok": True,
+            "installed": bool(agy),
+            "agy_bin": agy,
+            "agy_version": ver,
+            "version": ver,
+            "connected": bool(agy and signed),
+            "refreshing": refreshing,
+            "email": email,
+            "tier": self.active_tier() if signed else "",
+            "models": models,
+            "quotas": u.get("quotas", []),
+            "five_hour_left": u.get("five_hour_left"),
+            "five_hour_reset": u.get("five_hour_reset", ""),
+            "seven_day_left": u.get("seven_day_left"),
+            "seven_day_reset": u.get("seven_day_reset", ""),
+            "usage_raw": u.get("usage_raw", ""),
+            "accounts": self.list_accounts(),
+        }
+
+    def _cleanup_login_proc(self) -> None:
+        if self._login_proc is not None:
+            try:
+                if self._login_proc.stdout:
+                    self._login_proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                if self._login_proc.stdin:
+                    self._login_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if self._login_proc.poll() is None:
+                    self._login_proc.terminate()
+            except Exception:
+                pass
+            self._login_proc = None
+        if self._login_tmp:
+            shutil.rmtree(self._login_tmp, ignore_errors=True)
+            self._login_tmp = ""
+
+    def get_login_status(self) -> dict[str, Any]:
+        with self.lock:
+            st = dict(self._login_state)
+        st["connected"] = self.is_signed_in()
+        if not st.get("email") and st["connected"]:
+            st["email"] = self.active_email()
+        return st
+
+    def start_login(self, add_account: bool = False) -> dict[str, Any]:
+        agy = _find_bin("agy")
+        if not agy:
+            return {"ok": False, "error": "agy CLI not installed"}
+        if self.is_signed_in():
+            self.snapshot_account()
+            if not add_account:
+                return {"ok": True, "already_connected": True, "email": self.active_email()}
+        self._cleanup_login_proc()
+        prev_tok = json.dumps(self._read_tok(), sort_keys=True)
+        import tempfile
+        tmp_dir = tempfile.mkdtemp(prefix="jarvis_agy_login_")
+        self._login_tmp = tmp_dir
+        sh_bin = "/system/bin/sh" if os.path.exists("/system/bin/sh") else "/bin/sh"
+        for tool_name in ("termux-open-url", "xdg-open", "am"):
+            p = Path(tmp_dir) / tool_name
+            p.write_text(f"#!{sh_bin}\nexit 0\n", encoding="utf-8")
+            os.chmod(p, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{tmp_dir}:{env.get('PATH', '')}"
+        proc = subprocess.Popen(
+            [agy, "login"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=env, text=True, bufsize=1,
+        )
+        self._login_proc = proc
+        with self.lock:
+            self._login_state = {"pending": True, "done": False, "ok": False, "error": "", "email": ""}
+        buf: list[str] = []
+        url_holder = [""]
+        ev_ready = threading.Event()
+
+        def _watch() -> None:
+            sent_enter = False
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    cl = self.ANSI_RE.sub("", ln)
+                    buf.append(cl)
+                    if not sent_enter and proc.stdin and ("Google OAuth" in cl or "Select login method" in cl):
+                        sent_enter = True
+                        try:
+                            proc.stdin.write("\n")
+                            proc.stdin.flush()
+                        except Exception:
+                            pass
+                    unwrapped = re.sub(r"\r?\n[ ]*", "", "".join(buf))
+                    m = re.search(r"https://accounts\.google\.com/o/oauth2/auth[^\s\"'<>]+", unwrapped)
+                    if m and not url_holder[0]:
+                        url_holder[0] = m.group(0)
+                        ev_ready.set()
+                rc = proc.wait()
+                new_tok = json.dumps(self._read_tok(), sort_keys=True)
+                ok_done = rc == 0 or (self.is_signed_in() and new_tok != prev_tok)
+                if ok_done:
+                    self.snapshot_account()
+                    with self.lock:
+                        self._cache["fetched_at"] = 0.0
+                with self.lock:
+                    self._login_state = {
+                        "pending": False, "done": True, "ok": bool(ok_done),
+                        "email": self.active_email() if ok_done else "",
+                        "error": "" if ok_done else "Sign-in cancelled",
+                    }
+            except Exception as ex:
+                with self.lock:
+                    self._login_state = {"pending": False, "done": True, "ok": False, "email": "", "error": str(ex)}
+            finally:
+                ev_ready.set()
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if self._login_tmp == tmp_dir:
+                    self._login_tmp = ""
+
+        threading.Thread(target=_watch, daemon=True).start()
+        ev_ready.wait(timeout=14.0)
+        if url_holder[0]:
+            return {"ok": True, "already_connected": False, "mode": "loopback_auto", "login_url": url_holder[0]}
+        self._cleanup_login_proc()
+        return {"ok": False, "error": "Could not capture OAuth URL from `agy login`"}
+
+    def submit_login_code(self, raw_code: str) -> dict[str, Any]:
+        raw = (raw_code or "").strip()
+        if raw.startswith(("http://localhost:", "http://127.0.0.1:")):
+            try:
+                with urllib.request.urlopen(raw, timeout=8) as r:
+                    _ = r.read()
+                for _ in range(12):
+                    time.sleep(0.25)
+                    st = self.get_login_status()
+                    if st.get("done") and st.get("ok"):
+                        return {"ok": True, "connected": True, "email": st.get("email", ""), "status": self.get_status(force_refresh=True)}
+                return {"ok": True, "connected": self.is_signed_in(), "email": self.active_email()}
+            except Exception as exc:
+                return {"ok": False, "error": f"Callback error: {exc}"}
+        m = re.search(r"[?&]code=([^&\s\"'<>]+)", raw)
+        code = urllib.parse.unquote(m.group(1)) if m else raw
+        if not code or self._login_proc is None or self._login_proc.stdin is None:
+            return {"ok": False, "error": "Chrome me 'Continue to Google Antigravity' tap karte hi login automatic complete ho jata hai."}
+        try:
+            self._login_proc.stdin.write(code + "\n")
+            self._login_proc.stdin.flush()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        for _ in range(14):
+            time.sleep(0.4)
+            st = self.get_login_status()
+            if st.get("done") and st.get("ok"):
+                return {"ok": True, "connected": True, "email": st.get("email", ""), "status": self.get_status(force_refresh=True)}
+        return {"ok": False, "error": "Submitted; tap Refresh Status."}
+
+    def start_job(self, prompt: str, cwd: str = "", model: str = "", effort: str = "", conversation_id: str = "") -> dict[str, Any]:
+        agy = _find_bin("agy")
+        if not agy or not self.is_signed_in():
+            return {"ok": False, "error": "Antigravity CLI not signed in"}
+        mod = (model or "gemini-4-hydrogen-xhigh").strip()
+        if mod in ("auto", "default"):
+            mod = "gemini-4-hydrogen-xhigh"
+        cmd = [agy, "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", mod]
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            cmd.extend(["--effort", effort])
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+        jid = "agy-" + uuid.uuid4().hex[:10]
+        self._jobs[jid] = {"events": [], "done": False, "stopped": False, "proc": None, "result": None, "model": mod, "_cond": threading.Condition()}
+        if len(self._jobs) > 24:
+            for old_k in list(self._jobs.keys())[:-12]:
+                if self._jobs[old_k].get("done"):
+                    self._jobs.pop(old_k, None)
+
+        def _worker() -> None:
+            job = self._jobs[jid]
+            def push_ev(ev: dict[str, Any]) -> None:
+                with job["_cond"]:
+                    job["events"].append(ev)
+                    job["_cond"].notify_all()
+
+            def is_stale_conv_err(txt: str) -> bool:
+                low = (txt or "").lower()
+                return "conversation" in low and any(w in low for w in ("not found", "does not exist", "unknown", "invalid", "expired"))
+
+            def strip_conv_flag(raw_cmd: list[str]) -> tuple[list[str], bool]:
+                out_c: list[str] = []
+                removed = False
+                i = 0
+                while i < len(raw_cmd):
+                    if raw_cmd[i] == "--conversation" and i + 1 < len(raw_cmd):
+                        removed = True
+                        i += 2
+                        continue
+                    out_c.append(raw_cmd[i])
+                    i += 1
+                return out_c, removed
+
+            def exec_once(run_cmd: list[str]) -> dict[str, Any]:
+                proc = subprocess.Popen(run_cmd, cwd=cwd if os.path.isdir(cwd) else str(self.home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+                job["proc"] = proc
+                agg, thoughts, steps, edited_files, cid, fres = [], [], [], [], conversation_id, {}
+
+                def rec_step(tn: str, ta: dict[str, Any], pv: str, ok_step: bool = True) -> None:
+                    rec = {"tool": tn, "ok": ok_step, "args": ta, "output": pv[:2400], "preview": pv[:420]}
+                    steps.append(rec)
+                    if tn in ("write_file", "edit_file", "multi_edit", "write_to_file", "replace_file_content", "multi_replace_file_content"):
+                        fp = str(ta.get("path") or ta.get("TargetFile") or ta.get("target_file") or ta.get("absolute_file_path") or "").strip()
+                        if fp and fp not in edited_files:
+                            edited_files.append(fp)
+                    push_ev({"type": "tool_done", "step": len(steps), **rec})
+
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    if job["stopped"]:
+                        break
+                    s = ln.strip()
+                    if not s or "server_zerog" in s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    ev = obj.get("event") or obj.get("type") or ""
+                    if ev == "init":
+                        cid = str(obj.get("conversation_id") or (obj.get("init") or {}).get("conversation_id") or cid)
+                        push_ev({"type": "thinking", "step": 1, "model": mod, "conversation_id": cid})
+                    elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+                        su = obj["step_update"]
+                        st = str(su.get("step_type") or "").lower()
+                        dt = str(su.get("text_delta") or "")
+                        pr = su.get("planner_response") if isinstance(su.get("planner_response"), dict) else None
+                        if pr:
+                            pr_th, pr_tx = str(pr.get("thought") or ""), str(pr.get("response") or pr.get("modified_response") or "")
+                            if pr_th:
+                                thoughts.append(pr_th)
+                                push_ev({"type": "thought", "step": len(steps) + 1, "text": pr_th[:360]})
+                            if pr_tx and not agg:
+                                agg.append(pr_tx)
+                                push_ev({"type": "delta", "text": pr_tx})
+                        if "think" in st or "thought" in st or su.get("thinking") or su.get("thought"):
+                            th_t = dt or str(su.get("thought") or su.get("thinking") or "")
+                            if th_t:
+                                thoughts.append(th_t)
+                                push_ev({"type": "thought", "step": len(steps) + 1, "text": th_t[:360]})
+                        elif st in ("agent_response", "planner_response", "response") and dt:
+                            agg.append(dt)
+                            push_ev({"type": "delta", "text": dt})
+                        else:
+                            nk = next((k for k in ("run_command", "view_file", "write_to_file", "replace_file_content", "list_dir", "grep_search", "find_by_name") if isinstance(su.get(k), dict)), "")
+                            if st == "tool_call" or su.get("tool_name") or su.get("tool_call") or nk or st in ("run_command", "view_file", "write_to_file", "file_edit", "file_view", "list_dir", "grep_search", "find_by_name", "tool_result"):
+                                tn = str(su.get("tool_name") or (su.get("tool_call") or {}).get("name") or nk or su.get("name") or st or "tool")
+                                raw_ta = su.get("arguments") or (su.get("tool_call") or {}).get("arguments") or (su.get(nk) if nk else None) or {}
+                                if isinstance(raw_ta, str):
+                                    try:
+                                        raw_ta = json.loads(raw_ta)
+                                    except Exception:
+                                        raw_ta = {"raw": raw_ta}
+                                ta = raw_ta if isinstance(raw_ta, dict) else {}
+                                if tn in ("view_file", "file_view"):
+                                    tn = "read_file"
+                                elif tn == "write_to_file":
+                                    tn = "write_file"
+                                elif tn in ("replace_file_content", "multi_replace_file_content", "file_edit"):
+                                    tn = "edit_file"
+                                elif tn == "list_dir":
+                                    tn = "list_files"
+                                sv = str(su.get("state") or su.get("status") or "").upper()
+                                tr_o = su.get("tool_result") if isinstance(su.get("tool_result"), dict) else None
+                                if sv in ("DONE", "COMPLETED", "SUCCESS", "ERROR") or tr_o is not None:
+                                    pv = str((tr_o.get("output") if tr_o else None) or su.get("output") or su.get("result") or dt or json.dumps(ta, ensure_ascii=False))
+                                    rec_step(tn, ta, pv, ok_step=not bool(su.get("tool_result_is_error")) and sv != "ERROR")
+                                else:
+                                    push_ev({"type": "tool_start", "step": len(steps) + 1, "tool": tn, "args": ta})
+                    elif ev in ("text_delta", "delta") and obj.get("text"):
+                        agg.append(str(obj["text"]))
+                        push_ev({"type": "delta", "text": str(obj["text"])})
+                    elif ev == "result" and isinstance(obj.get("result"), dict):
+                        fres = obj["result"]
+                err_t = proc.stderr.read().strip() if proc.stderr else ""
+                if proc.stderr:
+                    proc.stderr.close()
+                if proc.stdout:
+                    proc.stdout.close()
+                rc = proc.wait()
+                u = fres.get("usage") if isinstance(fres.get("usage"), dict) else {}
+                resp_raw = str(fres.get("response") or "".join(agg)).strip()
+                resp_clean = re.sub(r"<think(?:ing|ought)?>[\s\S]*?(?:</think(?:ing|ought)?>|$)", "", resp_raw, flags=re.I).strip()
+                err_final = str(fres.get("error") or err_t or "")
+                return {
+                    "ok": fres.get("status") != "ERROR" and (rc == 0 or bool(resp_clean)),
+                    "content": resp_clean,
+                    "thought_text": "".join(thoughts).strip()[:3000],
+                    "thought_ms": int(float(fres.get("duration_seconds") or 0) * 1000),
+                    "tokens_in": int(u.get("input_tokens") or u.get("prompt_tokens") or 0),
+                    "tokens_out": int(u.get("output_tokens") or u.get("completion_tokens") or 0),
+                    "steps": steps,
+                    "edited_files": edited_files,
+                    "conversation_id": str(fres.get("conversation_id") or cid),
+                    "model": mod,
+                    "error": err_final,
+                }
+
+            try:
+                res = exec_once(cmd)
+                if not job["stopped"] and not res.get("ok") and is_stale_conv_err(f"{res.get('error', '')} {res.get('content', '')}"):
+                    retry_cmd, removed = strip_conv_flag(cmd)
+                    if removed:
+                        with job["_cond"]:
+                            job["events"].append({"type": "notice", "text": "Previous remote session expired — continuing fresh on Antigravity..."})
+                            job["_cond"].notify_all()
+                        res = exec_once(retry_cmd)
+                job["result"] = res
+            except Exception as ex:
+                job["result"] = {"ok": False, "error": str(ex), "content": "", "steps": []}
+            finally:
+                with job["_cond"]:
+                    job["done"] = True
+                    job["proc"] = None
+                    job["_cond"].notify_all()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "job_id": jid, "model": mod}
+
+    def get_job(self, jid: str, since: int = 0, wait_ms: int = 0) -> dict[str, Any]:
+        job = self._jobs.get(jid)
+        if not job:
+            return {"ok": False, "error": "Unknown agy job_id"}
+        cond = job.get("_cond")
+        if wait_ms > 0 and cond is not None:
+            deadline = time.monotonic() + min(wait_ms, 8000) / 1000.0
+            with cond:
+                while len(job["events"]) <= since and not job["done"]:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    cond.wait(timeout=rem)
+        if cond is not None:
+            with cond:
+                evs = list(job["events"][since:])
+                done = bool(job["done"])
+                next_idx = since + len(evs)
+        else:
+            evs = list(job["events"][since:])
+            done = bool(job["done"])
+            next_idx = since + len(evs)
+        res = job["result"] if done else None
+        out: dict[str, Any] = {
+            "ok": True,
+            "events": evs,
+            "next_since": next_idx,
+            "next_cursor": next_idx,
+            "done": done,
+            "result": res,
+        }
+        if done and isinstance(res, dict):
+            out.update({
+                "job_ok": bool(res.get("ok")),
+                "final_text": str(res.get("content") or ""),
+                "error": str(res.get("error") or ""),
+                "model": str(res.get("model") or ""),
+                "tokens_in": int(res.get("tokens_in") or 0),
+                "tokens_out": int(res.get("tokens_out") or 0),
+                "conversation_id": str(res.get("conversation_id") or ""),
+                "edited_files": list(res.get("edited_files") or []),
+                "thought_text": str(res.get("thought_text") or ""),
+            })
+        return out
+
+    def stop_job(self, jid: str) -> dict[str, Any]:
+        job = self._jobs.get(jid)
+        if job:
+            job["stopped"] = True
+            if job.get("proc") is not None:
+                try:
+                    job["proc"].terminate()
+                except Exception:
+                    pass
+        return {"ok": True}
+
+
+AGY = AgyBridgeHandler()
+
+
+def _antigem_iso_to_epoch(ts: str, fallback: float = 0.0) -> float:
+    raw = (ts or "").strip()
+    if not raw:
+        return fallback
+    cleaned = raw.replace(" ", "T")
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    cleaned = re.sub(r"\.(\d{6})\d+", r".\1", cleaned)
+    try:
+        return datetime.datetime.fromisoformat(cleaned).timestamp()
+    except Exception:
+        return fallback
+
+
+def _antigem_clean_user_text(raw: str, media: list[dict[str, Any]] | None = None) -> str:
+    text = raw or ""
+    m_req = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, flags=re.S)
+    if m_req:
+        text = m_req.group(1)
+    text = re.sub(r"<antigem-expansion[^>]*>.*?</antigem-expansion>", "", text, flags=re.S)
+    text = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S)
+    text = re.sub(r"<voice_instructions>.*?</voice_instructions>", "", text, flags=re.S)
+    talker_parts: list[str] = []
+    m_talk = re.search(r"<talker_agent_context>(.*?)</talker_agent_context>", text, flags=re.S)
+    if m_talk:
+        for line in m_talk.group(1).splitlines():
+            mu = re.search(r'\buser:\s*"(.*)"', line)
+            if mu:
+                talker_parts.append(mu.group(1).strip())
+        text = re.sub(r"<talker_agent_context>.*?</talker_agent_context>", "", text, flags=re.S)
+    cleaned = text.strip()
+    if not cleaned and talker_parts:
+        cleaned = " ".join(p for p in talker_parts if p)
+    notes: list[str] = []
+    for item in media or []:
+        if not isinstance(item, dict):
+            continue
+        mime = str(item.get("mime_type", ""))
+        uri = str(item.get("uri", ""))
+        fname = Path(uri).name if uri else ""
+        if mime.startswith("image/"):
+            notes.append(f"[Image: {fname}]" if fname else "[Image attached]")
+        elif mime.startswith("audio/"):
+            notes.append(f"[Voice note: {fname}]" if fname else "[Voice note]")
+        elif mime.startswith("video/"):
+            notes.append(f"[Video: {fname}]" if fname else "[Video attached]")
+        elif fname:
+            notes.append(f"[File: {fname}]")
+    if notes:
+        tag_str = " ".join(notes)
+        if not cleaned or cleaned.lower() in ("voice note", "image", "audio", "video"):
+            cleaned = tag_str
+        else:
+            cleaned = f"{cleaned}\n{tag_str}"
+    return cleaned.strip()
+
+
+def _find_antigem_data_dirs() -> list[Path]:
+    cands = [
+        Path(os.environ.get("ANTIGEM_DATA_DIR") or ""),
+        Path.home() / ".gemini" / "antigravity-cli",
+        Path("/data/user/0/ai.antigem/files/home/.gemini/antigravity-cli"),
+        Path("/data/data/ai.antigem/files/home/.gemini/antigravity-cli"),
+    ]
+    out: list[Path] = []
+    for p in cands:
+        if str(p) and p.is_dir() and p not in out:
+            out.append(p)
+    return out
+
+
+def list_antigem_sessions(limit: int = 30) -> list[dict[str, Any]]:
+    sessions: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for base in _find_antigem_data_dirs():
+        brain_dir = base / "brain"
+        summ_db = base / "conversation_summaries.db"
+        if summ_db.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{summ_db}?mode=ro", uri=True)
+                rows = conn.execute(
+                    "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris "
+                    "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+                    (max(1, min(100, limit * 2)),),
+                ).fetchall()
+                conn.close()
+                for cid, title, preview, sc, mtime, ws_json in rows:
+                    cid_s = str(cid or "").strip()
+                    if not cid_s or cid_s in seen:
+                        continue
+                    t_path = brain_dir / cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+                    if not t_path.is_file():
+                        continue
+                    seen.add(cid_s)
+                    clean_title = (title or preview or "").strip() or f"AntiGem Chat {cid_s[:8]}"
+                    if len(clean_title) > 76:
+                        clean_title = clean_title[:73].rstrip() + "..."
+                    proj = "jarvis-core"
+                    try:
+                        arr = json.loads(str(ws_json or "[]"))
+                        if isinstance(arr, list) and arr:
+                            proj = str(arr[-1]).rstrip("/").split("/")[-1] or "jarvis-core"
+                    except Exception:
+                        pass
+                    sessions.append({
+                        "id": cid_s,
+                        "thread_id": f"ag-{cid_s}",
+                        "title": clean_title,
+                        "project_name": proj,
+                        "step_count": int(sc or 0),
+                        "updated_at": _antigem_iso_to_epoch(str(mtime or "")),
+                        "transcript_path": str(t_path),
+                        "backend_source": "antigravity",
+                    })
+            except Exception:
+                pass
+    return sessions[:max(1, limit)]
+
+
+def export_antigem_chat(chat_id: str = "", max_messages: int = 120) -> dict[str, Any]:
+    sessions = list_antigem_sessions(limit=80)
+    target = (chat_id or "").strip()
+    chosen: dict[str, Any] | None = None
+    if target:
+        norm = target[3:] if target.startswith("ag-") else target
+        for s in sessions:
+            if s["id"] == norm or norm.lower() in s["title"].lower():
+                chosen = s
+                break
+        if chosen is None:
+            for base in _find_antigem_data_dirs():
+                t_path = base / "brain" / norm / ".system_generated" / "logs" / "transcript.jsonl"
+                if t_path.is_file():
+                    chosen = {
+                        "id": norm,
+                        "thread_id": f"ag-{norm}",
+                        "title": f"AntiGem Chat {norm[:8]}",
+                        "project_name": "jarvis-core",
+                        "updated_at": float(t_path.stat().st_mtime),
+                        "transcript_path": str(t_path),
+                        "backend_source": "antigravity",
+                    }
+                    break
+    elif sessions:
+        for s in sessions:
+            if "movie script generation request" in s["title"].lower():
+                chosen = s
+                break
+        if chosen is None:
+            chosen = sessions[0]
+    if chosen is None:
+        return {"ok": False, "error": "No AntiGem transcript accessible from this Bridge"}
+
+    t_path = Path(chosen["transcript_path"])
+    messages: list[dict[str, Any]] = []
+    pending_assistant: dict[str, Any] | None = None
+    last_provider, last_model = "antigravity", "gemini-4-hydrogen-xhigh"
+
+    def flush_assistant() -> None:
+        nonlocal pending_assistant
+        if pending_assistant and pending_assistant.get("content", "").strip():
+            messages.append(pending_assistant)
+        pending_assistant = None
+
+    with t_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            source = str(entry.get("source", ""))
+            etype = str(entry.get("type", ""))
+            step_idx = int(entry.get("step_index", len(messages)) or len(messages))
+            ts = _antigem_iso_to_epoch(str(entry.get("created_at", "")), float(chosen.get("updated_at") or 0.0))
+            if source == "USER_EXPLICIT":
+                flush_assistant()
+                utext = _antigem_clean_user_text(str(entry.get("content", "")), entry.get("media"))
+                if not utext:
+                    continue
+                if len(utext) > 12000:
+                    utext = utext[:12000] + "\n...[truncated]"
+                messages.append({
+                    "id": f"ag-{chosen['id'][:8]}-u-{step_idx}",
+                    "role": "user",
+                    "content": utext,
+                    "thought_text": "",
+                    "provider_id": "",
+                    "model_id": "",
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "created_at": ts,
+                })
+            elif source == "MODEL" and etype == "PLANNER_RESPONSE":
+                body = str(entry.get("content", "")).strip()
+                if not body:
+                    continue
+                raw_m = str(entry.get("model", "") or "gemini-4-hydrogen-xhigh").strip()
+                prov = "claude" if "claude" in raw_m.lower() else "antigravity"
+                last_provider, last_model = prov, raw_m
+                if len(body) > 20000:
+                    body = body[:20000] + "\n...[truncated]"
+                thought = str(entry.get("thinking", "") or "").strip()[:4000]
+                pending_assistant = {
+                    "id": f"ag-{chosen['id'][:8]}-a-{step_idx}",
+                    "role": "assistant",
+                    "content": body,
+                    "thought_text": thought,
+                    "provider_id": prov,
+                    "model_id": raw_m,
+                    "tokens_in": int(entry.get("input_tokens") or 0),
+                    "tokens_out": int(entry.get("output_tokens") or 0),
+                    "created_at": ts,
+                }
+    flush_assistant()
+    total_count = len(messages)
+    if max_messages > 0 and len(messages) > max_messages:
+        start_idx = len(messages) - max_messages
+        if start_idx > 0 and messages[start_idx].get("role") == "assistant":
+            start_idx -= 1
+        messages = messages[start_idx:]
+    prev_ts = 0.0
+    for msg in messages:
+        mts = float(msg.get("created_at") or 0.0)
+        if mts <= prev_ts:
+            mts = prev_ts + 0.001
+        msg["created_at"] = mts
+        prev_ts = mts
+    return {
+        "ok": True,
+        "thread": {
+            "id": chosen["thread_id"],
+            "source_id": chosen["id"],
+            "title": chosen["title"],
+            "project_name": chosen["project_name"],
+            "backend_source": "antigravity",
+            "active_provider": last_provider,
+            "active_model": last_model,
+            "created_at": float(messages[0]["created_at"]) if messages else float(chosen.get("updated_at") or 0.0),
+            "updated_at": float(messages[-1]["created_at"]) if messages else float(chosen.get("updated_at") or 0.0),
+        },
+        "total_messages": total_count,
+        "imported_count": len(messages),
+        "messages": messages,
+    }
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _send(self, code: int, payload: Any) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/api/health":
+            env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.6.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            return
+        if path == "/api/cli/status":
+            bins = {n: bool(_find_bin(n)) for n in ("python3", "git", "node", "bash", "curl", "pkg", "apt", "npm", "aider", "opencode", "claude", "codex", "gemini", "agy")}
+            agy_bin = _find_bin("agy")
+            agy_ver = ""
+            if agy_bin:
+                try:
+                    p = subprocess.run([agy_bin, "--version"], capture_output=True, text=True, timeout=4)
+                    agy_ver = (p.stdout or p.stderr or "").strip().splitlines()[0]
+                except Exception:
+                    pass
+            self._send(200, {"ok": True, "agy_bin": agy_bin, "agy_version": agy_ver, "bins": bins, "cwd": STATE.cwd})
+            return
+        if path == "/api/agy/status":
+            self._send(200, AGY.get_status(force_refresh=(qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")))
+            return
+        if path == "/api/agy/login/status":
+            self._send(200, AGY.get_login_status())
+            return
+        if path == "/api/agy/job":
+            jid = (qs.get("id") or [""])[0]
+            since = int((qs.get("since") or ["0"])[0] or 0)
+            wait_ms = int((qs.get("wait_ms") or ["0"])[0] or 0)
+            self._send(200, AGY.get_job(jid, since=since, wait_ms=wait_ms))
+            return
+        if path == "/api/antigem/sessions":
+            limit = int((qs.get("limit") or ["30"])[0] or 30)
+            self._send(200, {"ok": True, "sessions": list_antigem_sessions(limit=limit)})
+            return
+        if path == "/api/antigem/import":
+            cid = (qs.get("id") or [""])[0]
+            limit = int((qs.get("max_messages") or qs.get("limit") or ["120"])[0] or 120)
+            self._send(200, export_antigem_chat(chat_id=cid, max_messages=limit))
+            return
+        self._send(404, {"ok": False, "error": f"Unknown GET {path}"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n > 0 else {}
+        except Exception as exc:
+            self._send(400, {"ok": False, "error": f"Bad JSON: {exc}"})
+            return
+
+        if path == "/api/tools/run":
+            res = execute_tool(str(body.get("tool", "")), body.get("args") or {})
+            self._send(200, {"ok": True, "result": res})
+            return
+
+        if path == "/api/cli/check-update":
+            agy_bin = _find_bin("agy")
+            if not agy_bin:
+                self._send(200, {"ok": False, "error": "agy not installed in PATH or ~/.local/bin"})
+                return
+            p = subprocess.run([agy_bin, "update"], capture_output=True, text=True, timeout=30)
+            self._send(200, {"ok": p.returncode == 0, "output": ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:2000]})
+            return
+
+        if path == "/api/cli/run":
+            cli = str(body.get("cli", "agy")).strip()
+            raw_args = body.get("args", ["--version"])
+            args_list = [str(a) for a in raw_args] if isinstance(raw_args, list) else str(raw_args).split()
+            if cli == "install_agy":
+                res = run_shell_command("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=60)
+                self._send(200, res)
+                return
+            bin_p = _find_bin(cli)
+            if not bin_p:
+                self._send(200, {"ok": False, "exit_code": 127, "error": f"{cli} binary not found in Termux PATH"})
+                return
+            if body.get("background"):
+                proc = subprocess.Popen([bin_p, *args_list], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._send(200, {"ok": True, "background": True, "pid": proc.pid, "output": f"Started {cli} (PID {proc.pid})"})
+                return
+            p = subprocess.run([bin_p, *args_list], capture_output=True, text=True, timeout=min(90, int(body.get("timeout_sec") or 30)))
+            self._send(200, {"ok": p.returncode == 0, "exit_code": p.returncode, "bin": bin_p, "output": ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:4000]})
+            return
+
+        if path == "/api/agy/login":
+            add_f = bool(body.get("add_account") if "add_account" in body else body.get("add", False))
+            self._send(200, AGY.start_login(add_account=add_f))
+            return
+        if path == "/api/agy/login/code":
+            self._send(200, AGY.submit_login_code(str(body.get("code") or "")))
+            return
+        if path == "/api/agy/account/snapshot":
+            self._send(200, AGY.snapshot_account(str(body.get("label") or "")))
+            return
+        if path == "/api/agy/account/switch":
+            self._send(200, AGY.switch_account(str(body.get("email") or body.get("id") or "")))
+            return
+        if path == "/api/agy/account/delete":
+            self._send(200, AGY.delete_account(str(body.get("email") or body.get("id") or "")))
+            return
+        if path == "/api/agy/run":
+            self._send(200, AGY.start_job(
+                prompt=str(body.get("prompt") or ""),
+                cwd=str(body.get("cwd") or ""),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or ""),
+                conversation_id=str(body.get("conversation_id") or ""),
+            ))
+            return
+        if path == "/api/agy/stop":
+            self._send(200, AGY.stop_job(str(body.get("job_id") or body.get("id") or "")))
+            return
+
+        if path == "/api/pty/start":
+            sid = "pty-" + uuid.uuid4().hex[:8]
+            shell = _find_bin("bash") or _find_bin("sh") or "/system/bin/sh"
+            cwd = str(STATE.resolve_path(str(body.get("cwd") or "")))
+            if not os.path.isdir(cwd):
+                cwd = str(Path.home())
+            rows = int(body.get("rows") or 32)
+            cols = int(body.get("cols") or 80)
+            STATE.pty_sessions[sid] = PtySession(sid, shell, cwd, rows, cols)
+            self._send(200, {"ok": True, "session_id": sid, "shell": shell, "cwd": cwd})
+            return
+
+        if path == "/api/pty/io":
+            sid = str(body.get("session_id", ""))
+            sess = STATE.pty_sessions.get(sid)
+            if not sess:
+                self._send(404, {"ok": False, "error": "Unknown PTY session"})
+                return
+            inp = body.get("input", "")
+            if inp:
+                sess.write(str(inp))
+                time.sleep(0.04)
+            out = sess.drain()
+            self._send(200, {"ok": True, "output": out, "done": sess.done, "exit_code": sess.exit_code})
+            return
+
+        if path == "/api/pty/resize":
+            sess = STATE.pty_sessions.get(str(body.get("session_id", "")))
+            if sess:
+                sess.resize(int(body.get("rows") or 32), int(body.get("cols") or 80))
+            self._send(200, {"ok": bool(sess)})
+            return
+
+        if path == "/api/antigem/import":
+            cid = str(body.get("id") or body.get("chat_id") or "")
+            max_m = int(body.get("max_messages") or 120)
+            self._send(200, export_antigem_chat(chat_id=cid, max_messages=max_m))
+            return
+
+        if path == "/api/pty/close":
+            sid = str(body.get("session_id", ""))
+            sess = STATE.pty_sessions.pop(sid, None)
+            if sess:
+                sess.kill()
+            self._send(200, {"ok": True})
+            return
+
+        self._send(404, {"ok": False, "error": f"Unknown POST {path}"})
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main() -> None:
+    import sys
+    req_port = 18765
+    for idx, a in enumerate(sys.argv[1:]):
+        if a == "--port" and idx + 2 <= len(sys.argv[1:]):
+            try:
+                req_port = int(sys.argv[1:][idx + 1])
+            except ValueError:
+                pass
+    srv = None
+    chosen = req_port
+    for cand in [req_port, 18765, 18766, 18767, 18768, 18769]:
+        try:
+            srv = ThreadedServer(("127.0.0.1", cand), Handler)
+            chosen = cand
+            break
+        except OSError:
+            continue
+    if srv is None:
+        raise RuntimeError("No free localhost bridge port in 18765..18769")
+    url = f"http://127.0.0.1:{chosen}"
+    try:
+        bdir = Path.home() / ".jarvis-bridge"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "url").write_text(url, encoding="utf-8")
+        dl = Path("/sdcard/Download/.jarvis-bridge-url")
+        if dl.parent.is_dir():
+            dl.write_text(url, encoding="utf-8")
+    except Exception:
+        pass
+    print(f"JarvisOS Termux Bridge running on {url}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

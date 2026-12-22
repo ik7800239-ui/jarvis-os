@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite*
+android-app/build/
+android-app/dist/*.idsig
+android-app/dist/*.apk
+linux-deb/build/
+linux-deb/dist/*.deb
+.DS_Store

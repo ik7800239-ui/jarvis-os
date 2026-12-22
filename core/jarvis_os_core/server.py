@@ -1,0 +1,532 @@
+"""Lightweight Local HTTP JSON/Bridge Server for JarvisOS (Termux, Linux & Android PC-Connect)."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import re
+import shutil
+import socketserver
+import subprocess
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .agent import JarvisAgent
+from .agy_runner import find_agy_binary
+from .antigem_sync import export_antigem_chat, list_antigem_sessions
+from .brain_sync import export_backup_archive, sync_brain
+from .config import BUILTIN_AGENTS, BUILTIN_THEMES, LANGUAGE_CATALOG, PET_PRESETS
+from .db import JarvisDatabase
+from .oauth import build_google_pkce_auth_url, poll_github_device_token, start_github_device_flow, wait_google_pkce_callback
+from .pty_bridge import PtyManager
+from .vault import SecretVault
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    pty_mgr: PtyManager
+
+
+def _find_agy_bin() -> str:
+    return find_agy_binary()
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 18765,
+    db: JarvisDatabase | None = None,
+    vault: SecretVault | None = None,
+) -> ThreadedHTTPServer:
+    db_inst = db or JarvisDatabase()
+    vault_inst = vault or SecretVault()
+    agent = JarvisAgent(db=db_inst, vault=vault_inst)
+    pty_mgr = PtyManager()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._send_json(200, {"ok": True})
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                if path == "/api/health":
+                    h_str = str(Path.home())
+                    env_kind = "termux" if "com.termux" in h_str else ("antigem" if "ai.antigem" in h_str else "linux")
+                    self._send_json(200, {
+                        "ok": True,
+                        "app": "JarvisOS",
+                        "service": "jarvis-termux-bridge",
+                        "version": __version__,
+                        "bridge_version": "7.6.0",
+                        "env": env_kind,
+                        "db_path": str(db_inst.db_path),
+                    })
+                    return
+                if path == "/api/bootstrap":
+                    self._send_json(200, {
+                        "ok": True,
+                        "settings": db_inst.get_all_settings(),
+                        "agents": BUILTIN_AGENTS,
+                        "providers": db_inst.list_providers(),
+                        "vault": vault_inst.list_masked_summary(),
+                        "threads": db_inst.list_threads(),
+                        "themes": BUILTIN_THEMES,
+                        "pets": PET_PRESETS,
+                        "languages": LANGUAGE_CATALOG,
+                        "memories": db_inst.list_memories(),
+                        "notes": db_inst.list_notes(),
+                        "mcp_servers": db_inst.list_mcp_servers(),
+                        "saved_accounts": db_inst.list_saved_accounts(),
+                        "skills": db_inst.list_skills(),
+                        "slash_commands": db_inst.list_slash_commands(),
+                        "schedules": db_inst.list_schedules(),
+                    })
+                    return
+                if path == "/api/cli/status":
+                    agy_bin = _find_agy_bin()
+                    agy_ver = ""
+                    if agy_bin:
+                        try:
+                            p = subprocess.run([agy_bin, "--version"], capture_output=True, text=True, timeout=4)
+                            agy_ver = (p.stdout or p.stderr or "").strip().splitlines()[0] if (p.stdout or p.stderr) else ""
+                        except Exception:
+                            agy_ver = ""
+                    bins = {b: bool(shutil.which(b) or (Path.home() / ".local" / "bin" / b).is_file()) for b in ("bash", "python3", "git", "node", "curl", "aider", "opencode", "claude", "codex", "gemini", "agy")}
+                    self._send_json(200, {"ok": True, "agy_bin": agy_bin, "agy_version": agy_ver, "bins": bins})
+                    return
+                if path == "/api/agy/status":
+                    force = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(200, agent.agy.get_status(force_refresh=force))
+                    return
+                if path == "/api/agy/login/status":
+                    self._send_json(200, agent.agy.get_login_status())
+                    return
+                if path == "/api/agy/job":
+                    jid = (qs.get("id") or [""])[0]
+                    since = int((qs.get("since") or ["0"])[0] or 0)
+                    wait_ms = int((qs.get("wait_ms") or ["0"])[0] or 0)
+                    self._send_json(200, agent.agy.get_job(jid, since=since, wait_ms=wait_ms))
+                    return
+                if path == "/api/antigem/sessions":
+                    limit = int((qs.get("limit") or ["30"])[0] or 30)
+                    self._send_json(200, {"ok": True, "sessions": list_antigem_sessions(limit=limit)})
+                    return
+                if path == "/api/antigem/import":
+                    cid = (qs.get("id") or [""])[0]
+                    limit = int((qs.get("max_messages") or qs.get("limit") or ["120"])[0] or 120)
+                    self._send_json(200, export_antigem_chat(chat_id=cid, max_messages=limit))
+                    return
+                if path == "/api/accounts":
+                    prov = (qs.get("provider") or [""])[0]
+                    self._send_json(200, {"ok": True, "accounts": db_inst.list_saved_accounts(prov)})
+                    return
+                if path == "/api/skills":
+                    self._send_json(200, {"ok": True, "skills": db_inst.list_skills()})
+                    return
+                if path == "/api/slash-commands":
+                    self._send_json(200, {"ok": True, "slash_commands": db_inst.list_slash_commands()})
+                    return
+                if path == "/api/threads":
+                    q = (qs.get("q") or [""])[0]
+                    proj = (qs.get("project") or [""])[0]
+                    self._send_json(200, {"ok": True, "threads": db_inst.list_threads(query=q, project=proj)})
+                    return
+                m_msgs = re.match(r"^/api/threads/([^/]+)/messages$", path)
+                if m_msgs:
+                    tid = m_msgs.group(1)
+                    self._send_json(200, {
+                        "ok": True,
+                        "thread": db_inst.get_thread(tid),
+                        "messages": db_inst.get_messages(tid),
+                        "checkpoint": db_inst.get_task_checkpoint(tid),
+                    })
+                    return
+                if path == "/api/providers":
+                    self._send_json(200, {"ok": True, "providers": db_inst.list_providers(), "vault": vault_inst.list_masked_summary()})
+                    return
+                if path == "/api/memories":
+                    self._send_json(200, {"ok": True, "memories": db_inst.list_memories()})
+                    return
+                if path == "/api/notes":
+                    self._send_json(200, {"ok": True, "notes": db_inst.list_notes()})
+                    return
+                if path == "/api/mcp":
+                    self._send_json(200, {"ok": True, "mcp_servers": db_inst.list_mcp_servers()})
+                    return
+                if path == "/api/queue":
+                    tid = (qs.get("thread_id") or [""])[0]
+                    self._send_json(200, {"ok": True, "queue": db_inst.list_queue(tid)})
+                    return
+                self._send_json(404, {"ok": False, "error": "Not found"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+
+                if path == "/api/threads":
+                    th = db_inst.create_thread(
+                        title=body.get("title", "New Chat"),
+                        project_name=body.get("project_name", "default"),
+                        backend_source=body.get("backend_source", "jarvis_os"),
+                        provider=body.get("provider"),
+                        model=body.get("model"),
+                    )
+                    self._send_json(201, {"ok": True, "thread": th})
+                    return
+
+                if path == "/api/threads/switch-model":
+                    db_inst.switch_thread_model(body["thread_id"], body["provider_id"], body["model_id"])
+                    self._send_json(200, {"ok": True, "thread": db_inst.get_thread(body["thread_id"])})
+                    return
+
+                if path == "/api/chat":
+                    tid = body.get("thread_id") or db_inst.create_thread(project_name=body.get("project_name", "default"))["id"]
+                    res = agent.run_turn(
+                        thread_id=tid,
+                        user_text=body["prompt"],
+                        working_dir=body.get("working_dir", ""),
+                        provider_override=body.get("provider_id"),
+                        model_override=body.get("model_id"),
+                    )
+                    self._send_json(200, {"ok": True, "thread_id": tid, "message": res})
+                    return
+
+                if path == "/api/settings":
+                    for k, v in body.items():
+                        db_inst.set_setting(k, v)
+                    self._send_json(200, {"ok": True, "settings": db_inst.get_all_settings()})
+                    return
+
+                if path == "/api/providers/custom":
+                    p = db_inst.add_custom_provider(
+                        name=body["name"],
+                        base_url=body["base_url"],
+                        protocol=body.get("protocol", "openai"),
+                        default_model=body.get("default_model", "gpt-4o-mini"),
+                        color=body.get("color", "#06b6d4"),
+                    )
+                    if body.get("api_key"):
+                        vault_inst.add_provider_key(p["id"], body["api_key"])
+                    self._send_json(201, {"ok": True, "provider": p})
+                    return
+
+                m_key = re.match(r"^/api/providers/([^/]+)/keys$", path)
+                if m_key:
+                    pid = m_key.group(1)
+                    if "keys" in body:
+                        masked = vault_inst.set_provider_keys(pid, body["keys"])
+                    else:
+                        masked = vault_inst.add_provider_key(pid, body.get("api_key", ""))
+                    self._send_json(200, {"ok": True, "masked_keys": masked})
+                    return
+
+                m_test = re.match(r"^/api/providers/([^/]+)/test$", path)
+                if m_test:
+                    self._send_json(200, agent.client.test_connection(m_test.group(1)))
+                    return
+
+                m_mod = re.match(r"^/api/providers/([^/]+)/models$", path)
+                if m_mod:
+                    self._send_json(200, agent.client.fetch_models(m_mod.group(1)))
+                    return
+
+                if path == "/api/oauth/github/start":
+                    self._send_json(200, start_github_device_flow(body.get("client_id", "")))
+                    return
+
+                if path == "/api/oauth/github/poll":
+                    self._send_json(200, poll_github_device_token(vault_inst, body["client_id"], body["device_code"]))
+                    return
+
+                if path == "/api/oauth/google/url":
+                    self._send_json(200, build_google_pkce_auth_url(body.get("client_id", "")))
+                    return
+
+                if path == "/api/oauth/google/wait":
+                    self._send_json(200, wait_google_pkce_callback(
+                        vault_inst,
+                        body["client_id"],
+                        body["code_verifier"],
+                        body["state"],
+                        client_secret=body.get("client_secret", ""),
+                    ))
+                    return
+
+                if path == "/api/platforms/secret":
+                    vault_inst.set_platform_secret(body["platform"], body.get("values", {}))
+                    self._send_json(200, {"ok": True, "vault": vault_inst.list_masked_summary()})
+                    return
+
+                if path == "/api/checkpoints/restore":
+                    restored = db_inst.restore_file_checkpoint(body["thread_id"], body["message_id"])
+                    self._send_json(200, {"ok": True, "restored_files": restored})
+                    return
+
+                if path == "/api/memories":
+                    mid = db_inst.save_memory(
+                        title=body["title"],
+                        content=body["content"],
+                        scope=body.get("scope", "global"),
+                        project_name=body.get("project_name", ""),
+                        mode=body.get("mode", "always"),
+                    )
+                    self._send_json(200, {"ok": True, "id": mid})
+                    return
+
+                if path == "/api/notes":
+                    note = db_inst.upsert_note(
+                        title=body["title"],
+                        body=body.get("body", ""),
+                        kind=body.get("kind", "note"),
+                        items=body.get("items", []),
+                        note_id=body.get("id"),
+                    )
+                    self._send_json(200, {"ok": True, "note": note})
+                    return
+
+                if path == "/api/tools/run":
+                    res = agent.tools.execute(
+                        name=body["tool"],
+                        args=body.get("args", {}),
+                        thread_id=body.get("thread_id", "manual"),
+                        turn_msg_id=body.get("message_id", "manual"),
+                        edited_files=[],
+                        default_cwd=body.get("working_dir", ""),
+                    )
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/sync-brain":
+                    rep = sync_brain(db_inst, vault_inst, import_local_tokens=bool(body.get("import_local_tokens", False)))
+                    self._send_json(200, {"ok": True, "report": rep})
+                    return
+
+                if path == "/api/queue":
+                    act = body.get("action", "enqueue")
+                    tid = body.get("thread_id", "")
+                    if act == "enqueue":
+                        item = db_inst.enqueue_message(tid, body.get("prompt", ""), body.get("attachments", []))
+                        self._send_json(200, {"ok": True, "item": item, "queue": db_inst.list_queue(tid)})
+                    elif act == "pop":
+                        item = db_inst.pop_next_queued(tid)
+                        self._send_json(200, {"ok": True, "item": item, "queue": db_inst.list_queue(tid)})
+                    elif act == "remove":
+                        db_inst.remove_queued(body.get("id", ""))
+                        self._send_json(200, {"ok": True, "queue": db_inst.list_queue(tid)})
+                    elif act == "clear":
+                        db_inst.clear_queue(tid)
+                        self._send_json(200, {"ok": True, "queue": []})
+                    else:
+                        self._send_json(400, {"ok": False, "error": f"Unknown queue action: {act}"})
+                    return
+
+                if path == "/api/mcp":
+                    act = body.get("action", "toggle")
+                    sid = body.get("server_id", "")
+                    if act == "toggle":
+                        db_inst.toggle_mcp_server(sid, bool(body.get("enabled", True)))
+                    elif act == "token":
+                        vault_inst.set_platform_secret(f"mcp:{sid}", {"token": body.get("token", "")})
+                    elif act == "register":
+                        db_inst.register_mcp_server(
+                            sid or f"custom_{int(time.time())}",
+                            body["name"],
+                            body.get("transport", "http"),
+                            body["command_or_url"],
+                            env={"auth_type": "oauth_or_token", "oauth_url": body.get("oauth_url", "")},
+                        )
+                    self._send_json(200, {"ok": True, "mcp_servers": db_inst.list_mcp_servers()})
+                    return
+
+                if path == "/api/accounts":
+                    act = body.get("action", "upsert")
+                    if act == "switch":
+                        ac = db_inst.switch_saved_account(body["account_id"])
+                        self._send_json(200, {"ok": bool(ac), "account": ac, "accounts": db_inst.list_saved_accounts()})
+                    elif act == "sign_out":
+                        db_inst.sign_out_saved_account(body.get("provider", "google"))
+                        self._send_json(200, {"ok": True, "accounts": db_inst.list_saved_accounts()})
+                    elif act == "delete":
+                        db_inst.delete_saved_account(body["account_id"])
+                        self._send_json(200, {"ok": True, "accounts": db_inst.list_saved_accounts()})
+                    else:
+                        ac = db_inst.upsert_saved_account(
+                            email=body["email"],
+                            name=body.get("name", ""),
+                            provider=body.get("provider", "google"),
+                            plan_label=body.get("plan_label", "Standard"),
+                            secret_ref=body.get("secret_ref", ""),
+                            activate=bool(body.get("activate", True)),
+                        )
+                        self._send_json(200, {"ok": True, "account": ac, "accounts": db_inst.list_saved_accounts()})
+                    return
+
+                if path == "/api/cli/check-update":
+                    agy_bin = _find_agy_bin()
+                    if not agy_bin:
+                        self._send_json(200, {"ok": False, "error": "agy binary not installed in ~/.local/bin or PATH"})
+                        return
+                    p = subprocess.run([agy_bin, "update"], capture_output=True, text=True, timeout=30)
+                    self._send_json(200, {"ok": p.returncode == 0, "output": ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:2000]})
+                    return
+
+                if path == "/api/cli/run":
+                    cli_name = str(body.get("cli", "agy")).strip()
+                    raw_args = body.get("args", ["--version"])
+                    cli_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else str(raw_args).split()
+                    if cli_name == "install_agy":
+                        cmd_res = agent.tools.tasks.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=60)
+                        self._send_json(200, {**cmd_res, "output": (cmd_res.get("stdout", "") + "\n" + cmd_res.get("stderr", "")).strip()})
+                        return
+                    bin_path = _find_agy_bin() if cli_name == "agy" else (shutil.which(cli_name) or "")
+                    if not bin_path:
+                        self._send_json(200, {"ok": False, "exit_code": 127, "error": f"{cli_name} binary not found in PATH or ~/.local/bin"})
+                        return
+                    if bool(body.get("background", False)):
+                        proc = subprocess.Popen([bin_path, *cli_args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        self._send_json(200, {"ok": True, "background": True, "pid": proc.pid, "bin": bin_path, "output": f"Started {cli_name} (PID {proc.pid}) in terminal."})
+                        return
+                    p = subprocess.run([bin_path, *cli_args], capture_output=True, text=True, timeout=min(90, int(body.get("timeout_sec") or 30)))
+                    out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:4000]
+                    self._send_json(200, {"ok": p.returncode == 0, "exit_code": p.returncode, "bin": bin_path, "output": out})
+                    return
+
+                if path == "/api/agy/login":
+                    add_f = bool(body.get("add_account") if "add_account" in body else body.get("add", False))
+                    self._send_json(200, agent.agy.start_login(add_account=add_f))
+                    return
+                if path == "/api/agy/login/code":
+                    self._send_json(200, agent.agy.submit_login_code(str(body.get("code") or "")))
+                    return
+                if path == "/api/agy/account/snapshot":
+                    self._send_json(200, agent.agy.snapshot_account(str(body.get("label") or "")))
+                    return
+                if path == "/api/agy/account/switch":
+                    self._send_json(200, agent.agy.switch_account(str(body.get("email") or body.get("id") or "")))
+                    return
+                if path == "/api/agy/account/delete":
+                    self._send_json(200, agent.agy.delete_account(str(body.get("email") or body.get("id") or "")))
+                    return
+                if path == "/api/agy/run":
+                    self._send_json(200, agent.agy.start_job(
+                        prompt=str(body.get("prompt") or ""),
+                        cwd=str(body.get("cwd") or ""),
+                        model=str(body.get("model") or ""),
+                        effort=str(body.get("effort") or ""),
+                        conversation_id=str(body.get("conversation_id") or ""),
+                    ))
+                    return
+                if path == "/api/agy/stop":
+                    self._send_json(200, agent.agy.stop_job(str(body.get("job_id") or body.get("id") or "")))
+                    return
+
+                if path == "/api/antigem/import":
+                    cid = str(body.get("id") or body.get("chat_id") or "")
+                    max_m = int(body.get("max_messages") or 120)
+                    self._send_json(200, export_antigem_chat(chat_id=cid, max_messages=max_m))
+                    return
+
+                if path == "/api/pty/start":
+                    res = pty_mgr.start(
+                        cwd=str(body.get("cwd") or ""),
+                        rows=int(body.get("rows") or 32),
+                        cols=int(body.get("cols") or 80),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/pty/io":
+                    res = pty_mgr.io(str(body.get("session_id", "")), str(body.get("input", "")))
+                    if res is None:
+                        self._send_json(404, {"ok": False, "error": "Unknown PTY session"})
+                    else:
+                        self._send_json(200, res)
+                    return
+
+                if path == "/api/pty/resize":
+                    ok_r = pty_mgr.resize(str(body.get("session_id", "")), int(body.get("rows") or 32), int(body.get("cols") or 80))
+                    self._send_json(200, {"ok": ok_r})
+                    return
+
+                if path == "/api/pty/close":
+                    pty_mgr.close(str(body.get("session_id", "")))
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if path == "/api/backup":
+                    target = export_backup_archive(db_inst, vault_inst, body.get("dest_dir", str(Path.home() / ".jarvis-os" / "backups")))
+                    self._send_json(200, {"ok": True, "path": str(target)})
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    srv = ThreadedHTTPServer((host, port), Handler)
+    srv.pty_mgr = pty_mgr
+    srv.agent = agent
+    return srv
+
+
+def serve_forever(host: str = "127.0.0.1", port: int = 18765) -> None:
+    srv = None
+    chosen = port
+    for cand in [port, 18765, 18766, 18767, 18768]:
+        try:
+            srv = create_server(host=host, port=cand)
+            chosen = cand
+            break
+        except OSError:
+            continue
+    if srv is None:
+        raise RuntimeError("No free localhost bridge port")
+    url = f"http://{host}:{chosen}"
+    try:
+        bdir = Path.home() / ".jarvis-bridge"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "url").write_text(url, encoding="utf-8")
+        dl = Path("/sdcard/Download/.jarvis-bridge-url")
+        if dl.parent.is_dir():
+            dl.write_text(url, encoding="utf-8")
+    except Exception:
+        pass
+    print(f"JarvisOS Bridge Server listening on {url}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.pty_mgr.close_all()
+        srv.server_close()

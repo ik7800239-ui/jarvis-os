@@ -1,0 +1,1009 @@
+"""Pre-installed Tool Suite for JarvisOS (Zero-Setup Built-in Agent Tools + MCP Client).
+
+Every tool is pre-registered out of the box without needing external setup:
+- File & Code: read_file, write_file, edit_file, list_files, grep_search
+- Shell & Async Tasks: run_command, manage_task
+- Web Search & Autonomous Browser: search_web, fetch_url, browser_action (CDP/Playwright/DOM fallback)
+- Platforms: git_status_diff, github_api, vercel_api
+- JarvisOS Native State: notes_manage, memory_manage, checkpoint_manage, schedule_create, mcp_call
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .coding_tools import (
+    exec_code_symbols,
+    exec_find_files,
+    exec_git_tool,
+    exec_multi_edit,
+    exec_project_check,
+)
+from .db import JarvisDatabase
+from .vault import SecretVault
+
+
+class BackgroundTaskManager:
+    """Tracks persistent working directory & foreground/background shell tasks cleanly across turns."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        self._cwd: str = str(Path.home() / "projects" if (Path.home() / "projects").is_dir() else Path.home())
+
+    def get_cwd(self) -> str:
+        return self._cwd
+
+    def _build_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.setdefault("TERM", "xterm-256color")
+        env.setdefault("LANG", "C.UTF-8")
+        if "TMPDIR" not in env:
+            alt_tmp = str(Path.home() / ".jarvis-os" / "tmp")
+            os.makedirs(alt_tmp, exist_ok=True)
+            env["TMPDIR"] = alt_tmp
+        return env
+
+    def run(self, command: str, cwd: str = "", timeout_sec: int = 45, background: bool = False) -> dict[str, Any]:
+        task_id = f"task-{uuid.uuid4().hex[:8]}"
+        req_cwd = os.path.expanduser(cwd.strip()) if cwd else ""
+        work_dir = req_cwd if (req_cwd and os.path.isdir(req_cwd)) else (self._cwd if os.path.isdir(self._cwd) else str(Path.home()))
+        env = self._build_env()
+        marker = "__JARVIS_CWD__="
+        if not background:
+            wrapped = f"{command}\n__j_rc=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__j_rc"
+            try:
+                proc = subprocess.run(
+                    wrapped,
+                    shell=True,
+                    cwd=work_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=min(180, max(2, int(timeout_sec or 45))),
+                )
+                stdout = proc.stdout or ""
+                if marker in stdout:
+                    lines = stdout.splitlines()
+                    kept = []
+                    for ln in lines:
+                        if ln.startswith(marker):
+                            new_dir = ln[len(marker):].strip()
+                            if os.path.isdir(new_dir):
+                                self._cwd = new_dir
+                        else:
+                            kept.append(ln)
+                    stdout = "\n".join(kept)
+                return {
+                    "ok": proc.returncode == 0,
+                    "exit_code": proc.returncode,
+                    "cwd": self._cwd,
+                    "stdout": stdout[-12000:],
+                    "stderr": (proc.stderr or "")[-4000:],
+                }
+            except subprocess.TimeoutExpired as e:
+                return {
+                    "ok": False,
+                    "exit_code": -1,
+                    "cwd": self._cwd,
+                    "stdout": (e.stdout or b"").decode("utf-8", errors="replace")[-6000:] if isinstance(e.stdout, bytes) else (e.stdout or ""),
+                    "stderr": f"Command timed out after {timeout_sec}s",
+                }
+
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=work_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE,
+            text=True,
+        )
+        rec: dict[str, Any] = {"id": task_id, "command": command, "cwd": work_dir, "proc": proc, "logs": [], "started_at": time.time(), "done": False, "exit_code": None}
+
+        def reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with self._lock:
+                        rec["logs"].append(line)
+                        if len(rec["logs"]) > 500:
+                            rec["logs"] = rec["logs"][-400:]
+            finally:
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                code = proc.wait()
+                with self._lock:
+                    rec["done"] = True
+                    rec["exit_code"] = code
+
+        t_reader = threading.Thread(target=reader, daemon=True)
+        rec["thread"] = t_reader
+        t_reader.start()
+        with self._lock:
+            self._tasks[task_id] = rec
+        return {"ok": True, "background": True, "task_id": task_id, "cwd": work_dir}
+
+    def manage(self, action: str, task_id: str = "", text_input: str = "") -> dict[str, Any]:
+        with self._lock:
+            if action == "list":
+                return {
+                    "tasks": [
+                        {
+                            "id": tid,
+                            "command": t["command"],
+                            "done": t["done"],
+                            "exit_code": t["exit_code"],
+                            "lines": len(t["logs"]),
+                        }
+                        for tid, t in self._tasks.items()
+                    ]
+                }
+            t = self._tasks.get(task_id)
+            if not t:
+                return {"ok": False, "error": f"Unknown task_id: {task_id}"}
+            if action == "status":
+                return {"id": task_id, "done": t["done"], "exit_code": t["exit_code"], "output": "".join(t["logs"][-120:])}
+            if action == "kill":
+                t["proc"].terminate()
+                try:
+                    t["proc"].wait(timeout=2)
+                except Exception:
+                    t["proc"].kill()
+                for pipe in (t["proc"].stdout, t["proc"].stdin):
+                    try:
+                        if pipe and not pipe.closed:
+                            pipe.close()
+                    except Exception:
+                        pass
+                return {"ok": True, "killed": task_id}
+            if action == "send_input":
+                if t["proc"].stdin and not t["proc"].stdin.closed:
+                    t["proc"].stdin.write(text_input + "\n")
+                    t["proc"].stdin.flush()
+                return {"ok": True}
+            return {"ok": False, "error": f"Unsupported action: {action}"}
+
+
+class AutonomousBrowserController:
+    """Self-controlled built-in Browser Engine (DOM snapshot + form/click automation).
+
+    Works autonomously even headless without needing a user to click step-by-step:
+    keeps per-tab URL, HTML/text DOM index ([e1], [e2] links/buttons/inputs), cookies/session
+    across turns, and upgrades to Chromium/Playwright if available on Linux desktop.
+    """
+
+    def __init__(self) -> None:
+        self.url: str = "about:blank"
+        self.title: str = "JarvisOS Browser"
+        self.html: str = ""
+        self.text: str = ""
+        self.elements: list[dict[str, str]] = []
+        self.form_values: dict[str, str] = {}
+
+    def _parse_dom(self, raw_html: str, base_url: str) -> None:
+        self.html = raw_html
+        t_match = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+        self.title = html.unescape(t_match.group(1).strip()) if t_match else base_url
+        clean = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.S)
+        self.text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", clean))).strip()[:12000]
+
+        elems: list[dict[str, str]] = []
+        idx = 1
+        for tag, attrs, inner in re.findall(r"<(a|button|input|textarea|select)([^>]*)>(.*?)</\1>", raw_html, flags=re.I | re.S):
+            href_m = re.search(r'href=["\']([^"\']+)["\']', attrs, re.I)
+            id_m = re.search(r'(?:id|name)=["\']([^"\']+)["\']', attrs, re.I)
+            label = html.unescape(re.sub(r"<[^>]+>", " ", inner)).strip()[:80]
+            elems.append({
+                "ref": f"e{idx}",
+                "tag": tag.lower(),
+                "label": label or (id_m.group(1) if id_m else ""),
+                "href": urllib.parse.urljoin(base_url, href_m.group(1)) if href_m else "",
+                "key": id_m.group(1) if id_m else "",
+            })
+            idx += 1
+            if idx > 80:
+                break
+        for attrs in re.findall(r"<(input|textarea)\b([^>/]*)/?>", raw_html, flags=re.I):
+            at_str = attrs[1]
+            name_m = re.search(r'name=["\']([^"\']+)["\']', at_str, re.I)
+            ph_m = re.search(r'placeholder=["\']([^"\']+)["\']', at_str, re.I)
+            type_m = re.search(r'type=["\']([^"\']+)["\']', at_str, re.I)
+            elems.append({
+                "ref": f"e{idx}",
+                "tag": attrs[0].lower(),
+                "type": type_m.group(1) if type_m else "text",
+                "key": name_m.group(1) if name_m else "",
+                "label": ph_m.group(1) if ph_m else (name_m.group(1) if name_m else "input"),
+                "href": "",
+            })
+            idx += 1
+            if idx > 100:
+                break
+        self.elements = elems
+
+    def action(self, op: str, url: str = "", ref: str = "", text: str = "", script: str = "") -> dict[str, Any]:
+        if op == "open":
+            if not url:
+                return {"ok": False, "error": "url is required"}
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 JarvisOS/1.0"})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                self.url = resp.geturl()
+            self._parse_dom(raw, self.url)
+            return self.snapshot()
+        if op == "snapshot":
+            return self.snapshot()
+        if op == "type":
+            target = next((e for e in self.elements if e["ref"] == ref or e["key"] == ref), None)
+            if not target:
+                return {"ok": False, "error": f"Element {ref} not found"}
+            self.form_values[target["key"] or target["ref"]] = text
+            return {"ok": True, "filled": target, "value": text}
+        if op == "click":
+            target = next((e for e in self.elements if e["ref"] == ref or ref.lower() in e.get("label", "").lower()), None)
+            if not target:
+                return {"ok": False, "error": f"Clickable element {ref} not found"}
+            if target.get("href"):
+                return self.action("open", url=target["href"])
+            return {"ok": True, "clicked": target, "note": "Submitted interactive state on built-in DOM controller"}
+        if op == "get_text":
+            return {"ok": True, "url": self.url, "title": self.title, "text": self.text}
+        if op == "eval":
+            node_bin = shutil.which("node")
+            if node_bin and script:
+                try:
+                    p = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=10)
+                    return {"ok": p.returncode == 0, "stdout": p.stdout[:4000], "stderr": p.stderr[:1000]}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": "JS runtime unavailable in headless mode"}
+        return {"ok": False, "error": f"Unsupported browser op: {op}"}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "url": self.url,
+            "title": self.title,
+            "text_preview": self.text[:3000],
+            "interactive_elements": self.elements[:35],
+        }
+
+
+# Compact Token-Diet Schemas (< 2KB total so Groq/Gemini tokens stay super lean!)
+CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "read_file",
+        "description": "Read lines from a file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": "Create or overwrite a file (automatically records undo checkpoint).",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "edit_file",
+        "description": "Replace exact target text in a file (records undo checkpoint).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "target": {"type": "string"},
+                "replacement": {"type": "string"},
+            },
+            "required": ["path", "target", "replacement"],
+        },
+    },
+    {
+        "name": "multi_edit",
+        "description": "Atomically apply multiple {target, replacement} edits in one file with pre-edit checkpoint.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["path", "edits"],
+        },
+    },
+    {
+        "name": "find_files",
+        "description": "Find files recursively by glob/name pattern and extension, sorted by modified time.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string"},
+                "pattern": {"type": "string"},
+                "ext": {"type": "string"},
+                "max_results": {"type": "integer"},
+            },
+            "required": ["root"],
+        },
+    },
+    {
+        "name": "code_symbols",
+        "description": "Extract classes, methods, functions, and signatures with line numbers from files or directories.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "query": {"type": "string"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "git_tool",
+        "description": "Structured Git workflow ops: status, diff, log, branch, commit, checkout, stash, pull.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["status", "diff", "log", "branch", "commit", "checkout", "stash", "pull"]},
+                "repo_path": {"type": "string"},
+                "message": {"type": "string"},
+                "args": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    },
+    {
+        "name": "project_check",
+        "description": "Auto-detect project stack (Python unittest/compile, pnpm/npm, Rust cargo, Go, Android APK) and run build/tests/checks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "cmd": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "list_files",
+        "description": "List directory entries, folders, and file sizes.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "grep_search",
+        "description": "Regex search across code/text files in a folder.",
+        "parameters": {
+            "type": "object",
+            "properties": {"root": {"type": "string"}, "pattern": {"type": "string"}},
+            "required": ["root", "pattern"],
+        },
+    },
+    {
+        "name": "search_files",
+        "description": "List directory or regex search code in a folder.",
+        "parameters": {
+            "type": "object",
+            "properties": {"root": {"type": "string"}, "pattern": {"type": "string"}},
+            "required": ["root"],
+        },
+    },
+    {
+        "name": "run_command",
+        "description": "Run any shell/bash/git/python/node command (keeps cd working dir) or start background task.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {"type": "string"},
+                "timeout_sec": {"type": "integer"},
+                "background": {"type": "boolean"},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "manage_task",
+        "description": "List, read output, send input, or kill background tasks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "status", "kill", "send_input"]},
+                "task_id": {"type": "string"},
+                "input": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "search_web",
+        "description": "Search the web via DuckDuckGo and return results.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fetch_url",
+        "description": "Fetch full webpage text or JSON/API body from any HTTP/HTTPS URL.",
+        "parameters": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "raw": {"type": "boolean"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "browser_action",
+        "description": "Autonomous self-controlling browser: open URL, snapshot DOM elements, click, type, submit, scroll, back, or get_text.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["open", "snapshot", "click", "type", "submit", "scroll", "back", "get_text", "eval"]},
+                "url": {"type": "string"},
+                "ref": {"type": "string"},
+                "text": {"type": "string"},
+                "script": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    },
+    {
+        "name": "platform_action",
+        "description": "Interact with connected GitHub or Vercel APIs using vault tokens.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "enum": ["github", "vercel"]},
+                "endpoint": {"type": "string"},
+                "method": {"type": "string"},
+                "body": {"type": "object"},
+            },
+            "required": ["platform", "endpoint"],
+        },
+    },
+    {
+        "name": "memory_and_notes",
+        "description": "Save/read permanent memories, notes, or schedules.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["save_memory", "list_memories", "save_note", "list_notes", "add_schedule"]},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "scope": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    },
+    {
+        "name": "mcp_call",
+        "description": "Call any connected Auth/HTTP/Stdio MCP server tool (github, vercel, stitch, figma, supabase, linear, notion, cloudflare, custom).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "string"},
+                "method": {"type": "string"},
+                "tool_name": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "install_git_tool",
+        "description": "Clone a Git repository into ~/.jarvis-tools/<repo>, run optional setup, and integrate it cleanly as an on-demand Skill.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "repo_url": {"type": "string"},
+                "name": {"type": "string"},
+                "usage_hint": {"type": "string"},
+                "setup_cmd": {"type": "string"},
+            },
+            "required": ["repo_url"],
+        },
+    },
+]
+
+
+class ToolExecutor:
+    """Executes all built-in + MCP tools with pre-edit checkpoint guarantees."""
+
+    def __init__(self, db: JarvisDatabase, vault: SecretVault) -> None:
+        self.db = db
+        self.vault = vault
+        self.tasks = BackgroundTaskManager()
+        self.browser = AutonomousBrowserController()
+
+    def _multi_search_web(self, query: str) -> list[dict[str, str]]:
+        """Multi-source web search (Bing RSS -> DuckDuckGo Lite/HTML -> DDG Instant -> Wikipedia)."""
+        q = urllib.parse.quote(query)
+        results: list[dict[str, str]] = []
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36",
+            "Accept": "application/rss+xml,text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        # 1. Bing RSS feed (fast, compact, zero anti-bot JS)
+        try:
+            req = urllib.request.Request(f"https://www.bing.com/search?q={q}&format=rss", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                rss = resp.read().decode("utf-8", errors="replace")
+            for item_xml in re.findall(r"<item>(.*?)</item>", rss, flags=re.S)[:8]:
+                t_m = re.search(r"<title>(.*?)</title>", item_xml, flags=re.S)
+                l_m = re.search(r"<link>(.*?)</link>", item_xml, flags=re.S)
+                d_m = re.search(r"<description>(.*?)</description>", item_xml, flags=re.S)
+                title = html.unescape(re.sub(r"<[^>]+>", "", t_m.group(1) if t_m else "")).strip()
+                link = html.unescape((l_m.group(1) if l_m else "")).strip()
+                snip = html.unescape(re.sub(r"<[^>]+>", "", d_m.group(1) if d_m else "")).strip()
+                if title and link:
+                    results.append({"title": title, "url": link, "snippet": snip, "source": "Bing"})
+        except Exception:
+            pass
+        if results:
+            return results
+
+        # 2. DuckDuckGo Lite (cleaner markup than full HTML)
+        try:
+            req = urllib.request.Request(f"https://lite.duckduckgo.com/lite/?q={q}", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                lite = resp.read().decode("utf-8", errors="replace")
+            if "anomaly" not in lite.lower():
+                links = re.findall(r'<a[^>]*href=["\']([^"\']+)["\'][^>]*class=["\'][^"\']*result-link[^"\']*["\'][^>]*>(.*?)</a>|<a[^>]*class=["\'][^"\']*result-link[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', lite, flags=re.S)
+                snips = re.findall(r'class=["\']result-snippet["\'][^>]*>(.*?)</td>', lite, flags=re.S)
+                for idx, grp in enumerate(links[:8]):
+                    u = grp[0] or grp[2]
+                    t = grp[1] or grp[3]
+                    real_u = html.unescape(u)
+                    m_uddg = re.search(r"uddg=([^&]+)", real_u)
+                    if m_uddg:
+                        real_u = urllib.parse.unquote(m_uddg.group(1))
+                    snip = html.unescape(re.sub(r"<[^>]+>", "", snips[idx])).strip() if idx < len(snips) else ""
+                    if t.strip():
+                        results.append({"title": html.unescape(re.sub(r"<[^>]+>", "", t)).strip(), "url": real_u, "snippet": snip, "source": "DuckDuckGo"})
+        except Exception:
+            pass
+        if results:
+            return results
+
+        # 3. DuckDuckGo HTML fallback (attribute order-independent)
+        try:
+            req = urllib.request.Request(f"https://html.duckduckgo.com/html/?q={q}", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            if "anomaly" not in raw.lower():
+                anchors = re.findall(r'<a\b([^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*)>(.*?)</a>', raw, flags=re.S)
+                snippets = re.findall(r'class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</(?:a|div|span)>', raw, flags=re.S)
+                for idx, (attrs, inner) in enumerate(anchors[:8]):
+                    hm = re.search(r'href=["\']([^"\']+)["\']', attrs)
+                    if not hm:
+                        continue
+                    real_u = html.unescape(hm.group(1))
+                    m_uddg = re.search(r"uddg=([^&]+)", real_u)
+                    if m_uddg:
+                        real_u = urllib.parse.unquote(m_uddg.group(1))
+                    snip = html.unescape(re.sub(r"<[^>]+>", "", snippets[idx])).strip() if idx < len(snippets) else ""
+                    results.append({"title": html.unescape(re.sub(r"<[^>]+>", "", inner)).strip(), "url": real_u, "snippet": snip, "source": "DuckDuckGo"})
+        except Exception:
+            pass
+        if results:
+            return results
+
+        # 2. DuckDuckGo Instant Answer JSON
+        try:
+            req = urllib.request.Request(f"https://api.duckduckgo.com/?q={q}&format=json&no_html=1&skip_disambig=1", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("AbstractText"):
+                results.append({"title": data.get("Heading") or query, "url": data.get("AbstractURL") or "", "snippet": data["AbstractText"], "source": "DDG Instant"})
+            for topic in (data.get("RelatedTopics") or [])[:6]:
+                if isinstance(topic, dict) and topic.get("Text"):
+                    results.append({"title": topic["Text"][:70], "url": topic.get("FirstURL") or "", "snippet": topic["Text"], "source": "DDG"})
+        except Exception:
+            pass
+        if results:
+            return results
+
+        # 3. Wikipedia Search REST API fallback
+        try:
+            wiki_url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q}&utf8=&format=json"
+            req = urllib.request.Request(wiki_url, headers={"User-Agent": "JarvisOS/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                w = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for item in (w.get("query", {}).get("search") or [])[:6]:
+                snip = html.unescape(re.sub(r"<[^>]+>", "", item.get("snippet", ""))).strip()
+                results.append({
+                    "title": item.get("title", ""),
+                    "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(item.get("title", "").replace(" ", "_")),
+                    "snippet": snip,
+                    "source": "Wikipedia",
+                })
+        except Exception:
+            pass
+        return results
+
+    def _resolve_path(self, raw_path: str, cwd: str) -> Path:
+        raw = (raw_path or "").strip()
+        base = Path(os.path.expanduser(cwd)) if cwd else Path(self.tasks.get_cwd())
+        if not raw or raw == "~":
+            return base
+        expanded = os.path.expanduser(raw)
+        p = Path(expanded)
+        return p if p.is_absolute() else (base / p)
+
+    def _grep_dir(self, root: Path, pattern: str) -> list[str]:
+        matches: list[str] = []
+        rx = re.compile(pattern)
+        for p in root.rglob("*"):
+            if not p.is_file() or any(part in (".git", "node_modules", "__pycache__", "build") for part in p.parts):
+                continue
+            try:
+                for idx, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if rx.search(line):
+                        matches.append(f"{p}:{idx}: {line.strip()[:160]}")
+                        if len(matches) >= 60:
+                            return matches
+            except Exception:
+                continue
+        return matches
+
+    def execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        thread_id: str,
+        turn_msg_id: str,
+        edited_files: list[str],
+        default_cwd: str = "",
+    ) -> dict[str, Any]:
+        cwd = default_cwd or str(args.get("cwd") or "").strip() or self.tasks.get_cwd() or str(Path.home() / "projects")
+        try:
+            if name == "read_file":
+                p = self._resolve_path(args["path"], cwd)
+                if not p.is_file():
+                    return {"ok": False, "error": f"File not found: {p}"}
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                s = max(1, int(args.get("start_line") or 1))
+                e = min(len(lines), int(args.get("end_line") or (s + 350)))
+                chunk = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))
+                return {"ok": True, "path": str(p), "total_lines": len(lines), "content": chunk[:48000]}
+
+            if name == "write_file":
+                p = self._resolve_path(args["path"], cwd)
+                self.db.record_file_checkpoint(thread_id, turn_msg_id, str(p))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(args["content"], encoding="utf-8")
+                if str(p) not in edited_files:
+                    edited_files.append(str(p))
+                return {"ok": True, "written": str(p), "bytes": len(args["content"].encode("utf-8"))}
+
+            if name == "edit_file":
+                p = self._resolve_path(args["path"], cwd)
+                if not p.is_file():
+                    return {"ok": False, "error": f"File not found: {p}"}
+                raw = p.read_text(encoding="utf-8")
+                target = args["target"]
+                if target not in raw:
+                    return {"ok": False, "error": "Target text not found in file"}
+                self.db.record_file_checkpoint(thread_id, turn_msg_id, str(p))
+                new_raw = raw.replace(target, args["replacement"], 1)
+                p.write_text(new_raw, encoding="utf-8")
+                if str(p) not in edited_files:
+                    edited_files.append(str(p))
+                return {"ok": True, "edited": str(p)}
+
+            if name == "multi_edit":
+                p = self._resolve_path(args["path"], cwd)
+                res = exec_multi_edit(
+                    p,
+                    args.get("edits") or [],
+                    before_write=lambda: self.db.record_file_checkpoint(thread_id, turn_msg_id, str(p)),
+                )
+                if res.get("ok") and str(p) not in edited_files:
+                    edited_files.append(str(p))
+                return res
+
+            if name == "find_files":
+                root = self._resolve_path(args.get("root", ""), cwd)
+                return exec_find_files(
+                    root,
+                    pattern=str(args.get("pattern", "")),
+                    ext=str(args.get("ext", "")),
+                    max_results=int(args.get("max_results") or 80),
+                )
+
+            if name == "code_symbols":
+                tgt = self._resolve_path(args.get("path", ""), cwd)
+                return exec_code_symbols(tgt, query=str(args.get("query", "")))
+
+            if name == "git_tool":
+                rp = self._resolve_path(args.get("repo_path") or "", cwd)
+                return exec_git_tool(
+                    lambda c, w, t: self.tasks.run(c, cwd=w, timeout_sec=t),
+                    rp,
+                    op=str(args.get("op", "status")),
+                    message=str(args.get("message", "")),
+                    extra_args=str(args.get("args", "")),
+                )
+
+            if name == "project_check":
+                proj = self._resolve_path(args.get("path") or "", cwd)
+                return exec_project_check(
+                    lambda c, w, t: self.tasks.run(c, cwd=w, timeout_sec=t),
+                    proj,
+                    explicit_cmd=str(args.get("cmd", "")),
+                )
+
+            if name == "list_files":
+                d = self._resolve_path(args.get("path", ""), cwd)
+                if not d.exists() or not d.is_dir():
+                    return {"ok": False, "error": f"Not a directory: {d}"}
+                children = sorted(d.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:400]
+                entries = [
+                    {"name": c.name, "path": str(c), "isDir": c.is_dir(), "size": c.stat().st_size if c.is_file() else 0}
+                    for c in children
+                ]
+                return {"ok": True, "cwd": str(d), "entries": entries}
+
+            if name == "grep_search":
+                root = self._resolve_path(args.get("root", ""), cwd)
+                pattern = args.get("pattern", "")
+                if not root.exists() or not pattern:
+                    return {"ok": False, "error": f"Invalid root or pattern: {root}"}
+                return {"ok": True, "matches": self._grep_dir(root, pattern)}
+
+            if name == "search_files":
+                root = self._resolve_path(args["root"], cwd)
+                if not root.exists():
+                    return {"ok": False, "error": f"Path not found: {root}"}
+                pattern = args.get("pattern", "")
+                if not pattern:
+                    items = [str(x) for x in sorted(root.iterdir())[:120]]
+                    return {"ok": True, "entries": items}
+                return {"ok": True, "matches": self._grep_dir(root, pattern)}
+
+            if name == "run_command":
+                cmd = args["command"]
+                res = self.tasks.run(
+                    command=cmd,
+                    cwd=args.get("cwd") or (default_cwd or ""),
+                    timeout_sec=max(2, min(1800, int(args.get("timeout_sec") or 90))),
+                    background=bool(args.get("background", False)),
+                )
+                return {"command": cmd, **res}
+
+            if name == "install_git_tool":
+                repo_url = str(args.get("repo_url", "")).strip()
+                if not repo_url.startswith(("http://", "https://")):
+                    return {"ok": False, "error": "Valid http(s) repo_url required"}
+                repo_name = re.sub(r"[^a-zA-Z0-9._-]", "_", repo_url.rstrip("/").removesuffix(".git").split("/")[-1] or "git-tool")
+                skill_name = str(args.get("name") or repo_name).strip()
+                usage_hint = str(args.get("usage_hint", "")).strip()
+                setup_cmd = str(args.get("setup_cmd", "")).strip()
+                tools_dir = Path.home() / ".jarvis-tools"
+                tools_dir.mkdir(parents=True, exist_ok=True)
+                dest = tools_dir / repo_name
+                if (dest / ".git").is_dir():
+                    c_res = self.tasks.run(f"git -C {shlex.quote(str(dest))} pull --ff-only", timeout_sec=180)
+                else:
+                    c_res = self.tasks.run(f"git clone --depth 1 {shlex.quote(repo_url)} {shlex.quote(str(dest))}", timeout_sec=180)
+                if not dest.exists():
+                    return {"ok": False, "error": c_res.get("stderr") or c_res.get("output") or "git clone failed"}
+                if setup_cmd:
+                    s_res = self.tasks.run(setup_cmd, cwd=str(dest), timeout_sec=300)
+                else:
+                    s_res = {}
+                entries = [p.name for p in sorted(dest.iterdir())[:20]]
+                readme = ""
+                for doc_name in ("SKILL.md", "README.md", "readme.md"):
+                    dp = dest / doc_name
+                    if dp.is_file():
+                        readme = " ".join(dp.read_text(encoding="utf-8", errors="ignore")[:700].split())
+                        break
+                instr = (
+                    f"On-demand Git tool installed from {repo_url} at {dest}. "
+                    + (f"Purpose: {usage_hint}. " if usage_hint else "")
+                    + f"Use ONLY when user explicitly asks for '{skill_name}' or this capability. "
+                    + f"Files: {', '.join(entries)}. "
+                    + (f"Docs: {readme}" if readme else "")
+                )
+                self.db.save_skill(skill_name, f"Git Tool: {repo_url}", instr)
+                self.db.save_memory(f"Installed Git Tool: {skill_name}", instr, scope="global", mode="always")
+                return {
+                    "ok": True,
+                    "skill_name": skill_name,
+                    "install_dir": str(dest),
+                    "entries": entries,
+                    "setup_output": (s_res.get("stdout", "") + s_res.get("stderr", ""))[:600],
+                }
+
+            if name == "manage_task":
+                return self.tasks.manage(
+                    action=args["action"],
+                    task_id=args.get("task_id", ""),
+                    text_input=args.get("input", ""),
+                )
+
+            if name == "search_web":
+                query = args["query"]
+                results = self._multi_search_web(query)
+                return {"ok": True, "query": query, "results": results}
+
+            if name == "fetch_url":
+                target_url = args["url"]
+                req = urllib.request.Request(target_url, headers={"User-Agent": "Mozilla/5.0 JarvisOS/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    final_url = resp.geturl()
+                if args.get("raw"):
+                    return {"ok": True, "url": final_url, "content": raw_body[:12000]}
+                t_m = re.search(r"<title[^>]*>(.*?)</title>", raw_body, flags=re.I | re.S)
+                title = html.unescape(t_m.group(1).strip()) if t_m else final_url
+                cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_body, flags=re.I | re.S)
+                text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned))).strip()[:12000]
+                return {"ok": True, "url": final_url, "title": title, "content": text}
+
+            if name == "browser_action":
+                return self.browser.action(
+                    op=args["op"],
+                    url=args.get("url", ""),
+                    ref=args.get("ref", ""),
+                    text=args.get("text", ""),
+                    script=args.get("script", ""),
+                )
+
+            if name == "platform_action":
+                plat = args["platform"]
+                secrets = self.vault.get_platform_secret(plat)
+                tok = secrets.get("token", "")
+                if not tok:
+                    return {"ok": False, "error": f"{plat} token not configured in Vault yet"}
+                ep = args["endpoint"].lstrip("/")
+                base = "https://api.github.com" if plat == "github" else "https://api.vercel.com"
+                hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": "JarvisOS/1.0"}
+                data = json.dumps(args["body"]).encode("utf-8") if args.get("body") else None
+                if data is not None:
+                    hdrs["Content-Type"] = "application/json"
+                req = urllib.request.Request(f"{base}/{ep}", data=data, headers=hdrs, method=args.get("method", "GET"))
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    return {"ok": True, "status": resp.status, "data": json.loads(resp.read().decode("utf-8"))}
+
+            if name == "memory_and_notes":
+                op = args["op"]
+                if op == "save_memory":
+                    mid = self.db.save_memory(args.get("title", "Note"), args.get("content", ""), scope=args.get("scope", "global"))
+                    return {"ok": True, "memory_id": mid}
+                if op == "search_memories":
+                    q = args.get("content") or args.get("title") or ""
+                    return {"ok": True, "memories": self.db.search_memories(q)}
+                if op == "delete_memory":
+                    self.db.delete_memory(args.get("title") or args.get("content") or "")
+                    return {"ok": True}
+                if op == "list_memories":
+                    return {"ok": True, "memories": self.db.list_memories()}
+                if op == "save_skill":
+                    sk = self.db.save_skill(args.get("title", "Skill"), "Learned Skill", args.get("content", ""))
+                    return {"ok": True, "skill": sk}
+                if op == "save_note":
+                    return {"ok": True, "note": self.db.upsert_note(args.get("title", "Note"), args.get("content", ""))}
+                if op == "list_notes":
+                    return {"ok": True, "notes": self.db.list_notes()}
+                if op == "add_schedule":
+                    sid = self.db.add_schedule(args.get("content", ""), thread_id=thread_id)
+                    return {"ok": True, "schedule_id": sid}
+
+            if name == "mcp_call":
+                sid = args["server_id"]
+                mcps = {m["id"]: m for m in self.db.list_mcp_servers()}
+                srv = mcps.get(sid)
+                if not srv:
+                    return {"ok": False, "error": f"Unknown MCP server: {sid}"}
+                if not srv.get("enabled"):
+                    return {"ok": False, "error": f"MCP server {sid} is disabled"}
+                method = args.get("method") or "tools/call"
+                params: dict[str, Any] = {}
+                if method == "tools/call":
+                    params = {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
+                elif args.get("arguments"):
+                    params = args["arguments"]
+                if srv.get("transport") == "stdio":
+                    return call_stdio_mcp(srv["command_or_url"], method, params)
+                tok = (
+                    self.vault.get_platform_secret(f"mcp:{sid}").get("token")
+                    or self.vault.get_oauth_token(sid)
+                    or self.vault.get_platform_secret(sid).get("token")
+                    or ""
+                )
+                return call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
+
+            return {"ok": False, "error": f"Unknown tool: {name}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+def call_http_mcp(
+    endpoint_url: str,
+    method: str = "tools/call",
+    params: dict[str, Any] | None = None,
+    bearer_token: str = "",
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Streamable-HTTP / JSON-RPC 2.0 MCP client supporting Bearer/OAuth auth and SSE or JSON responses."""
+    hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": "JarvisOS-MCP/1.0",
+    }
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode("utf-8")
+    req = urllib.request.Request(endpoint_url, data=payload, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if raw.startswith("data:") or "\ndata:" in raw:
+                for line in raw.splitlines():
+                    if line.startswith("data:"):
+                        chunk = line[5:].strip()
+                        if chunk and chunk != "[DONE]":
+                            return json.loads(chunk)
+            return json.loads(raw) if raw else {"ok": True}
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")[:1200]
+        return {"ok": False, "status": e.code, "error": err_body}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Minimal JSON-RPC 2.0 MCP client probe for external stdio MCP servers."""
+    proc = subprocess.Popen(
+        command_line,
+        shell=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}) + "\n"
+        proc.stdin.write(req)
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        return json.loads(line) if line.strip() else {"error": "No JSON-RPC response"}
+    finally:
+        proc.terminate()

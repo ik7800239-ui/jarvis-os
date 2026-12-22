@@ -1,0 +1,2275 @@
+package com.israil.jarvisos;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.MediaStore;
+import android.provider.Settings;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.util.Base64;
+import android.view.View;
+import android.webkit.ConsoleMessage;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Main Workspace Hosting AntiGem-Parity UI WebView + Built-In Self-Controlling Browser WebView.
+ */
+public class MainActivity extends Activity implements AgentNativeEngine.BrowserBridge {
+    private WebView uiWeb;
+    private WebView browserWeb;
+    private FrameLayout rootFrame;
+    private FrameLayout bannerContainer;
+    private LevelPlayAdsManager adsManager;
+    private static volatile java.lang.ref.WeakReference<MainActivity> activeUiRef = new java.lang.ref.WeakReference<>(null);
+    private JarvisDbHelper db;
+    private AgentNativeEngine engine;
+    private JarvisPty ptyManager;
+    private TextToSpeech tts;
+    private SpeechRecognizer sr;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final JSONArray browserLogs = new JSONArray();
+    private static final String DEFAULT_ANDROID_CLIENT_ID = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com";
+    private static final String ANDROID_REDIRECT_URI = "com.example.jarvis:/oauth2redirect";
+    private static final String LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth2callback";
+    private static final String GOOGLE_OAUTH_SCOPES = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+    private volatile String pendingAuthProvider = "google_oauth";
+    private volatile String pendingPkceVerifier = "";
+    private volatile String pendingPkceClientId = "";
+    private volatile String pendingPkceRedirectUri = ANDROID_REDIRECT_URI;
+    private volatile java.net.ServerSocket activeLoopbackSocket = null;
+    private volatile java.net.ServerSocket activeBridgeSetupSocket = null;
+    private static final int REQ_CAMERA = 301;
+    private static final int REQ_PHOTO = 302;
+    private static final int REQ_DOC = 303;
+    private static final int REQ_VIDEO = 304;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        activeUiRef = new java.lang.ref.WeakReference<>(this);
+        db = new JarvisDbHelper(this);
+
+        LinearLayout rootContainer = new LinearLayout(this);
+        rootContainer.setOrientation(LinearLayout.VERTICAL);
+        rootContainer.setBackgroundColor(Color.parseColor("#0B1020"));
+
+        rootFrame = new FrameLayout(this);
+        rootFrame.setBackgroundColor(Color.parseColor("#0B1020"));
+
+        // Secondary Self-Controlling Built-In WebView Browser (strictly non-auth browsing)
+        browserWeb = new WebView(this);
+        browserWeb.setVisibility(View.GONE);
+        WebSettings bs = browserWeb.getSettings();
+        bs.setJavaScriptEnabled(true);
+        bs.setDomStorageEnabled(true);
+        bs.setDatabaseEnabled(true);
+        browserWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                uiWeb.post(() -> uiWeb.evaluateJavascript("window.onBrowserUrlChange && window.onBrowserUrlChange(" + JSONObject.quote(url) + ");", null));
+            }
+        });
+        browserWeb.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                if (cm != null) {
+                    synchronized (browserLogs) {
+                        if (browserLogs.length() > 80) browserLogs.remove(0);
+                        browserLogs.put(cm.messageLevel().name() + ": " + cm.message());
+                    }
+                }
+                return super.onConsoleMessage(cm);
+            }
+        });
+        browserWeb.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+            if (fileName == null || fileName.trim().isEmpty()) fileName = "jarvis-download.bin";
+            final String safeName = fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+            try {
+                if (url != null && url.startsWith("data:")) {
+                    int comma = url.indexOf(',');
+                    if (comma > 0) {
+                        byte[] raw = url.substring(0, comma).contains(";base64")
+                                ? Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+                                : url.substring(comma + 1).getBytes(StandardCharsets.UTF_8);
+                        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                        if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) {
+                            File out = new File(dlDir, safeName);
+                            try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(raw); }
+                            Toast.makeText(MainActivity.this, "Saved -> Download/" + safeName, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                    }
+                }
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm != null && url != null && url.startsWith("http")) {
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    req.setMimeType(mimetype);
+                    if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setTitle(safeName);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
+                    dm.enqueue(req);
+                    Toast.makeText(MainActivity.this, "Downloading " + safeName + " -> Download/", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+            } catch (Exception ignored) {}
+            // Direct fallback stream when DownloadManager fails or isn't supported
+            if (url != null && url.startsWith("http")) {
+                new Thread(() -> {
+                    try {
+                        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                        c.setConnectTimeout(15000);
+                        c.setReadTimeout(60000);
+                        c.setInstanceFollowRedirects(true);
+                        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                        if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) {
+                            File out = new File(dlDir, safeName);
+                            try (InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(out)) {
+                                byte[] buf = new byte[8192];
+                                int r;
+                                while ((r = is.read(buf)) != -1) fos.write(buf, 0, r);
+                            }
+                            mainHandler.post(() -> Toast.makeText(MainActivity.this, "Downloaded -> Download/" + safeName, Toast.LENGTH_LONG).show());
+                        }
+                    } catch (Exception ex) {
+                        mainHandler.post(() -> Toast.makeText(MainActivity.this, "Download failed: " + ex.getMessage(), Toast.LENGTH_LONG).show());
+                    }
+                }).start();
+            }
+        });
+
+        // Main AntiGem-Style Full Workspace UI WebView
+        uiWeb = new WebView(this);
+        WebSettings us = uiWeb.getSettings();
+        us.setJavaScriptEnabled(true);
+        us.setDomStorageEnabled(true);
+        us.setAllowFileAccess(true);
+        us.setAllowFileAccessFromFileURLs(true);
+        us.setAllowUniversalAccessFromFileURLs(true);
+        uiWeb.setBackgroundColor(Color.parseColor("#0B1020"));
+
+        engine = new AgentNativeEngine(this, db, this);
+        ptyManager = new JarvisPty(this);
+        uiWeb.addJavascriptInterface(new JsBridge(), "JarvisBridge");
+        uiWeb.setWebViewClient(new WebViewClient());
+        uiWeb.setWebChromeClient(new WebChromeClient());
+
+        rootFrame.addView(uiWeb, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        bp.topMargin = (int) (116 * getResources().getDisplayMetrics().density);
+        bp.bottomMargin = (int) (10 * getResources().getDisplayMetrics().density);
+        rootFrame.addView(browserWeb, bp);
+
+        rootContainer.addView(rootFrame, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        bannerContainer = new FrameLayout(this);
+        bannerContainer.setBackgroundColor(Color.parseColor("#0B1020"));
+        bannerContainer.setVisibility(View.INVISIBLE);
+        rootContainer.addView(bannerContainer, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
+
+        setContentView(rootContainer);
+
+        adsManager = new LevelPlayAdsManager(this, db);
+        adsManager.setStatusListener(() -> {
+            if (adsManager != null && uiWeb != null) {
+                uiWeb.post(() -> uiWeb.evaluateJavascript(
+                        "window.onAdsStatusUpdated && window.onAdsStatusUpdated(" + adsManager.getStatusJson().toString() + ");", null));
+            }
+        });
+        adsManager.init(bannerContainer);
+
+        tts = new TextToSpeech(this, status -> {
+            if (status == TextToSpeech.SUCCESS) {
+                tts.setLanguage(new Locale("en", "IN"));
+            }
+        });
+
+        requestRuntimePermissions();
+        uiWeb.loadUrl("file:///android_asset/ui/index.html");
+        handleAuthIntent(getIntent());
+        handleCoderTaskIntent(getIntent());
+        new Thread(() -> {
+            try { db.getCatalogStatsJson(); } catch (Exception ignored) {}
+            engine.ensureBuiltInEnv();
+            engine.stageBridgeAssetToDownloads();
+            if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+                engine.trySilentWakeTermuxBridge();
+                for (int w = 0; w < 8; w++) {
+                    try { Thread.sleep(200); } catch (Exception ignored) {}
+                    if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
+                }
+            }
+            boolean upgradedAny = false;
+            for (String b : engine.listLiveBridgeUrls()) {
+                try {
+                    JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
+                    JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
+                    boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")));
+                    if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
+                        upgradedAny = true;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (upgradedAny) {
+                try { Thread.sleep(900); } catch (Exception ignored) {}
+            }
+            final String capsJson = engine.probeCapabilitiesJson();
+            final String agyJson = engine.getAgyStatusJson(false);
+            mainHandler.postDelayed(() -> {
+                uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsJson + ");", null);
+                uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null);
+            }, 350);
+            try {
+                if (db.listThreads("").length() == 0 && !engine.listLiveBridgeUrls().isEmpty()) {
+                    JSONObject syncRes = engine.syncAntigemChatsBridge("", 60, true);
+                    if (syncRes.optBoolean("ok", false)) {
+                        syncRes.put("silent", true);
+                        final String sJson = syncRes.toString();
+                        mainHandler.postDelayed(() -> uiWeb.evaluateJavascript(
+                                "window.onAntigemChatsImported && window.onAntigemChatsImported(" + sJson + ");", null), 450);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }, "jarvis-termux-warmup").start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAuthIntent(intent);
+        handleCoderTaskIntent(intent);
+    }
+
+    private void handleCoderTaskIntent(Intent intent) {
+        if (intent == null || !JarvisCoderReceiver.ACTION_RUN_CODER_TASK.equals(intent.getAction())) return;
+        final String tid = intent.getStringExtra("thread_id");
+        final String prompt = intent.getStringExtra("prompt");
+        if (tid != null && !tid.isEmpty()) {
+            mainHandler.postDelayed(() -> {
+                if (uiWeb != null) {
+                    uiWeb.evaluateJavascript("window.onExternalCoderThreadUpdated && window.onExternalCoderThreadUpdated("
+                            + JSONObject.quote(tid) + "," + JSONObject.quote(prompt == null ? "" : prompt) + ");", null);
+                }
+            }, 450);
+        }
+    }
+
+    public static void notifyExternalCoderThreadUpdate(final String threadId) {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null) return;
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onExternalCoderThreadUpdated && window.onExternalCoderThreadUpdated(" + JSONObject.quote(threadId == null ? "" : threadId) + ");", null));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 102 && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            try {
+                startActivityForResult(new Intent(MediaStore.ACTION_IMAGE_CAPTURE), REQ_CAMERA);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        new Thread(() -> {
+            try {
+                File dir = new File(getFilesDir(), "attachments");
+                if (!dir.exists()) dir.mkdirs();
+                if (requestCode == REQ_CAMERA && data.getExtras() != null && data.getExtras().get("data") instanceof Bitmap) {
+                    Bitmap bmp = (Bitmap) data.getExtras().get("data");
+                    File out = new File(dir, "cam_" + System.currentTimeMillis() + ".jpg");
+                    String b64 = compressBitmapToJpeg(bmp, out);
+                    JSONObject att = new JSONObject().put("ok", true).put("kind", "image")
+                            .put("name", out.getName()).put("path", out.getAbsolutePath())
+                            .put("size", out.length()).put("base64", b64);
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
+                } else if (requestCode == REQ_PHOTO && data.getData() != null) {
+                    Uri uri = data.getData();
+                    Bitmap bmp;
+                    try (InputStream is = getContentResolver().openInputStream(uri)) {
+                        bmp = BitmapFactory.decodeStream(is);
+                    }
+                    if (bmp != null) {
+                        File out = new File(dir, "img_" + System.currentTimeMillis() + ".jpg");
+                        String b64 = compressBitmapToJpeg(bmp, out);
+                        JSONObject att = new JSONObject().put("ok", true).put("kind", "image")
+                                .put("name", queryDisplayName(uri, out.getName())).put("path", out.getAbsolutePath())
+                                .put("size", out.length()).put("base64", b64);
+                        mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
+                    }
+                } else if (requestCode == REQ_DOC && data.getData() != null) {
+                    Uri uri = data.getData();
+                    String fname = queryDisplayName(uri, "doc_" + System.currentTimeMillis() + ".bin").replaceAll("[^a-zA-Z0-9._-]", "_");
+                    String mime = getContentResolver().getType(uri);
+                    if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+                    File out = new File(dir, fname);
+                    try (InputStream is = getContentResolver().openInputStream(uri);
+                         FileOutputStream fos = new FileOutputStream(out)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        long total = 0;
+                        while (is != null && (n = is.read(buf)) > 0 && total < 80_000_000L) {
+                            fos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    String inlineB64 = "";
+                    if (out.length() <= 6_000_000L && (mime.startsWith("audio/") || mime.equals("application/pdf") || mime.startsWith("image/"))) {
+                        try (java.io.FileInputStream fis = new java.io.FileInputStream(out)) {
+                            byte[] rawB = fis.readAllBytes();
+                            inlineB64 = Base64.encodeToString(rawB, Base64.NO_WRAP);
+                        } catch (Exception ignored) {}
+                    }
+                    JSONObject att = new JSONObject().put("ok", true).put("kind", mime.startsWith("video/") ? "video" : "file")
+                            .put("name", fname).put("path", out.getAbsolutePath())
+                            .put("size", out.length()).put("mime", mime).put("base64", inlineB64);
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
+                } else if (requestCode == REQ_VIDEO && data.getData() != null) {
+                    Uri uri = data.getData();
+                    String fname = queryDisplayName(uri, "vid_" + System.currentTimeMillis() + ".mp4").replaceAll("[^a-zA-Z0-9._-]", "_");
+                    String mime = getContentResolver().getType(uri);
+                    if (mime == null || !mime.startsWith("video/")) mime = "video/mp4";
+                    File out = new File(dir, fname);
+                    try (InputStream is = getContentResolver().openInputStream(uri);
+                         FileOutputStream fos = new FileOutputStream(out)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        long total = 0;
+                        while (is != null && (n = is.read(buf)) > 0 && total < 80_000_000L) {
+                            fos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    String vidB64 = "";
+                    if (out.length() <= 6_500_000L) {
+                        try (java.io.FileInputStream fis = new java.io.FileInputStream(out)) {
+                            byte[] rawB = fis.readAllBytes();
+                            vidB64 = Base64.encodeToString(rawB, Base64.NO_WRAP);
+                        } catch (Exception ignored) {}
+                    }
+                    JSONObject att = new JSONObject().put("ok", true).put("kind", "video")
+                            .put("name", fname).put("path", out.getAbsolutePath())
+                            .put("size", out.length()).put("mime", mime).put("base64", vidB64);
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
+                }
+            } catch (Exception ex) {
+                mainHandler.post(() -> Toast.makeText(MainActivity.this, "Attach failed: " + ex.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
+    private String compressBitmapToJpeg(Bitmap src, File outFile) throws Exception {
+        int w = src.getWidth(), h = src.getHeight();
+        int maxDim = 1280;
+        Bitmap scaled = src;
+        if (w > maxDim || h > maxDim) {
+            float sc = Math.min((float) maxDim / w, (float) maxDim / h);
+            scaled = Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w * sc)), Math.max(1, Math.round(h * sc)), true);
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos);
+        byte[] bytes = baos.toByteArray();
+        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+            fos.write(bytes);
+        }
+        return Base64.encodeToString(bytes, Base64.NO_WRAP);
+    }
+
+    private String queryDisplayName(Uri uri, String fallback) {
+        try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex("_display_name");
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.trim().isEmpty()) return n;
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
+    private void handleAuthIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        Uri data = intent.getData();
+        String scheme = data.getScheme();
+        if (!"jarvisos".equalsIgnoreCase(scheme) && !"com.israil.jarvisos".equalsIgnoreCase(scheme) && !"com.example.jarvis".equalsIgnoreCase(scheme)) return;
+        String err = data.getQueryParameter("error");
+        String prov = data.getQueryParameter("provider");
+        if (prov == null || prov.isEmpty()) prov = pendingAuthProvider;
+        if (err != null && !err.isEmpty()) {
+            final String fProv = prov;
+            final String fErr = err;
+            mainHandler.post(() -> {
+                Toast.makeText(MainActivity.this, "Sign-In failed: " + fErr, Toast.LENGTH_LONG).show();
+                if (uiWeb != null) {
+                    uiWeb.evaluateJavascript("window.onExternalAuthCompleted && window.onExternalAuthCompleted("
+                            + JSONObject.quote(fProv) + ", false, " + JSONObject.quote(fErr) + ");", null);
+                }
+            });
+            return;
+        }
+        String token = data.getQueryParameter("access_token");
+        String code = data.getQueryParameter("code");
+        String username = data.getQueryParameter("username");
+        if (username != null && !username.isEmpty()) {
+            db.setSetting("account_username", username);
+        }
+        if (token != null && !token.isEmpty()) {
+            db.setSecret("oauth_token:" + prov, token);
+            db.setSecret("mcp_token:" + prov, token);
+            db.ensureCatalogProviderInDb(prov);
+            final String fProv = prov;
+            mainHandler.post(() -> uiWeb.evaluateJavascript(
+                    "window.onExternalAuthCompleted && window.onExternalAuthCompleted(" + JSONObject.quote(fProv) + ", true, 'Signed in');", null));
+        } else if (code != null && !code.isEmpty()) {
+            db.setSecret("oauth_code:" + prov, code);
+            db.ensureCatalogProviderInDb(prov);
+            if ("google_oauth".equals(prov) || "com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme)) {
+                String cid = !pendingPkceClientId.isEmpty() ? pendingPkceClientId
+                        : db.getSetting("pending_pkce_cid", db.getSetting("google_oauth_client_id", DEFAULT_ANDROID_CLIENT_ID));
+                String ver = !pendingPkceVerifier.isEmpty() ? pendingPkceVerifier : db.getSetting("pending_pkce_verifier", "");
+                String redir = ("com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme))
+                        ? (pendingPkceRedirectUri != null && !pendingPkceRedirectUri.isEmpty() ? pendingPkceRedirectUri : ANDROID_REDIRECT_URI)
+                        : (!pendingPkceRedirectUri.isEmpty() ? pendingPkceRedirectUri : db.getSetting("pending_pkce_redirect", LOOPBACK_REDIRECT_URI));
+                handleGoogleAuthCodeAsync("google_oauth", code, cid, ver, redir);
+                return;
+            }
+            final String fProv = prov;
+            mainHandler.post(() -> uiWeb.evaluateJavascript(
+                    "window.onExternalAuthCompleted && window.onExternalAuthCompleted(" + JSONObject.quote(fProv) + ", true, 'Code saved');", null));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (adsManager != null) adsManager.resumeBanner();
+        new Thread(() -> {
+            engine.stageBridgeAssetToDownloads();
+            if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+                engine.trySilentWakeTermuxBridge();
+                for (int w = 0; w < 6; w++) {
+                    try { Thread.sleep(300); } catch (Exception ignored) {}
+                    if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
+                }
+            }
+            boolean upgradedAny = false;
+            for (String b : engine.listLiveBridgeUrls()) {
+                try {
+                    JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
+                    JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
+                    boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")));
+                    if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
+                        upgradedAny = true;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (upgradedAny) {
+                try { Thread.sleep(1000); } catch (Exception ignored) {}
+            }
+            if (uiWeb != null) {
+                final String capsJson = engine.probeCapabilitiesJson();
+                final String agyJson = engine.getAgyStatusJson(false);
+                mainHandler.post(() -> {
+                    uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsJson + ");", null);
+                    uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null);
+                });
+            }
+        }, "jarvis-resume-bridge").start();
+        if (uiWeb != null) {
+            uiWeb.post(() -> uiWeb.evaluateJavascript(
+                    "window.onNativeStateRefresh && window.onNativeStateRefresh(" + getPermissionsJsonString() + ");", null));
+        }
+    }
+
+    private String getPermissionsJsonString() {
+        try {
+            boolean allFiles = engine != null && engine.isAllFilesGranted();
+            boolean mic = Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            boolean cam = Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+            return new JSONObject()
+                    .put("all_files_granted", allFiles)
+                    .put("overlay_granted", Settings.canDrawOverlays(this))
+                    .put("accessibility_enabled", JarvisOSAccessibilityService.instance != null)
+                    .put("mic_granted", mic)
+                    .put("camera_granted", cam)
+                    .toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    private void requestRuntimePermissions() {
+        if (Build.VERSION.SDK_INT >= 23) {
+            ArrayList<String> req = new ArrayList<>();
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.RECORD_AUDIO);
+            }
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+            if (Build.VERSION.SDK_INT <= 29) {
+                if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                }
+                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                }
+            }
+            if (engine != null && engine.isPackageInstalled("com.termux")
+                    && checkSelfPermission("com.termux.permission.RUN_COMMAND") != PackageManager.PERMISSION_GRANTED) {
+                req.add("com.termux.permission.RUN_COMMAND");
+            }
+            if (!req.isEmpty()) requestPermissions(req.toArray(new String[0]), 101);
+        }
+    }
+
+    @Override
+    public String runBrowserAction(String op, String url, String ref, String text, String script) {
+        AtomicReference<String> out = new AtomicReference<>("{\"ok\":false}");
+        CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                if ("open".equals(op) && url != null && !url.isEmpty()) {
+                    browserWeb.loadUrl(url);
+                    mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 2200);
+                    return;
+                }
+                if ("snapshot".equals(op)) {
+                    evalBrowserDom(latch, out);
+                    return;
+                }
+                if ("back".equals(op)) {
+                    if (browserWeb.canGoBack()) browserWeb.goBack();
+                    mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 800);
+                    return;
+                }
+                if ("scroll".equals(op)) {
+                    int dy = "up".equalsIgnoreCase(text) ? -520 : 520;
+                    browserWeb.evaluateJavascript("(function(){window.scrollBy(0," + dy + ");})()", val -> {
+                        mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 350);
+                    });
+                    return;
+                }
+                if ("click".equals(op)) {
+                    String js = "(function(){var r=" + JSONObject.quote(ref == null ? "" : ref) + ";var q=r.toLowerCase();var el=document.querySelector('[data-jref=\"'+r+'\"]')||Array.from(document.querySelectorAll('a,button,input,select,[role=button],[onclick]')).find(function(x){var t=(x.innerText||x.value||x.getAttribute('aria-label')||x.title||'').toLowerCase();return t.includes(q);});if(!el)return JSON.stringify({ok:false,error:'Element not found: '+r});el.scrollIntoView({block:'center'});el.click();return JSON.stringify({ok:true,clicked:el.tagName,label:(el.innerText||el.value||r).slice(0,80),url:location.href});})();";
+                    browserWeb.evaluateJavascript(js, val -> mainHandler.postDelayed(() -> {
+                        String clickRes = unquoteJs(val);
+                        if (clickRes.contains("\"ok\":false")) {
+                            out.set(clickRes);
+                            latch.countDown();
+                        } else {
+                            evalBrowserDom(latch, out);
+                        }
+                    }, 700));
+                    return;
+                }
+                if ("type".equals(op) || "submit".equals(op)) {
+                    boolean doSubmit = "submit".equals(op) || (text != null && text.endsWith("\n"));
+                    String cleanText = (text == null ? "" : text).replaceAll("\\n$", "");
+                    String js = "(function(){var r=" + JSONObject.quote(ref == null ? "" : ref) + ";var v=" + JSONObject.quote(cleanText) + ";var sub=" + doSubmit + ";var q=r.toLowerCase();var el=document.querySelector('[data-jref=\"'+r+'\"]')||document.querySelector('input[name=\"'+r+'\"]')||Array.from(document.querySelectorAll('input,textarea')).find(function(x){var t=(x.placeholder||x.name||x.getAttribute('aria-label')||'').toLowerCase();return t.includes(q);})||document.querySelector('input:not([type=hidden]),textarea');if(!el)return JSON.stringify({ok:false,error:'Input not found'});el.focus();var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var setter=Object.getOwnPropertyDescriptor(proto,'value')&&Object.getOwnPropertyDescriptor(proto,'value').set;if(setter)setter.call(el,v);else el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(sub){if(el.form)el.form.submit();else el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true}));}return JSON.stringify({ok:true,filled:r||el.name||el.tagName,submitted:sub});})();";
+                    browserWeb.evaluateJavascript(js, val -> {
+                        if (doSubmit) mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 1400);
+                        else { out.set(unquoteJs(val)); latch.countDown(); }
+                    });
+                    return;
+                }
+                if ("get_text".equals(op)) {
+                    browserWeb.evaluateJavascript("JSON.stringify({ok:true,url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,8000)})",
+                            val -> { out.set(unquoteJs(val)); latch.countDown(); });
+                    return;
+                }
+                if ("eval".equals(op) && script != null) {
+                    browserWeb.evaluateJavascript("(function(){try{return JSON.stringify({ok:true,result:(" + script + ")});}catch(e){return JSON.stringify({ok:false,error:e.message});}})()",
+                            val -> { out.set(unquoteJs(val)); latch.countDown(); });
+                    return;
+                }
+                out.set("{\"ok\":false,\"error\":\"Unsupported browser op\"}");
+                latch.countDown();
+            } catch (Exception e) {
+                out.set("{\"ok\":false,\"error\":" + JSONObject.quote(e.getMessage()) + "}");
+                latch.countDown();
+            }
+        });
+        try { latch.await(12, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        return out.get();
+    }
+
+    private void evalBrowserDom(CountDownLatch latch, AtomicReference<String> out) {
+        String domJs = "(function(){var idx=1,els=[];document.querySelectorAll('a,button,input,textarea,select,[role=button]').forEach(function(el){if(idx>45)return;var r='e'+idx++;el.setAttribute('data-jref',r);els.push({ref:r,tag:el.tagName.toLowerCase(),label:(el.innerText||el.placeholder||el.getAttribute('aria-label')||el.name||el.value||'').trim().slice(0,64),href:el.href||''});});return JSON.stringify({ok:true,url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,3200),interactive_elements:els});})();";
+        browserWeb.evaluateJavascript(domJs, val -> { out.set(unquoteJs(val)); latch.countDown(); });
+    }
+
+    private String unquoteJs(String val) {
+        if (val == null) return "{\"ok\":false}";
+        try {
+            if (val.startsWith("\"")) return new JSONArray("[" + val + "]").getString(0);
+        } catch (Exception ignored) {}
+        return val;
+    }
+
+    private void bringAppAndNotifyAuth(String prov, boolean ok, String msg) {
+        try {
+            Intent bringBack = new Intent(MainActivity.this, MainActivity.class);
+            bringBack.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(bringBack);
+        } catch (Exception ignored) {}
+        if (uiWeb != null) {
+            uiWeb.evaluateJavascript("window.onExternalAuthCompleted && window.onExternalAuthCompleted("
+                    + JSONObject.quote(prov) + ", " + ok + ", " + JSONObject.quote(msg) + ");", null);
+        }
+    }
+
+    private void handleGoogleAuthCodeAsync(String prov, String code, String clientId, String verifier, String redirectUri) {
+        new Thread(() -> {
+            String errMsg = "Token exchange failed";
+            boolean ok = false;
+            try {
+                HttpURLConnection tc = (HttpURLConnection) new URL("https://oauth2.googleapis.com/token").openConnection();
+                tc.setRequestMethod("POST");
+                tc.setDoOutput(true);
+                tc.setConnectTimeout(15000);
+                tc.setReadTimeout(15000);
+                tc.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                StringBuilder form = new StringBuilder();
+                form.append("code=").append(URLEncoder.encode(code, "UTF-8"));
+                form.append("&client_id=").append(URLEncoder.encode(clientId, "UTF-8"));
+                if (verifier != null && !verifier.isEmpty()) {
+                    form.append("&code_verifier=").append(URLEncoder.encode(verifier, "UTF-8"));
+                }
+                form.append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"));
+                form.append("&grant_type=authorization_code");
+                tc.getOutputStream().write(form.toString().getBytes(StandardCharsets.UTF_8));
+                int rc = tc.getResponseCode();
+                java.io.InputStream is = rc >= 400 ? tc.getErrorStream() : tc.getInputStream();
+                StringBuilder sb = new StringBuilder();
+                if (is != null) {
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(is, StandardCharsets.UTF_8))) {
+                        String l; while ((l = br.readLine()) != null) sb.append(l);
+                    }
+                }
+                JSONObject tj = new JSONObject(sb.length() > 0 ? sb.toString() : "{}");
+                String acc = tj.optString("access_token", "");
+                String ref = tj.optString("refresh_token", "");
+                if (rc < 400 && !acc.isEmpty()) {
+                    db.setSecret("oauth_token:google_oauth", acc);
+                    if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
+                    db.ensureCatalogProviderInDb("google_oauth");
+                    String email = "";
+                    String name = "Google User";
+                    try {
+                        HttpURLConnection uc = (HttpURLConnection) new URL("https://www.googleapis.com/oauth2/v3/userinfo").openConnection();
+                        uc.setRequestProperty("Authorization", "Bearer " + acc);
+                        StringBuilder usb = new StringBuilder();
+                        try (java.io.BufferedReader ubr = new java.io.BufferedReader(new java.io.InputStreamReader(uc.getInputStream(), StandardCharsets.UTF_8))) {
+                            String l; while ((l = ubr.readLine()) != null) usb.append(l);
+                        }
+                        JSONObject uj = new JSONObject(usb.toString());
+                        email = uj.optString("email", "");
+                        name = uj.optString("name", email);
+                    } catch (Exception ignored) {}
+                    if (!email.isEmpty()) {
+                        db.upsertSavedAccount(email, name, "google", "Google Account", acc, true);
+                        db.setSetting("account_username", name);
+                    }
+                    ok = true;
+                    errMsg = !email.isEmpty() ? ("Signed in as " + email) : "Google Sign-In active";
+                } else {
+                    errMsg = tj.optString("error_description", tj.optString("error", "HTTP " + rc));
+                }
+            } catch (Exception ex) {
+                errMsg = String.valueOf(ex.getMessage());
+            }
+            final boolean fOk = ok;
+            final String fMsg = errMsg;
+            mainHandler.post(() -> {
+                Toast.makeText(MainActivity.this, fOk ? fMsg : ("Google Sign-In: " + fMsg), Toast.LENGTH_LONG).show();
+                bringAppAndNotifyAuth(prov, fOk, fMsg);
+            });
+        }).start();
+    }
+
+    public class JsBridge {
+        @JavascriptInterface
+        public String bootstrap() {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("ok", true);
+                o.put("settings", db.getAllSettingsJson());
+                o.put("providers", db.getBootstrapProvidersSummary());
+                o.put("catalog_stats", db.getCatalogStatsJson());
+                o.put("agents", db.listAgents());
+                o.put("mcp_servers", db.listMcpServers());
+                o.put("saved_accounts", db.listSavedAccounts());
+                o.put("skills", db.listSkills());
+                o.put("slash_commands", db.listSlashCommands());
+                o.put("recent_checkpoints", db.listRecentCheckpoints());
+                o.put("platforms_summary", db.getPlatformVaultSummary());
+                o.put("threads", db.listThreads(""));
+                o.put("memories", db.listMemories());
+                o.put("notes", db.listNotes());
+                o.put("all_files_granted", engine.isAllFilesGranted());
+                o.put("accessibility_enabled", JarvisOSAccessibilityService.instance != null);
+                o.put("overlay_granted", Settings.canDrawOverlays(MainActivity.this));
+                o.put("permissions", new JSONObject(getPermissionsJsonString()));
+                return o.toString();
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+
+        @JavascriptInterface
+        public String listThreads(String query) {
+            try { return db.listThreads(query).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String createThread(String title, String project) {
+            try { return db.createThread(title, project, "jarvis_os", "", "").toString(); } catch (Exception e) { return "{}"; }
+        }
+
+        @JavascriptInterface
+        public String getMessages(String threadId) {
+            try { return db.getMessages(threadId).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public void switchThreadModel(String threadId, String providerId, String modelId) {
+            db.switchThreadModel(threadId, providerId, modelId);
+        }
+
+        @JavascriptInterface
+        public void switchAgent(String agentId) {
+            if (agentId != null && !agentId.trim().isEmpty()) {
+                db.setSetting("active_agent", agentId.trim());
+            }
+        }
+
+        @JavascriptInterface
+        public void saveAgentToken(String agentId, String token) {
+            if (agentId != null && !agentId.trim().isEmpty()) {
+                db.setSecret("oauth_token:" + agentId.trim(), token == null ? "" : token.trim());
+            }
+        }
+
+        @JavascriptInterface
+        public String browserExec(String op, String url, String ref, String text, String script) {
+            return runBrowserAction(op, url, ref, text, script);
+        }
+
+        @JavascriptInterface
+        public void sendPromptAsync(String threadId, String prompt, String providerId, String modelId) {
+            sendPromptWithAttachmentsAsync(threadId, prompt, providerId, modelId, "[]");
+        }
+
+        @JavascriptInterface
+        public void sendPromptWithAttachmentsAsync(String threadId, String prompt, String providerId, String modelId, String attachmentsJson) {
+            new Thread(() -> {
+                PowerManager.WakeLock wl = null;
+                try {
+                    try {
+                        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                        if (pm != null) {
+                            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisOS:AgentTurn");
+                            wl.setReferenceCounted(false);
+                            wl.acquire(10 * 60_000L);
+                        }
+                    } catch (Exception ignored) {}
+                    updateBackgroundWorkNotification("JarvisOS Running Task", "Agent executing tools & keeping context synced...");
+                    JSONObject msg = engine.runTurnSync(threadId, prompt, providerId, modelId, attachmentsJson, (tid, ev) -> {
+                        final String evStr = ev.toString();
+                        mainHandler.post(() -> uiWeb.evaluateJavascript(
+                                "window.onAgentLiveEvent && window.onAgentLiveEvent(" + evStr + ");", null));
+                    });
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgentTurnDone(" + msg.toString() + ");", null));
+                } catch (Exception ex) {
+                    String errJson;
+                    try { errJson = new JSONObject().put("error", ex.getMessage()).toString(); } catch (Exception ignored) { errJson = "{\"error\":\"Failed\"}"; }
+                    final String finalErr = errJson;
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgentTurnError(" + finalErr + ");", null));
+                } finally {
+                    updateBackgroundWorkNotification("JarvisOS Active", "Ready • Zero-Amnesia synced");
+                    if (wl != null) {
+                        try { if (wl.isHeld()) wl.release(); } catch (Exception ignored) {}
+                    }
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String enqueueMessage(String threadId, String prompt, String attachmentsJson) {
+            return db.enqueueMessage(threadId, prompt, attachmentsJson).toString();
+        }
+
+        @JavascriptInterface
+        public String listQueue(String threadId) {
+            return db.listQueue(threadId).toString();
+        }
+
+        @JavascriptInterface
+        public String popNextQueued(String threadId) {
+            return db.popNextQueued(threadId).toString();
+        }
+
+        @JavascriptInterface
+        public String promoteQueued(String threadId, String itemId) {
+            return db.promoteQueued(threadId, itemId).toString();
+        }
+
+        @JavascriptInterface
+        public String removeQueued(String threadId, String itemId) {
+            return db.removeQueued(threadId, itemId).toString();
+        }
+
+        @JavascriptInterface
+        public String clearQueue(String threadId) {
+            return db.clearQueue(threadId).toString();
+        }
+
+        @JavascriptInterface
+        public void launchCameraCapture() {
+            mainHandler.post(() -> {
+                if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, 102);
+                    return;
+                }
+                try {
+                    startActivityForResult(new Intent(MediaStore.ACTION_IMAGE_CAPTURE), REQ_CAMERA);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Camera unavailable: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void launchPhotoPicker() {
+            mainHandler.post(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("image/*");
+                    startActivityForResult(i, REQ_PHOTO);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Photo picker unavailable", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void launchVideoPicker() {
+            mainHandler.post(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("video/*");
+                    startActivityForResult(i, REQ_VIDEO);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Video picker unavailable", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void launchDocumentPicker() {
+            mainHandler.post(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");
+                    startActivityForResult(i, REQ_DOC);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Document picker unavailable", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openInExternalBrowser(String url) {
+            if (url == null || url.trim().isEmpty()) return;
+            mainHandler.post(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "No external browser found", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String getBrowserConsoleLogs() {
+            synchronized (browserLogs) {
+                return browserLogs.toString();
+            }
+        }
+
+        @JavascriptInterface
+        public void installGitToolAsync(String repoUrl, String name, String usageHint, String setupCmd) {
+            new Thread(() -> {
+                JSONObject res = engine.installGitRepoTool(repoUrl, name, usageHint, setupCmd);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onGitToolInstalled && window.onGitToolInstalled(" + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void stopGeneration() {
+            engine.requestStop();
+        }
+
+        @JavascriptInterface
+        public void saveProviderKeys(String providerId, String rawKeys) {
+            db.addProviderKey(providerId, rawKeys);
+        }
+
+        @JavascriptInterface
+        public String searchCatalog(String query, int limit) {
+            return db.searchCatalogJson(query, limit);
+        }
+
+        @JavascriptInterface
+        public String getProviderModels(String providerId) {
+            return db.getProviderFullModelsJson(providerId);
+        }
+
+        @JavascriptInterface
+        public String addCustomProvider(String name, String baseUrl, String proto, String defModel, String apiKey) {
+            try { return db.addCustomProvider(name, baseUrl, proto, defModel, apiKey).toString(); } catch (Exception e) { return "{\"ok\":false}"; }
+        }
+
+        @JavascriptInterface
+        public void testProviderAsync(String providerId) {
+            new Thread(() -> {
+                JSONObject res = engine.testConnection(providerId);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onProviderTested(" + JSONObject.quote(providerId) + "," + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void loadModelsAsync(String providerId) {
+            new Thread(() -> {
+                JSONObject res = engine.fetchModels(providerId);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onModelsLoaded(" + JSONObject.quote(providerId) + "," + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void probeAndPruneAllAsync() {
+            new Thread(() -> {
+                JSONObject res = engine.probeAndPruneAll();
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAllProbed && window.onAllProbed(" + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void saveSetting(String key, String value) {
+            db.setSetting(key, value);
+            if ("active_pet".equals(key)) {
+                Intent i = new Intent(MainActivity.this, JarvisFloatingService.class);
+                i.setAction(JarvisFloatingService.ACTION_UPDATE_PET);
+                try { startService(i); } catch (Exception ignored) {}
+            }
+        }
+
+        @JavascriptInterface
+        public void savePlatformToken(String platform, String token) {
+            db.setSecret("plat:" + platform, token == null ? "" : token.trim());
+        }
+
+        @JavascriptInterface
+        public void toggleMcpServer(String sid, boolean enabled) {
+            db.toggleMcpServer(sid, enabled);
+        }
+
+        @JavascriptInterface
+        public void saveMcpToken(String sid, String token) {
+            db.setSecret("mcp_token:" + sid, token == null ? "" : token.trim());
+        }
+
+        @JavascriptInterface
+        public String addCustomMcp(String name, String url, String authUrl, String token) {
+            try { return db.registerCustomMcp(name, url, authUrl, token).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public void probeMcpAsync(String sid) {
+            new Thread(() -> {
+                JSONObject res = engine.callMcpServer(sid, "tools/list", "", new JSONObject());
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onMcpProbed && window.onMcpProbed(" + JSONObject.quote(sid) + "," + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void saveNote(String title, String body) {
+            db.saveNote(title, body);
+        }
+
+        @JavascriptInterface
+        public String saveMemory(String title, String content) {
+            db.saveMemory(title, content, "global", "always");
+            try { return db.listMemories().toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String deleteMemory(String id) {
+            try { return db.deleteMemory(id).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String searchMemories(String query) {
+            try { return db.searchMemories(query, 60).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String backupMemoriesToSdcard() {
+            try {
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (dl != null && (dl.exists() || dl.mkdirs())) {
+                    File out = new File(dl, "JarvisOS-Memory-Backup.json");
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        fos.write(db.exportMemoriesBundleJson().getBytes(StandardCharsets.UTF_8));
+                    }
+                    return new JSONObject().put("ok", true).put("path", out.getAbsolutePath()).toString();
+                }
+            } catch (Exception e) {
+                try { return new JSONObject().put("ok", false).put("error", e.getMessage()).toString(); } catch (Exception ignored) {}
+            }
+            return "{\"ok\":false,\"error\":\"Grant All Files Access to backup in /sdcard/Download\"}";
+        }
+
+        @JavascriptInterface
+        public String restoreMemoriesFromSdcard() {
+            try {
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File src = new File(dl, "JarvisOS-Memory-Backup.json");
+                if (!src.isFile()) return "{\"ok\":false,\"error\":\"No JarvisOS-Memory-Backup.json found in Download\"}";
+                byte[] buf = new byte[(int) Math.min(src.length(), 2_000_000L)];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(src)) {
+                    int n = fis.read(buf);
+                    String raw = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "{}";
+                    int count = db.importMemoriesBundleJson(raw);
+                    return new JSONObject().put("ok", true).put("restored", count).toString();
+                }
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public String restoreCheckpoint(String threadId, String messageId) {
+            return db.restoreFileCheckpoint(threadId, messageId).toString();
+        }
+
+        @JavascriptInterface
+        public String listSavedAccounts() {
+            try { return db.listSavedAccounts().toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String upsertSavedAccount(String email, String name, String provider, String planLabel, String tokenValue, boolean activate) {
+            try {
+                db.upsertSavedAccount(email, name, provider, planLabel, tokenValue, activate);
+                return db.listSavedAccounts().toString();
+            } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String switchSavedAccount(String aid) {
+            try { return db.switchSavedAccount(aid).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String signOutSavedAccount(String prov) {
+            try { return db.signOutSavedAccount(prov).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String deleteSavedAccount(String aid) {
+            try { return db.deleteSavedAccount(aid).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String saveSkill(String name, String desc, String instr) {
+            try { return db.saveSkill(name, desc, instr).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String deleteSkill(String sid) {
+            try { return db.deleteSkill(sid).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String saveSlashCommand(String cmd, String title, String tmpl) {
+            try { return db.saveSlashCommand(cmd, title, tmpl).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String deleteSlashCommand(String cmd) {
+            try { return db.deleteSlashCommand(cmd).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public void requestAllFilesAccess() {
+            mainHandler.post(() -> {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                        return;
+                    } catch (Exception ignored) {}
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                        return;
+                    } catch (Exception ignored) {}
+                }
+                requestRuntimePermissions();
+            });
+        }
+
+        @JavascriptInterface
+        public String getPermissionStatus() {
+            return getPermissionsJsonString();
+        }
+
+        @JavascriptInterface
+        public String startGooglePkceExternalAuth(String clientId) {
+            try {
+                String cid = clientId == null ? "" : clientId.trim();
+                if (cid.isEmpty()) cid = DEFAULT_ANDROID_CLIENT_ID;
+                db.setSetting("google_oauth_client_id", cid);
+                String redirectUri = cid.equals(DEFAULT_ANDROID_CLIENT_ID) ? ANDROID_REDIRECT_URI : LOOPBACK_REDIRECT_URI;
+                byte[] rnd = new byte[32];
+                new SecureRandom().nextBytes(rnd);
+                String verifier = Base64.encodeToString(rnd, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII));
+                String challenge = Base64.encodeToString(digest, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                pendingPkceVerifier = verifier;
+                pendingPkceClientId = cid;
+                pendingPkceRedirectUri = redirectUri;
+                db.setSetting("pending_pkce_verifier", verifier);
+                db.setSetting("pending_pkce_cid", cid);
+                db.setSetting("pending_pkce_redirect", redirectUri);
+                String authUrl = "https://accounts.google.com/o/oauth2/v2/auth"
+                        + "?client_id=" + URLEncoder.encode(cid, "UTF-8")
+                        + "&redirect_uri=" + URLEncoder.encode(redirectUri, "UTF-8")
+                        + "&response_type=code"
+                        + "&scope=" + URLEncoder.encode(GOOGLE_OAUTH_SCOPES, "UTF-8")
+                        + "&access_type=offline&prompt=select_account%20consent"
+                        + "&code_challenge=" + challenge
+                        + "&code_challenge_method=S256";
+                openExternalAuthUrl(authUrl, "google_oauth");
+                return new JSONObject().put("ok", true).put("mode", cid.equals(DEFAULT_ANDROID_CLIENT_ID) ? "android_pkce" : "loopback_pkce")
+                        .put("redirect_uri", redirectUri).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public void runCliViaBridgeAsync(String cliName, String argsJson, String cwd) {
+            new Thread(() -> {
+                String bUrl = ("agy".equals(cliName) || "antigravity".equals(cliName))
+                        ? engine.getActiveAgyBridgeUrl()
+                        : engine.getActiveBridgeBaseUrl();
+                if (bUrl.isEmpty()) bUrl = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
+                try {
+                    JSONArray argsArr = new JSONArray((argsJson == null || argsJson.trim().isEmpty()) ? "[]" : argsJson);
+                    JSONObject body = new JSONObject().put("cli", cliName).put("args", argsArr);
+                    if (cwd != null && !cwd.trim().isEmpty()) body.put("cwd", cwd.trim());
+                    HttpURLConnection c = (HttpURLConnection) new URL(bUrl + "/api/cli/run").openConnection();
+                    c.setRequestMethod("POST");
+                    c.setConnectTimeout(1800);
+                    c.setReadTimeout(30000);
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    c.getOutputStream().write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    int rc = c.getResponseCode();
+                    java.io.InputStream is = rc >= 400 ? c.getErrorStream() : c.getInputStream();
+                    StringBuilder sb = new StringBuilder();
+                    if (is != null) {
+                        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(is, StandardCharsets.UTF_8))) {
+                            String l; while ((l = br.readLine()) != null) sb.append(l);
+                        }
+                    }
+                    final String resp = sb.length() > 0 ? sb.toString() : "{\"ok\":false,\"error\":\"Empty CLI response\"}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onCliRunDone && window.onCliRunDone(" + resp + ");", null));
+                } catch (Exception ex) {
+                    // Fallback to direct shell execution when bridge is offline
+                    if (!"install_agy".equals(cliName)) {
+                        try {
+                            JSONArray argsArr = new JSONArray((argsJson == null || argsJson.trim().isEmpty()) ? "[]" : argsJson);
+                            StringBuilder cmd = new StringBuilder(cliName);
+                            for (int i = 0; i < argsArr.length(); i++) {
+                                cmd.append(" ").append(argsArr.optString(i, ""));
+                            }
+                            String direct = engine.runTerminalDirectJson(cmd.toString(), cwd == null ? "" : cwd, false);
+                            JSONObject dj = new JSONObject(direct);
+                            if (dj.optBoolean("ok", false)) {
+                                final String okJson = dj.toString();
+                                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onCliRunDone && window.onCliRunDone(" + okJson + ");", null));
+                                return;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    String errJson = "{\"ok\":false,\"error\":\"Start Termux Bridge (`jarvis-os serve`) to run " + cliName + " from Android UI.\"}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onCliRunDone && window.onCliRunDone(" + errJson + ");", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void startPtySessionAsync(String requestedMode, int rows, int cols) {
+            new Thread(() -> {
+                try {
+                    String req = (requestedMode == null || requestedMode.trim().isEmpty())
+                            ? db.getSetting("terminal_runner", "auto").trim().toLowerCase()
+                            : requestedMode.trim().toLowerCase();
+                    String bridgeUrl = engine.getActiveBridgeBaseUrl();
+                    String cwdPath = db.getSetting("terminal_cwd", "");
+                    File cwdDir = (cwdPath != null && !cwdPath.isEmpty() && new File(cwdPath).isDirectory())
+                            ? new File(cwdPath)
+                            : new File(getFilesDir(), "home");
+                    if (!cwdDir.exists()) cwdDir.mkdirs();
+
+                    String mode = "builtin_pty";
+                    String cmdBin = engine.getBuiltInShellBinary();
+                    String[] argv = new String[]{"ash", "-i"};
+                    if (("auto".equals(req) || "bridge".equals(req) || "bridge_pty".equals(req)) && !bridgeUrl.isEmpty()) {
+                        mode = "bridge_pty";
+                    } else if ("shizuku".equals(req) && !engine.findBin("rish").isEmpty()) {
+                        mode = "shizuku_pty";
+                        cmdBin = engine.findBin("rish");
+                        argv = new String[]{"rish"};
+                    } else if ("root".equals(req) && !engine.findBin("su").isEmpty()) {
+                        mode = "root_pty";
+                        cmdBin = engine.findBin("su");
+                        argv = new String[]{"su"};
+                    }
+                    String[] envp = engine.buildPtyEnvArray(cwdDir);
+                    JSONObject res = ptyManager.startSession(mode, cmdBin, cwdDir.getAbsolutePath(), argv, envp, bridgeUrl,
+                            rows > 0 ? rows : 32, cols > 0 ? cols : 80, new JarvisPty.StreamListener() {
+                                @Override
+                                public void onChunk(String sessionId, String chunk) {
+                                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                                            "window.onTerminalStream && window.onTerminalStream(" + JSONObject.quote(sessionId) + "," + JSONObject.quote(chunk) + ");", null));
+                                }
+
+                                @Override
+                                public void onExit(String sessionId, int exitCode) {
+                                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                                            "window.onTerminalSessionExit && window.onTerminalSessionExit(" + JSONObject.quote(sessionId) + "," + exitCode + ");", null));
+                                }
+                            });
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTerminalSessionStarted && window.onTerminalSessionStarted(" + res.toString() + ");", null));
+                } catch (Exception ex) {
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTerminalSessionStarted && window.onTerminalSessionStarted({ok:false,error:" + JSONObject.quote(String.valueOf(ex.getMessage())) + "});", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public boolean sendPtyInput(String sessionId, String data) {
+            return ptyManager != null && ptyManager.sendInput(sessionId, data);
+        }
+
+        @JavascriptInterface
+        public void sendPtySignal(String sessionId, int sig) {
+            if (ptyManager != null) ptyManager.sendSignal(sessionId, sig);
+        }
+
+        @JavascriptInterface
+        public void resizePty(String sessionId, int rows, int cols) {
+            if (ptyManager != null) ptyManager.resize(sessionId, rows, cols);
+        }
+
+        @JavascriptInterface
+        public void closePtySession(String sessionId) {
+            if (ptyManager != null) ptyManager.closeSession(sessionId);
+        }
+
+        @JavascriptInterface
+        public void connectTermuxAsync(boolean launchApp) {
+            new Thread(() -> {
+                try {
+                    String active = engine.getActiveBridgeBaseUrl();
+                    if (!active.isEmpty()) {
+                        String okJson = new JSONObject().put("ok", true).put("connected", true)
+                                .put("bridge_url", active).put("message", "Termux Bridge is LIVE (" + active + ")!").toString();
+                        mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTermuxConnectState && window.onTermuxConnectState(" + okJson + ");", null));
+                        return;
+                    }
+                    if (engine.isPackageInstalled("com.termux")) {
+                        engine.trySilentWakeTermuxBridge();
+                        for (int w = 0; w < 6; w++) {
+                            Thread.sleep(250);
+                            active = engine.getActiveBridgeBaseUrl();
+                            if (!active.isEmpty()) {
+                                String wokenJson = new JSONObject().put("ok", true).put("connected", true)
+                                        .put("bridge_url", active).put("message", "Termux Bridge auto-started silently!").toString();
+                                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTermuxConnectState && window.onTermuxConnectState(" + wokenJson + ");", null));
+                                return;
+                            }
+                        }
+                    }
+                    String installCmd = prepareTermuxConnectInstaller();
+                    JSONObject st = new JSONObject()
+                            .put("ok", true)
+                            .put("connected", false)
+                            .put("command", installCmd)
+                            .put("termux_installed", engine.isPackageInstalled("com.termux"))
+                            .put("antigem_installed", engine.isPackageInstalled("ai.antigem"))
+                            .put("message", "1-tap command copied! Paste once in Termux (or AntiGem) to pair forever & enable background auto-start.");
+                    mainHandler.post(() -> {
+                        copyText(installCmd);
+                        if (launchApp) {
+                            launchTerminalAppForBridge();
+                        }
+                        uiWeb.evaluateJavascript("window.onTermuxConnectState && window.onTermuxConnectState(" + st.toString() + ");", null);
+                    });
+                } catch (Exception ex) {
+                    String err = "{\"ok\":false,\"connected\":false,\"error\":" + JSONObject.quote(String.valueOf(ex.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTermuxConnectState && window.onTermuxConnectState(" + err + ");", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String wakeTermuxServeIntent() {
+            connectTermuxAsync(false);
+            return "{\"ok\":true,\"method\":\"connect_flow\",\"message\":\"Auto-starting Termux / AntiGem Bridge silently...\"}";
+        }
+
+        @JavascriptInterface
+        public void wakeAndSyncBridgeAsync() {
+            new Thread(() -> {
+                JSONObject out = new JSONObject();
+                try {
+                    engine.stageBridgeAssetToDownloads();
+                    if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+                        engine.trySilentWakeTermuxBridge();
+                        for (int w = 0; w < 10; w++) {
+                            try { Thread.sleep(300); } catch (Exception ignored) {}
+                            if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
+                        }
+                    }
+                    boolean upgraded = false;
+                    for (String b : engine.listLiveBridgeUrls()) {
+                        try {
+                            JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
+                            JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
+                            if (p.optString("error", "").startsWith("Unknown GET")
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")))) {
+                                if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (upgraded) {
+                        try { Thread.sleep(900); } catch (Exception ignored) {}
+                    }
+                    final String capsStr = engine.probeCapabilitiesJson();
+                    final String agyStr = engine.getAgyStatusJson(true);
+                    JSONObject capsObj = new JSONObject(capsStr);
+                    JSONObject agyObj = new JSONObject(agyStr);
+                    out.put("ok", true)
+                            .put("bridge_live", capsObj.optBoolean("bridge_live", false))
+                            .put("bridge_url", capsObj.optString("bridge_url", ""))
+                            .put("bridge_version", capsObj.optString("bridge_version", ""))
+                            .put("caps", capsObj)
+                            .put("agy_status", agyObj);
+                    final String oJson = out.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsStr + ");", null);
+                        uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyStr + ");", null);
+                        uiWeb.evaluateJavascript("window.onBridgeSynced && window.onBridgeSynced(" + oJson + ");", null);
+                    });
+                } catch (Exception e) {
+                    try {
+                        out.put("ok", false).put("error", String.valueOf(e.getMessage()));
+                    } catch (Exception ignored) {}
+                    final String oJson = out.toString();
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onBridgeSynced && window.onBridgeSynced(" + oJson + ");", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void startAntigravityEngineAsync(String threadId) {
+            new Thread(() -> {
+                JSONObject out = new JSONObject();
+                try {
+                    engine.stageBridgeAssetToDownloads();
+                    if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+                        engine.trySilentWakeTermuxBridge();
+                        for (int w = 0; w < 8; w++) {
+                            try { Thread.sleep(280); } catch (Exception ignored) {}
+                            if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
+                        }
+                    }
+                    boolean upgraded = false;
+                    for (String b : engine.listLiveBridgeUrls()) {
+                        try {
+                            JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
+                            JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
+                            if (p.optString("error", "").startsWith("Unknown GET")
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")))) {
+                                if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (upgraded) {
+                        try { Thread.sleep(900); } catch (Exception ignored) {}
+                    }
+                    db.setSetting("active_agent", "antigravity");
+                    final String capsStr = engine.probeCapabilitiesJson();
+                    String rawSt = engine.getAgyStatusJson(true);
+                    JSONObject agy = new JSONObject(rawSt);
+                    String activeMod = agy.optString("active_model", "gemini-4-hydrogen-xhigh");
+                    if (activeMod.isEmpty()) activeMod = "gemini-4-hydrogen-xhigh";
+                    if (threadId != null && !threadId.trim().isEmpty() && agy.optBoolean("connected", false)) {
+                        db.switchThreadModel(threadId.trim(), "antigravity", activeMod);
+                    }
+                    out.put("ok", true)
+                            .put("bridge_live", !engine.listLiveBridgeUrls().isEmpty())
+                            .put("agy_status", agy)
+                            .put("active_model", activeMod);
+                    final String resJson = out.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsStr + ");", null);
+                        uiWeb.evaluateJavascript("window.onAntigravityStarted && window.onAntigravityStarted(" + resJson + ");", null);
+                    });
+                    return;
+                } catch (Exception e) {
+                    try { out.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
+                }
+                final String resJson = out.toString();
+                mainHandler.post(() -> uiWeb.evaluateJavascript(
+                        "window.onAntigravityStarted && window.onAntigravityStarted(" + resJson + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void importAntigemChatsAsync(String chatId, boolean syncRecent) {
+            new Thread(() -> {
+                JSONObject res = engine.syncAntigemChatsBridge(chatId, 120, syncRecent);
+                final String rStr = res.toString();
+                mainHandler.post(() -> uiWeb.evaluateJavascript(
+                        "window.onAntigemChatsImported && window.onAntigemChatsImported(" + rStr + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String getAntigemSessionsJson() {
+            try {
+                if (engine.getActiveBridgeBaseUrl().isEmpty()) {
+                    return "{\"ok\":false,\"sessions\":[],\"error\":\"Bridge offline\"}";
+                }
+                return engine.bridgeGetJson("/api/antigem/sessions?limit=30", 8000).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"sessions\":[],\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public void startGithubDeviceAuthAsync(String clientId) {
+            new Thread(() -> {
+                try {
+                    String cid = clientId == null ? "" : clientId.trim();
+                    if (cid.isEmpty()) {
+                        mainHandler.post(() -> uiWeb.evaluateJavascript(
+                                "window.onGithubDeviceCode && window.onGithubDeviceCode({ok:false,error:'Enter GitHub OAuth App Client ID first (enable Device Flow in GitHub App), or paste a GitHub PAT token.'});", null));
+                        return;
+                    }
+                    db.setSetting("github_oauth_client_id", cid);
+                    HttpURLConnection c = (HttpURLConnection) new URL("https://github.com/login/device/code").openConnection();
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Accept", "application/json");
+                    c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                    String form = "client_id=" + URLEncoder.encode(cid, "UTF-8") + "&scope=" + URLEncoder.encode("read:user repo workflow", "UTF-8");
+                    c.getOutputStream().write(form.getBytes(StandardCharsets.UTF_8));
+                    StringBuilder sb = new StringBuilder();
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(c.getInputStream()))) {
+                        String l; while ((l = br.readLine()) != null) sb.append(l);
+                    }
+                    JSONObject j = new JSONObject(sb.toString());
+                    String uCode = j.optString("user_code", "");
+                    String devCode = j.optString("device_code", "");
+                    String vUri = j.optString("verification_uri", "https://github.com/login/device");
+                    int interval = Math.max(5, j.optInt("interval", 5));
+                    if (uCode.isEmpty() || devCode.isEmpty()) {
+                        final String errJson = new JSONObject().put("ok", false).put("error", sb.toString()).toString();
+                        mainHandler.post(() -> uiWeb.evaluateJavascript(
+                                "window.onGithubDeviceCode && window.onGithubDeviceCode(" + errJson + ");", null));
+                        return;
+                    }
+                    final String codeJson = new JSONObject().put("ok", true).put("user_code", uCode).put("uri", vUri).toString();
+                    mainHandler.post(() -> {
+                        copyText(uCode);
+                        uiWeb.evaluateJavascript("window.onGithubDeviceCode && window.onGithubDeviceCode(" + codeJson + ");", null);
+                        openExternalAuthUrl(vUri, "github_oauth");
+                    });
+                    long deadline = System.currentTimeMillis() + 120_000L;
+                    while (System.currentTimeMillis() < deadline) {
+                        Thread.sleep(interval * 1000L);
+                        HttpURLConnection pc = (HttpURLConnection) new URL("https://github.com/login/oauth/access_token").openConnection();
+                        pc.setRequestMethod("POST");
+                        pc.setDoOutput(true);
+                        pc.setRequestProperty("Accept", "application/json");
+                        pc.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                        String pf = "client_id=" + URLEncoder.encode(cid, "UTF-8")
+                                + "&device_code=" + URLEncoder.encode(devCode, "UTF-8")
+                                + "&grant_type=urn:ietf:params:oauth:device_code";
+                        pc.getOutputStream().write(pf.getBytes(StandardCharsets.UTF_8));
+                        StringBuilder psb = new StringBuilder();
+                        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(pc.getInputStream()))) {
+                            String l; while ((l = br.readLine()) != null) psb.append(l);
+                        }
+                        JSONObject pj = new JSONObject(psb.toString());
+                        String tok = pj.optString("access_token", "");
+                        if (!tok.isEmpty()) {
+                            db.setSecret("oauth_token:github_oauth", tok);
+                            db.setSecret("plat:github", tok);
+                            db.ensureCatalogProviderInDb("github_oauth");
+                            mainHandler.post(() -> uiWeb.evaluateJavascript("window.onExternalAuthCompleted && window.onExternalAuthCompleted('github_oauth', true);", null));
+                            return;
+                        }
+                        String err = pj.optString("error", "");
+                        if ("slow_down".equals(err)) interval += 5;
+                        else if (!"authorization_pending".equals(err)) break;
+                    }
+                } catch (Exception ex) {
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onGithubDeviceCode && window.onGithubDeviceCode(" + JSONObject.quote(String.valueOf(ex.getMessage())) + ");", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void checkAgyUpdateAsync() {
+            new Thread(() -> {
+                String bUrl = engine.getActiveBridgeBaseUrl();
+                if (bUrl.isEmpty()) bUrl = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").replaceAll("/+$", "");
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(bUrl + "/api/cli/check-update").openConnection();
+                    c.setRequestMethod("POST");
+                    c.setConnectTimeout(2500);
+                    c.setReadTimeout(20000);
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    c.getOutputStream().write("{}".getBytes());
+                    StringBuilder sb = new StringBuilder();
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(c.getInputStream()))) {
+                        String l; while ((l = br.readLine()) != null) sb.append(l);
+                    }
+                    final String resp = sb.toString();
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyCheckDone && window.onAgyCheckDone(" + resp + ");", null));
+                } catch (Exception ex) {
+                    final String msg = "{\"ok\":false,\"error\":\"Termux Bridge not running (`jarvis-os serve`). Run in Termux or install agy in Linux.\"}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyCheckDone && window.onAgyCheckDone(" + msg + ");", null));
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void getAgyStatusAsync(boolean forceRefresh) {
+            new Thread(() -> {
+                String st = engine.getAgyStatusJson(forceRefresh);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + st + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void startAgyLoginAsync(boolean addAccount) {
+            new Thread(() -> {
+                String res = engine.startAgyBrowserLoginJson(addAccount);
+                try {
+                    JSONObject j = new JSONObject(res);
+                    String loginUrl = j.optString("login_url", "");
+                    if (!loginUrl.isEmpty()) {
+                        openExternalAuthUrl(loginUrl, "antigravity");
+                    }
+                } catch (Exception ignored) {}
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyLoginStarted && window.onAgyLoginStarted(" + res + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void getAgyLoginStatusAsync() {
+            new Thread(() -> {
+                String lst = engine.getAgyLoginStatusJson();
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyLoginStatus && window.onAgyLoginStatus(" + lst + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void submitAgyCodeAsync(String code) {
+            new Thread(() -> {
+                String res = engine.submitAgyAuthCodeJson(code);
+                String st = engine.getAgyStatusJson(true);
+                mainHandler.post(() -> {
+                    uiWeb.evaluateJavascript("window.onAgyCodeDone && window.onAgyCodeDone(" + res + ");", null);
+                    uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + st + ");", null);
+                });
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void switchAgyAccountAsync(String emailOrId) {
+            new Thread(() -> {
+                String res = engine.switchAgyAccountJson(emailOrId);
+                String st = engine.getAgyStatusJson(true);
+                mainHandler.post(() -> {
+                    uiWeb.evaluateJavascript("window.onAgyAccountSwitched && window.onAgyAccountSwitched(" + res + ");", null);
+                    uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + st + ");", null);
+                });
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void snapshotAgyAccountAsync() {
+            new Thread(() -> {
+                engine.snapshotAgyAccountJson();
+                String st = engine.getAgyStatusJson(false);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + st + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void deleteAgyAccountAsync(String emailOrId) {
+            new Thread(() -> {
+                engine.deleteAgyAccountJson(emailOrId);
+                String st = engine.getAgyStatusJson(false);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + st + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void syncFromTermuxDaemonAsync() {
+            new Thread(() -> {
+                String baseUrl = engine.getActiveBridgeBaseUrl();
+                if (baseUrl.isEmpty()) baseUrl = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").replaceAll("/+$", "");
+                int syncedMem = 0;
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(baseUrl + "/api/sync-brain").openConnection();
+                    c.setConnectTimeout(4000);
+                    c.setReadTimeout(10000);
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    c.getOutputStream().write("{\"import_local_tokens\":true}".getBytes());
+                    int code = c.getResponseCode();
+                    if (code == 200) {
+                        java.net.HttpURLConnection mConn = (java.net.HttpURLConnection) new java.net.URL(baseUrl + "/api/memories").openConnection();
+                        mConn.setConnectTimeout(4000);
+                        mConn.setReadTimeout(10000);
+                        java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(mConn.getInputStream()));
+                        StringBuilder sb = new StringBuilder();
+                        String l;
+                        while ((l = br.readLine()) != null) sb.append(l);
+                        JSONObject mRes = new JSONObject(sb.toString());
+                        JSONArray mems = mRes.optJSONArray("memories");
+                        if (mems != null) {
+                            for (int i = 0; i < mems.length(); i++) {
+                                JSONObject m = mems.getJSONObject(i);
+                                db.saveMemory(m.optString("title", "Memory"), m.optString("content", ""), m.optString("scope", "global"), m.optString("mode", "always"));
+                                syncedMem++;
+                            }
+                        }
+                    }
+                    final String doneMsg = "Synced " + syncedMem + " memories from Termux Core!";
+                    mainHandler.post(() -> {
+                        Toast.makeText(MainActivity.this, doneMsg, Toast.LENGTH_SHORT).show();
+                        uiWeb.evaluateJavascript("window.boot && boot();", null);
+                    });
+                } catch (Exception e) {
+                    mainHandler.post(() -> Toast.makeText(MainActivity.this, "Run `jarvis-os serve` in Termux first to pull desktop/Termux brain", Toast.LENGTH_LONG).show());
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void showEmbeddedBrowser(boolean visible, String url) {
+            mainHandler.post(() -> {
+                browserWeb.setVisibility(visible ? View.VISIBLE : View.GONE);
+                if (visible && url != null && !url.isEmpty()) browserWeb.loadUrl(url);
+            });
+        }
+
+        @JavascriptInterface
+        public void openOAuthUrl(String url) {
+            openExternalAuthUrl(url, "google_oauth");
+        }
+
+        @JavascriptInterface
+        public void openExternalAuthUrl(String url, String providerId) {
+            pendingAuthProvider = (providerId == null || providerId.isEmpty()) ? "google_oauth" : providerId;
+            if (url != null && (url.contains("127.0.0.1%3A48123") || url.contains("127.0.0.1:48123"))) {
+                startLoopbackReceiver(pendingAuthProvider);
+            }
+            mainHandler.post(() -> {
+                try {
+                    // Always hide embedded WebView & launch device's default external browser for ALL sign-in/auth
+                    browserWeb.setVisibility(View.GONE);
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception ex) {
+                    Toast.makeText(MainActivity.this, "No browser found for sign-in: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        private void startLoopbackReceiver(String prov) {
+            try {
+                if (activeLoopbackSocket != null && !activeLoopbackSocket.isClosed()) {
+                    activeLoopbackSocket.close();
+                }
+            } catch (Exception ignored) {}
+            new Thread(() -> {
+                try (java.net.ServerSocket ss = new java.net.ServerSocket(48123, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                    activeLoopbackSocket = ss;
+                    ss.setSoTimeout(120000);
+                    java.net.Socket s = ss.accept();
+                    java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream()));
+                    String reqLine = br.readLine();
+                    java.io.OutputStream os = s.getOutputStream();
+                    String htmlResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n" +
+                            "<h2>JarvisOS Sign-In Complete!</h2><p>Returning to JarvisOS...</p>";
+                    os.write(htmlResp.getBytes());
+                    os.flush();
+                    s.close();
+                    if (reqLine != null && reqLine.contains(" ")) {
+                        String path = reqLine.split(" ")[1];
+                        Uri fakeUri = Uri.parse("jarvisos://auth/callback" + (path.contains("?") ? path.substring(path.indexOf('?')) : ""));
+                        String code = fakeUri.getQueryParameter("code");
+                        String tok = fakeUri.getQueryParameter("access_token");
+                        if (tok != null && !tok.isEmpty()) {
+                            db.setSecret("oauth_token:" + prov, tok);
+                            db.setSecret("mcp_token:" + prov, tok);
+                            db.ensureCatalogProviderInDb(prov);
+                            mainHandler.post(() -> bringAppAndNotifyAuth(prov, true, "Signed in"));
+                        } else if (code != null && !code.isEmpty()) {
+                            db.setSecret("oauth_code:" + prov, code);
+                            db.ensureCatalogProviderInDb(prov);
+                            if ("google_oauth".equals(prov) && !pendingPkceVerifier.isEmpty() && !pendingPkceClientId.isEmpty()) {
+                                handleGoogleAuthCodeAsync(prov, code, pendingPkceClientId, pendingPkceVerifier, LOOPBACK_REDIRECT_URI);
+                            } else {
+                                mainHandler.post(() -> bringAppAndNotifyAuth(prov, true, "Authorized"));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String forkThread(String srcThreadId) {
+            try { return db.forkThread(srcThreadId, " (Fork)").toString(); } catch (Exception e) { return "{}"; }
+        }
+
+        @JavascriptInterface
+        public void regenerateTurnAsync(String threadId, String providerId, String modelId) {
+            String last = db.getLastUserPrompt(threadId);
+            if (last != null && !last.isEmpty()) {
+                sendPromptAsync(threadId, last, providerId, modelId);
+            }
+        }
+
+        @JavascriptInterface
+        public void speakText(String text) {
+            if (tts != null && text != null) {
+                tts.speak(text.length() > 600 ? text.substring(0, 600) : text, TextToSpeech.QUEUE_FLUSH, null, "j_tts");
+            }
+        }
+
+        @JavascriptInterface
+        public void copyText(String text) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("JarvisOS", text));
+            mainHandler.post(() -> Toast.makeText(MainActivity.this, "Copied!", Toast.LENGTH_SHORT).show());
+        }
+
+        @JavascriptInterface
+        public void startVoiceListen() {
+            mainHandler.post(() -> {
+                if (!SpeechRecognizer.isRecognitionAvailable(MainActivity.this)) {
+                    uiWeb.evaluateJavascript("window.onVoiceError('Speech recognition unavailable');", null);
+                    return;
+                }
+                if (sr == null) sr = SpeechRecognizer.createSpeechRecognizer(MainActivity.this);
+                sr.setRecognitionListener(new RecognitionListener() {
+                    @Override public void onReadyForSpeech(Bundle params) {}
+                    @Override public void onBeginningOfSpeech() {}
+                    @Override public void onRmsChanged(float rmsdB) {}
+                    @Override public void onBufferReceived(byte[] buffer) {}
+                    @Override public void onEndOfSpeech() {}
+                    @Override public void onError(int error) {
+                        uiWeb.evaluateJavascript("window.onVoiceError('Mic error " + error + "');", null);
+                    }
+                    @Override public void onResults(Bundle results) {
+                        ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (matches != null && !matches.isEmpty()) {
+                            uiWeb.evaluateJavascript("window.onVoiceResult(" + JSONObject.quote(matches.get(0)) + ");", null);
+                        }
+                    }
+                    @Override public void onPartialResults(Bundle partialResults) {}
+                    @Override public void onEvent(int eventType, Bundle params) {}
+                });
+                Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+                sr.startListening(i);
+            });
+        }
+
+        @JavascriptInterface
+        public void toggleFloatingOverlay() {
+            if (!Settings.canDrawOverlays(MainActivity.this)) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+            Intent svc = new Intent(MainActivity.this, JarvisFloatingService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+            else startService(svc);
+            moveTaskToBack(true);
+        }
+
+        @JavascriptInterface
+        public void openAccessibilitySettings() {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        }
+
+        @JavascriptInterface
+        public String runTerminalCmd(String cmd) {
+            return engine.runTerminalDirectJson(cmd, "", false);
+        }
+
+        @JavascriptInterface
+        public void runTerminalAsync(String cmd, String cwd, boolean background) {
+            new Thread(() -> {
+                String res = engine.runTerminalDirectJson(cmd, cwd, background);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTerminalDone && window.onTerminalDone(" + res + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void probeTerminalCapsAsync() {
+            new Thread(() -> {
+                String res = engine.probeCapabilitiesJson();
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + res + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String manageTerminalTask(String action, String taskId, String input) {
+            return engine.manageShellTask(action, taskId, input);
+        }
+
+        @JavascriptInterface
+        public String listFiles(String dirPath) {
+            try {
+                boolean allGranted = engine.isAllFilesGranted();
+                java.io.File fallbackDir = new java.io.File(getFilesDir(), "projects");
+                if (!fallbackDir.exists()) fallbackDir.mkdirs();
+                java.io.File dir;
+                if (dirPath == null || dirPath.trim().isEmpty()) {
+                    java.io.File ext = android.os.Environment.getExternalStorageDirectory();
+                    dir = (allGranted && ext != null && ext.isDirectory()) ? ext : fallbackDir;
+                } else {
+                    dir = new java.io.File(dirPath.trim());
+                }
+                java.io.File[] children = dir.listFiles();
+                if (children == null) {
+                    dir = fallbackDir;
+                    children = dir.listFiles();
+                }
+                JSONArray arr = new JSONArray();
+                if (children != null) {
+                    java.util.Arrays.sort(children, (a, b) -> {
+                        if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                        return a.getName().compareToIgnoreCase(b.getName());
+                    });
+                    for (int i = 0; i < Math.min(children.length, 120); i++) {
+                        java.io.File f = children[i];
+                        arr.put(new JSONObject()
+                                .put("name", f.getName())
+                                .put("path", f.getAbsolutePath())
+                                .put("isDir", f.isDirectory())
+                                .put("size", f.length()));
+                    }
+                }
+                return new JSONObject().put("ok", true).put("all_files_granted", allGranted)
+                        .put("cwd", dir.getAbsolutePath()).put("entries", arr).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"all_files_granted\":false,\"entries\":[]}";
+            }
+        }
+
+        @JavascriptInterface
+        public String readFileText(String filePath) {
+            try {
+                JSONObject o = new JSONObject().put("path", filePath);
+                return engine.executeTool("read_file", o, "ide", "ide", new ArrayList<>());
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+
+        @JavascriptInterface
+        public String saveFileText(String filePath, String content) {
+            try {
+                JSONObject o = new JSONObject().put("path", filePath).put("content", content);
+                return engine.executeTool("write_file", o, "ide", "ide", new ArrayList<>());
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+
+        private JSONObject wrapCmd(String cmd) {
+            JSONObject o = new JSONObject();
+            try { o.put("command", cmd); } catch (Exception ignored) {}
+            return o;
+        }
+        @JavascriptInterface
+        public void openTerminalAppPkg(String pkgName) {
+            mainHandler.post(() -> {
+                if (pkgName != null && !pkgName.isEmpty()) {
+                    try {
+                        Intent li = getPackageManager().getLaunchIntentForPackage(pkgName);
+                        if (li != null) {
+                            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(li);
+                            return;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                launchTerminalAppForBridge();
+            });
+        }
+
+        @JavascriptInterface
+        public String getAdsStatusJson() {
+            return adsManager != null ? adsManager.getStatusJson().toString() : "{}";
+        }
+
+        @JavascriptInterface
+        public void watchRewardedAd() {
+            if (adsManager == null) {
+                Toast.makeText(MainActivity.this, "Ads engine initializing...", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            mainHandler.post(() -> adsManager.showRewarded(
+                () -> {
+                    Toast.makeText(MainActivity.this, "+1 Pro Boost Credit Unlocked!", Toast.LENGTH_SHORT).show();
+                    if (uiWeb != null) {
+                        uiWeb.evaluateJavascript("window.onRewardedAdEarned && window.onRewardedAdEarned(true," + adsManager.getBonusCredits() + ");", null);
+                        uiWeb.evaluateJavascript("window.onAdsStatusUpdated && window.onAdsStatusUpdated(" + adsManager.getStatusJson().toString() + ");", null);
+                    }
+                },
+                () -> {
+                    Toast.makeText(MainActivity.this, "Rewarded ad loading — try again in a few seconds.", Toast.LENGTH_SHORT).show();
+                    if (uiWeb != null) {
+                        uiWeb.evaluateJavascript("window.onRewardedAdEarned && window.onRewardedAdEarned(false," + adsManager.getBonusCredits() + ");", null);
+                    }
+                }
+            ));
+        }
+
+        @JavascriptInterface
+        public void showInterstitialAd() {
+            if (adsManager == null) {
+                Toast.makeText(MainActivity.this, "Ads engine initializing...", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            mainHandler.post(() -> adsManager.showInterstitialExplicit(() -> {
+                Toast.makeText(MainActivity.this, "Interstitial loading — retrying automatically.", Toast.LENGTH_SHORT).show();
+                if (uiWeb != null) {
+                    uiWeb.evaluateJavascript("window.onAdsStatusUpdated && window.onAdsStatusUpdated(" + adsManager.getStatusJson().toString() + ");", null);
+                }
+            }));
+        }
+
+        @JavascriptInterface
+        public void triggerNaturalAdBreak() {
+            if (adsManager != null) {
+                mainHandler.post(() -> adsManager.showInterstitialWithPlacement("coder_turn_complete", true));
+            }
+        }
+
+        @JavascriptInterface
+        public void launchAdInspector() {
+            if (adsManager != null) {
+                boolean was = adsManager.isTestSuiteEnabled();
+                mainHandler.post(adsManager::launchTestSuite);
+                if (!was) {
+                    Toast.makeText(MainActivity.this, "Test Suite ON — reopen JarvisOS once if Inspector waits.", Toast.LENGTH_SHORT).show();
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void toggleAdsTestSuite() {
+            if (adsManager == null) return;
+            boolean next = !adsManager.isTestSuiteEnabled();
+            adsManager.setTestSuiteEnabled(next);
+            mainHandler.post(() -> {
+                if (uiWeb != null) {
+                    uiWeb.evaluateJavascript("window.onAdsStatusUpdated && window.onAdsStatusUpdated(" + adsManager.getStatusJson().toString() + ");", null);
+                }
+                Toast.makeText(MainActivity.this, next ? "Test Suite ON (reopen once for test fill)" : "Test Suite OFF (Live mode)", Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        @JavascriptInterface
+        public void reloadAds() {
+            if (adsManager != null) {
+                mainHandler.post(adsManager::reloadAllAds);
+                Toast.makeText(MainActivity.this, "Refreshing LevelPlay ad units...", Toast.LENGTH_SHORT).show();
+            }
+        }
+
+        @JavascriptInterface
+        public void saveSponsorAdUrl(String url) {
+            db.setSetting("sponsor_ad_url", url == null ? "" : url.trim());
+            if (adsManager != null) {
+                mainHandler.post(() -> {
+                    adsManager.reloadAllAds();
+                    if (uiWeb != null) {
+                        uiWeb.evaluateJavascript("window.onAdsStatusUpdated && window.onAdsStatusUpdated(" + adsManager.getStatusJson().toString() + ");", null);
+                    }
+                });
+            }
+            Toast.makeText(MainActivity.this, (url == null || url.trim().isEmpty()) ? "Sponsor fallback cleared." : "Sponsor fallback saved!", Toast.LENGTH_SHORT).show();
+        }
+
+        @JavascriptInterface
+        public void copyAdsGaid() {
+            if (adsManager == null) return;
+            String gaid = adsManager.getStatusJson().optString("gaid", "");
+            if (!gaid.isEmpty()) {
+                copyText(gaid);
+                Toast.makeText(MainActivity.this, "GAID copied: " + gaid, Toast.LENGTH_SHORT).show();
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isCompanionJarvisInstalled() {
+            return engine != null && engine.isPackageInstalled("com.example.jarvis");
+        }
+
+        @JavascriptInterface
+        public void openJarvisAiApp() {
+            mainHandler.post(() -> {
+                try {
+                    Intent li = getPackageManager().getLaunchIntentForPackage("com.example.jarvis");
+                    if (li != null) {
+                        li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(li);
+                        return;
+                    }
+                } catch (Exception ignored) {}
+                Toast.makeText(MainActivity.this, "Install JARVIS AI (com.example.jarvis) to use Companion Voice Link.", Toast.LENGTH_LONG).show();
+            });
+        }
+    }
+
+    private void updateBackgroundWorkNotification(String title, String body) {
+        try {
+            Intent i = new Intent(this, JarvisFloatingService.class);
+            i.setAction(JarvisFloatingService.ACTION_TASK_STATUS);
+            i.putExtra("title", title);
+            i.putExtra("body", body);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+        } catch (Exception ignored) {}
+    }
+
+    private void launchTerminalAppForBridge() {
+        String[] pkgs = {"com.termux", "ai.antigem"};
+        for (String pkg : pkgs) {
+            try {
+                Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
+                if (li != null) {
+                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(li);
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private String prepareTermuxConnectInstaller() throws Exception {
+        String bridgePy;
+        try (InputStream is = getAssets().open("bridge/jarvis_bridge.py")) {
+            byte[] buf = is.readAllBytes();
+            bridgePy = new String(buf, StandardCharsets.UTF_8);
+        }
+        String bridgeB64 = Base64.encodeToString(bridgePy.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        String script = "#!/bin/bash\n"
+                + "set -e\n"
+                + "echo '[JarvisOS] Configuring Termux / Linux Bridge (port 18765)...'\n"
+                + "mkdir -p \"$HOME/.jarvis-bridge\" \"$HOME/.termux\" \"$HOME/.termux/boot\"\n"
+                + "printf '%s' '" + bridgeB64 + "' | base64 -d > \"$HOME/.jarvis-bridge/bridge.py\"\n"
+                + "if ! command -v python3 >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then\n"
+                + "  pkg install -y python\n"
+                + "fi\n"
+                + "if [ -d \"$HOME/projects/jarvis-os/core\" ]; then\n"
+                + "  START_CMD='cd ~/projects/jarvis-os && setsid nohup env PYTHONPATH=core python3 -u -m jarvis_os_core.cli serve --port 18765 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
+                + "else\n"
+                + "  START_CMD='setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port 18765 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
+                + "fi\n"
+                + "cat > \"$HOME/.jarvis-bridge/start.sh\" << EOF_START\n"
+                + "#!/bin/bash\n"
+                + "U=\\$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18765\")\n"
+                + "curl -fsS \"\\$U/api/health\" 2>/dev/null | grep -qi jarvis && exit 0\n"
+                + "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true\n"
+                + "$START_CMD\n"
+                + "EOF_START\n"
+                + "chmod +x \"$HOME/.jarvis-bridge/start.sh\" \"$HOME/.jarvis-bridge/bridge.py\"\n"
+                + "cp \"$HOME/.jarvis-bridge/start.sh\" \"$HOME/.termux/boot/jarvis-bridge.sh\" 2>/dev/null || true\n"
+                + "chmod +x \"$HOME/.termux/boot/jarvis-bridge.sh\" 2>/dev/null || true\n"
+                + "if [ -f \"$HOME/.termux/termux.properties\" ]; then\n"
+                + "  grep -q 'allow-external-apps' \"$HOME/.termux/termux.properties\" || printf '\\nallow-external-apps = true\\n' >> \"$HOME/.termux/termux.properties\"\n"
+                + "  sed -i 's/^# *allow-external-apps.*/allow-external-apps = true/' \"$HOME/.termux/termux.properties\" 2>/dev/null || true\n"
+                + "else\n"
+                + "  printf 'allow-external-apps = true\\n' > \"$HOME/.termux/termux.properties\"\n"
+                + "fi\n"
+                + "command -v termux-reload-settings >/dev/null 2>&1 && termux-reload-settings || true\n"
+                + "for rc in \"$HOME/.bashrc\" \"$HOME/.zshrc\" \"$HOME/.profile\"; do\n"
+                + "  touch \"$rc\" 2>/dev/null || continue\n"
+                + "  grep -q 'jarvis-bridge/start.sh' \"$rc\" 2>/dev/null || printf '\\n[ -x \"$HOME/.jarvis-bridge/start.sh\" ] && \"$HOME/.jarvis-bridge/start.sh\"\\n' >> \"$rc\"\n"
+                + "done\n"
+                + "\"$HOME/.jarvis-bridge/start.sh\"\n"
+                + "OK_URL=\"\"\n"
+                + "for _i in 1 2 3 4 5 6 7 8 9 10; do\n"
+                + "  U=$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18765\")\n"
+                + "  if curl -fsS \"$U/api/health\" 2>/dev/null | grep -qi jarvis; then OK_URL=\"$U\"; break; fi\n"
+                + "  sleep 0.5\n"
+                + "done\n"
+                + "if [ -n \"$OK_URL\" ]; then\n"
+                + "  echo \"[JarvisOS] Connected on $OK_URL ! Return to JarvisOS now.\"\n"
+                + "else\n"
+                + "  echo \"[JarvisOS] Bridge failed to start. Log:\"\n"
+                + "  cat \"$HOME/.jarvis-bridge/bridge.log\" 2>/dev/null || true\n"
+                + "  exit 1\n"
+                + "fi\n";
+
+        try {
+            File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) {
+                File outSh = new File(dlDir, "jarvis-termux-connect.sh");
+                try (FileOutputStream fos = new FileOutputStream(outSh)) {
+                    fos.write(script.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            if (activeBridgeSetupSocket != null && !activeBridgeSetupSocket.isClosed()) {
+                activeBridgeSetupSocket.close();
+            }
+        } catch (Exception ignored) {}
+
+        final String finalScript = script;
+        new Thread(() -> {
+            try (java.net.ServerSocket ss = new java.net.ServerSocket(48124, 4, java.net.InetAddress.getByName("127.0.0.1"))) {
+                activeBridgeSetupSocket = ss;
+                ss.setSoTimeout(180000);
+                long deadline = System.currentTimeMillis() + 180000L;
+                while (System.currentTimeMillis() < deadline && !ss.isClosed()) {
+                    java.net.Socket s = ss.accept();
+                    new Thread(() -> {
+                        try {
+                            java.io.InputStream sis = s.getInputStream();
+                            byte[] tmp = new byte[1024];
+                            sis.read(tmp);
+                            java.io.OutputStream os = s.getOutputStream();
+                            byte[] body = finalScript.getBytes(StandardCharsets.UTF_8);
+                            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+                                    + body.length + "\r\nConnection: close\r\n\r\n";
+                            os.write(hdr.getBytes(StandardCharsets.UTF_8));
+                            os.write(body);
+                            os.flush();
+                            s.close();
+                        } catch (Exception ignored) {}
+                    }).start();
+                }
+            } catch (Exception ignored) {}
+        }, "jarvis-setup-httpd").start();
+
+        return "(curl -fsSL http://127.0.0.1:48124/connect.sh || cat /sdcard/Download/jarvis-termux-connect.sh) | bash";
+    }
+
+    @Override
+    protected void onPause() {
+        if (adsManager != null) adsManager.pauseBanner();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (adsManager != null) adsManager.destroy();
+        if (ptyManager != null) ptyManager.closeAll();
+        try { if (activeLoopbackSocket != null) activeLoopbackSocket.close(); } catch (Exception ignored) {}
+        try { if (activeBridgeSetupSocket != null) activeBridgeSetupSocket.close(); } catch (Exception ignored) {}
+        if (tts != null) tts.shutdown();
+        if (sr != null) sr.destroy();
+        super.onDestroy();
+    }
+}

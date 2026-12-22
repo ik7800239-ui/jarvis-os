@@ -1,0 +1,1531 @@
+package com.israil.jarvisos;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.zip.GZIPInputStream;
+
+/**
+ * Native SQLite Zero-Amnesia store for JarvisOS Android APK.
+ * Mirrors jarvis_os_core SQLite schema cleanly on-device.
+ */
+public class JarvisDbHelper extends SQLiteOpenHelper {
+    private static final String DB_NAME = "jarvis_os_android.db";
+    private static final int DB_VERSION = 2;
+    private static JSONArray cachedCatalog = null;
+    private static int cachedTotalModels = 0;
+    private final Context appCtx;
+
+    public JarvisDbHelper(Context ctx) {
+        super(ctx, DB_NAME, null, DB_VERSION);
+        this.appCtx = ctx.getApplicationContext();
+        seedDefaults();
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS threads (" +
+                "id TEXT PRIMARY KEY, title TEXT NOT NULL, project_name TEXT NOT NULL DEFAULT 'default'," +
+                "backend_source TEXT NOT NULL DEFAULT 'jarvis_os', active_provider TEXT NOT NULL DEFAULT 'gemini'," +
+                "active_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash', created_at REAL NOT NULL, updated_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS messages (" +
+                "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL," +
+                "thought_text TEXT NOT NULL DEFAULT '', thought_ms INTEGER NOT NULL DEFAULT 0," +
+                "tool_calls_json TEXT NOT NULL DEFAULT '[]', tool_results_json TEXT NOT NULL DEFAULT '[]'," +
+                "edited_files_json TEXT NOT NULL DEFAULT '[]', steps_json TEXT NOT NULL DEFAULT '[]'," +
+                "provider_id TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT ''," +
+                "tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_msg_t ON messages(thread_id, created_at)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS task_checkpoints (" +
+                "thread_id TEXT PRIMARY KEY, goal TEXT NOT NULL DEFAULT '', completed_steps_json TEXT NOT NULL DEFAULT '[]'," +
+                "pending_step TEXT NOT NULL DEFAULT '', modified_files_json TEXT NOT NULL DEFAULT '[]'," +
+                "rolling_digest TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS file_checkpoints (" +
+                "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, message_id TEXT NOT NULL, file_path TEXT NOT NULL," +
+                "existed INTEGER NOT NULL, previous_content TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS memories (" +
+                "id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global', project_name TEXT NOT NULL DEFAULT ''," +
+                "mode TEXT NOT NULL DEFAULT 'always', title TEXT NOT NULL, content TEXT NOT NULL, updated_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS notes (" +
+                "id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'note', title TEXT NOT NULL," +
+                "body TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS providers (" +
+                "id TEXT PRIMARY KEY, config_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1," +
+                "is_custom INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 50," +
+                "models_json TEXT NOT NULL DEFAULT '[]', last_status TEXT NOT NULL DEFAULT 'unconfigured'," +
+                "last_latency_ms INTEGER NOT NULL DEFAULT 0)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS secrets (" +
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS settings (" +
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS message_queue (" +
+                "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, prompt TEXT NOT NULL," +
+                "attachments_json TEXT NOT NULL DEFAULT '[]', position INTEGER NOT NULL DEFAULT 0," +
+                "created_at REAL NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_mq_t ON message_queue(thread_id, position, created_at)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS mcp_servers (" +
+                "id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL DEFAULT 'builtin'," +
+                "command_or_url TEXT NOT NULL DEFAULT '', auth_type TEXT NOT NULL DEFAULT 'none'," +
+                "oauth_url TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, tools_count INTEGER NOT NULL DEFAULT 0)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS saved_accounts (" +
+                "id TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT 'google', name TEXT NOT NULL DEFAULT ''," +
+                "email TEXT NOT NULL DEFAULT '', plan_label TEXT NOT NULL DEFAULT 'Standard'," +
+                "secret_ref TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0, last_used_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS skills (" +
+                "id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT ''," +
+                "instructions TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS slash_commands (" +
+                "cmd TEXT PRIMARY KEY, title TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)");
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) {
+            // Migrate legacy 8765 port (collides with AntiGem internal server) to dedicated JarvisOS Bridge port 18765
+            db.execSQL("UPDATE settings SET value='http://127.0.0.1:18765' WHERE key='termux_bridge_url' AND value='http://127.0.0.1:8765'");
+        }
+    }
+
+    private void seedDefaults() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.execSQL("CREATE TABLE IF NOT EXISTS message_queue (" +
+                "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, prompt TEXT NOT NULL," +
+                "attachments_json TEXT NOT NULL DEFAULT '[]', position INTEGER NOT NULL DEFAULT 0," +
+                "created_at REAL NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_mq_t ON message_queue(thread_id, position, created_at)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS mcp_servers (" +
+                "id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL DEFAULT 'builtin'," +
+                "command_or_url TEXT NOT NULL DEFAULT '', auth_type TEXT NOT NULL DEFAULT 'none'," +
+                "oauth_url TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, tools_count INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS saved_accounts (" +
+                "id TEXT PRIMARY KEY, provider TEXT NOT NULL DEFAULT 'google', name TEXT NOT NULL DEFAULT ''," +
+                "email TEXT NOT NULL DEFAULT '', plan_label TEXT NOT NULL DEFAULT 'Standard'," +
+                "secret_ref TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 0, last_used_at REAL NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS skills (" +
+                "id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT ''," +
+                "instructions TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS slash_commands (" +
+                "cmd TEXT PRIMARY KEY, title TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)");
+        seedMcpServers(db);
+        seedSlashCommands(db);
+        setDefaultSetting(db, "auto_queue_send", "1");
+        try {
+            seedProvider(db, "gemini", "Google Gemini (AI Studio)", "Gemini", "#4285F4", "gemini", "api_key_or_oauth",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    "gemini-2.5-flash", 1,
+                    new String[]{"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"});
+
+            seedProvider(db, "google_oauth", "Google Account OAuth", "Google OAuth", "#0F9D58", "gemini_oauth", "oauth",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    "gemini-2.5-flash", 2,
+                    new String[]{"gemini-2.5-flash", "gemini-2.5-pro"});
+
+            seedProvider(db, "groq", "Groq Cloud (Ultra-Fast)", "Groq", "#F55036", "openai", "api_key",
+                    "https://api.groq.com/openai/v1",
+                    "https://api.groq.com/openai/v1/models",
+                    "llama-3.3-70b-versatile", 3,
+                    new String[]{"llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"});
+
+            seedProvider(db, "openrouter", "OpenRouter (Free & Pro)", "OpenRouter", "#6366F1", "openai", "api_key",
+                    "https://openrouter.ai/api/v1",
+                    "https://openrouter.ai/api/v1/models",
+                    "deepseek/deepseek-chat-v3-0324:free", 4,
+                    new String[]{"deepseek/deepseek-chat-v3-0324:free", "deepseek/deepseek-r1:free", "qwen/qwen-2.5-coder-32b-instruct:free"});
+
+            seedProvider(db, "github_oauth", "GitHub Models / OAuth", "GitHub", "#24292F", "openai", "oauth",
+                    "https://models.inference.ai.azure.com",
+                    "https://models.inference.ai.azure.com/models",
+                    "gpt-4o", 5,
+                    new String[]{"gpt-4o", "gpt-4o-mini"});
+
+            seedProvider(db, "anthropic", "Anthropic Claude", "Claude", "#D97757", "anthropic", "api_key",
+                    "https://api.anthropic.com/v1",
+                    "https://api.anthropic.com/v1/models",
+                    "claude-sonnet-4-20250514", 6,
+                    new String[]{"claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"});
+
+            seedProvider(db, "openai", "OpenAI", "OpenAI", "#10A37F", "openai", "api_key",
+                    "https://api.openai.com/v1",
+                    "https://api.openai.com/v1/models",
+                    "gpt-4.1-mini", 7,
+                    new String[]{"gpt-4.1", "gpt-4.1-mini"});
+
+            seedProvider(db, "deepseek", "DeepSeek API", "DeepSeek", "#4D6BFE", "openai", "api_key",
+                    "https://api.deepseek.com/v1",
+                    "https://api.deepseek.com/v1/models",
+                    "deepseek-chat", 8,
+                    new String[]{"deepseek-chat", "deepseek-reasoner"});
+
+            seedProvider(db, "mistral", "Mistral / Codestral", "Mistral", "#FF7000", "openai", "api_key",
+                    "https://api.mistral.ai/v1",
+                    "https://api.mistral.ai/v1/models",
+                    "codestral-latest", 9,
+                    new String[]{"codestral-latest", "mistral-small-latest"});
+
+            seedProvider(db, "cerebras", "Cerebras Inference", "Cerebras", "#EC4899", "openai", "api_key",
+                    "https://api.cerebras.ai/v1",
+                    "https://api.cerebras.ai/v1/models",
+                    "llama-3.3-70b", 10,
+                    new String[]{"llama-3.3-70b"});
+
+            seedProvider(db, "together", "Together AI", "Together", "#0EA5E9", "openai", "api_key",
+                    "https://api.together.xyz/v1",
+                    "https://api.together.xyz/v1/models",
+                    "meta-llama/Llama-3.3-70B-Instruct-Turbo", 11,
+                    new String[]{"meta-llama/Llama-3.3-70B-Instruct-Turbo"});
+
+            seedProvider(db, "huggingface", "HuggingFace Router", "HuggingFace", "#FFD21E", "openai", "api_key",
+                    "https://router.huggingface.co/v1",
+                    "https://router.huggingface.co/v1/models",
+                    "Qwen/Qwen2.5-Coder-32B-Instruct", 12,
+                    new String[]{"Qwen/Qwen2.5-Coder-32B-Instruct"});
+
+            seedProvider(db, "ollama", "Ollama / Local LAN", "Ollama", "#64748B", "openai", "local",
+                    "http://127.0.0.1:11434/v1",
+                    "http://127.0.0.1:11434/api/tags",
+                    "qwen2.5-coder:7b", 13,
+                    new String[]{"qwen2.5-coder:7b"});
+
+            setDefaultSetting(db, "theme_id", "starry_night");
+            setDefaultSetting(db, "ai_reply_language", "english");
+            setDefaultSetting(db, "token_diet_enabled", "1");
+            setDefaultSetting(db, "auto_switch_enabled", "1");
+            setDefaultSetting(db, "active_provider", "auto");
+            setDefaultSetting(db, "active_model", "auto");
+            setDefaultSetting(db, "active_agent", "antigravity");
+            setDefaultSetting(db, "thinking_level", "extra_high");
+            setDefaultSetting(db, "command_permission_mode", "auto_run");
+            setDefaultSetting(db, "cloud_agents_enabled", "1");
+            setDefaultSetting(db, "voice_calls_floating", "0");
+            setDefaultSetting(db, "stem_diagrams_enabled", "1");
+            setDefaultSetting(db, "jarvis_voice_enabled", "1");
+            setDefaultSetting(db, "checkpoints_enabled", "1");
+            setDefaultSetting(db, "google_oauth_client_id", "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com");
+            db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND value=''");
+            setDefaultSetting(db, "github_oauth_client_id", "");
+            setDefaultSetting(db, "dead_models", "{}");
+            setDefaultSetting(db, "active_pet", "{\"id\":\"mist\",\"name\":\"Mist\",\"color\":\"#e2e8f0\",\"aura\":\"#93c5fd\",\"hair\":\"mist\",\"enabled\":true}");
+            setDefaultSetting(db, "termux_bridge_url", "http://127.0.0.1:18765");
+            db.execSQL("UPDATE settings SET value='http://127.0.0.1:18765' WHERE key='termux_bridge_url' AND value='http://127.0.0.1:8765'");
+            setDefaultSetting(db, "pc_bridge_url", "");
+            setDefaultSetting(db, "banking_shield", "1");
+            seedMemoryIfMissing(db, "Creator & Identity", "JarvisOS is created by Israil. Only mention Israil when asked who made or created Jarvis.", "global");
+            seedMemoryIfMissing(db, "Execution & Tool Style", "Act autonomously and fast like a capable partner/bhai in the user's preferred language. Run real tools, web searches, browser actions, and terminal commands instead of claiming limits.", "global");
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private void seedMemoryIfMissing(SQLiteDatabase db, String title, String content, String scope) {
+        try (Cursor c = db.rawQuery("SELECT id FROM memories WHERE LOWER(title)=LOWER(?) AND scope=?", new String[]{title, scope})) {
+            if (c.moveToFirst()) return;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("id", UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        cv.put("scope", scope);
+        cv.put("project_name", "");
+        cv.put("mode", "always");
+        cv.put("title", title);
+        cv.put("content", content);
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        db.insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    private void seedProvider(SQLiteDatabase db, String id, String name, String shortName, String color,
+                              String protocol, String authType, String baseUrl, String modelsUrl,
+                              String defModel, int priority, String[] fallback) throws JSONException {
+        JSONArray models = new JSONArray();
+        for (String m : fallback) {
+            JSONObject mo = new JSONObject();
+            mo.put("id", m);
+            mo.put("name", m);
+            mo.put("context", id.startsWith("gemini") || id.startsWith("google") ? 1048576 : 131072);
+            mo.put("tools", true);
+            models.put(mo);
+        }
+        JSONObject cfg = new JSONObject();
+        cfg.put("id", id);
+        cfg.put("name", name);
+        cfg.put("short", shortName);
+        cfg.put("color", color);
+        cfg.put("protocol", protocol);
+        cfg.put("auth_type", authType);
+        cfg.put("base_url", baseUrl);
+        cfg.put("models_url", modelsUrl);
+        cfg.put("default_model", defModel);
+
+        ContentValues cv = new ContentValues();
+        cv.put("id", id);
+        cv.put("config_json", cfg.toString());
+        cv.put("enabled", 1);
+        cv.put("is_custom", 0);
+        cv.put("priority", priority);
+        cv.put("models_json", models.toString());
+        db.insertWithOnConflict("providers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    private void setDefaultSetting(SQLiteDatabase db, String k, String v) {
+        ContentValues cv = new ContentValues();
+        cv.put("key", k);
+        cv.put("value", v);
+        db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    public String getSetting(String key, String def) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT value FROM settings WHERE key=?", new String[]{key})) {
+            return c.moveToFirst() ? c.getString(0) : def;
+        }
+    }
+
+    public void setSetting(String key, String value) {
+        ContentValues cv = new ContentValues();
+        cv.put("key", key);
+        cv.put("value", value);
+        getWritableDatabase().insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public JSONObject getAllSettingsJson() throws JSONException {
+        JSONObject o = new JSONObject();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT key, value FROM settings", null)) {
+            while (c.moveToNext()) o.put(c.getString(0), c.getString(1));
+        }
+        return o;
+    }
+
+    // --- Secrets & Multi-Key Vault ---
+    public List<String> getProviderKeys(String providerId) {
+        String raw = getSecret("prov_keys:" + providerId);
+        List<String> out = new ArrayList<>();
+        if (raw.isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                String k = arr.optString(i, "").trim();
+                if (!k.isEmpty()) out.add(k);
+            }
+        } catch (JSONException ignored) {}
+        return out;
+    }
+
+    public void setProviderKeys(String providerId, List<String> keys) {
+        JSONArray arr = new JSONArray();
+        for (String k : keys) {
+            if (k != null && !k.trim().isEmpty()) arr.put(k.trim());
+        }
+        setSecret("prov_keys:" + providerId, arr.toString());
+    }
+
+    public void addProviderKey(String providerId, String key) {
+        ensureCatalogProviderInDb(providerId);
+        List<String> list = getProviderKeys(providerId);
+        for (String part : key.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty() && !list.contains(trimmed)) list.add(trimmed);
+        }
+        setProviderKeys(providerId, list);
+    }
+
+    public String getSecret(String key) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT value FROM secrets WHERE key=?", new String[]{key})) {
+            return c.moveToFirst() ? c.getString(0) : "";
+        }
+    }
+
+    public void setSecret(String key, String value) {
+        ContentValues cv = new ContentValues();
+        cv.put("key", key);
+        cv.put("value", value);
+        getWritableDatabase().insertWithOnConflict("secrets", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    // --- Threads & Messages ---
+    public JSONObject createThread(String title, String project, String backend, String provider, String model) throws JSONException {
+        String tid = UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+        double now = System.currentTimeMillis() / 1000.0;
+        String prov = (provider == null || provider.isEmpty()) ? getSetting("active_provider", "auto") : provider;
+        String mod = (model == null || model.isEmpty()) ? getSetting("active_model", "auto") : model;
+        ContentValues cv = new ContentValues();
+        cv.put("id", tid);
+        cv.put("title", (title == null || title.isEmpty()) ? "New Chat" : title);
+        cv.put("project_name", (project == null || project.isEmpty()) ? "default" : project);
+        cv.put("backend_source", (backend == null || backend.isEmpty()) ? "jarvis_os" : backend);
+        cv.put("active_provider", prov);
+        cv.put("active_model", mod);
+        cv.put("created_at", now);
+        cv.put("updated_at", now);
+        getWritableDatabase().insert("threads", null, cv);
+
+        ContentValues cp = new ContentValues();
+        cp.put("thread_id", tid);
+        cp.put("updated_at", now);
+        getWritableDatabase().insertWithOnConflict("task_checkpoints", null, cp, SQLiteDatabase.CONFLICT_IGNORE);
+        return getThread(tid);
+    }
+
+    public JSONObject getThread(String tid) throws JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM threads WHERE id=?", new String[]{tid})) {
+            if (!c.moveToFirst()) return null;
+            return cursorRowToJson(c);
+        }
+    }
+
+    public JSONArray listThreads(String query) throws JSONException {
+        JSONArray arr = new JSONArray();
+        String sql = "SELECT * FROM threads ";
+        String[] args = null;
+        if (query != null && !query.trim().isEmpty()) {
+            sql += "WHERE title LIKE ? OR project_name LIKE ? OR active_provider LIKE ? ";
+            String q = "%" + query.trim() + "%";
+            args = new String[]{q, q, q};
+        }
+        sql += "ORDER BY updated_at DESC LIMIT 200";
+        try (Cursor c = getReadableDatabase().rawQuery(sql, args)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public void switchThreadModel(String tid, String provider, String model) {
+        double now = System.currentTimeMillis() / 1000.0;
+        SQLiteDatabase wdb = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("active_provider", provider);
+        cv.put("active_model", model);
+        cv.put("updated_at", now);
+        wdb.update("threads", cv, "id=?", new String[]{tid});
+        setSetting("active_provider", provider);
+        setSetting("active_model", model);
+        try {
+            JSONObject cp = getTaskCheckpoint(tid);
+            String goal = cp.optString("goal", "");
+            if (goal.isEmpty()) {
+                try (Cursor mc = wdb.rawQuery("SELECT content FROM messages WHERE thread_id=? AND role='user' ORDER BY created_at ASC LIMIT 1", new String[]{tid})) {
+                    if (mc.moveToFirst()) goal = mc.getString(0);
+                }
+            }
+            if (goal.length() > 360) goal = goal.substring(0, 360);
+            ContentValues ccv = new ContentValues();
+            ccv.put("thread_id", tid);
+            ccv.put("goal", goal);
+            ccv.put("completed_steps_json", cp.optString("completed_steps_json", "[]"));
+            ccv.put("modified_files_json", cp.optString("modified_files_json", "[]"));
+            ccv.put("rolling_digest", cp.optString("rolling_digest", ""));
+            ccv.put("pending_step", "Provider/model switched to " + provider + "/" + model + " - stay strictly on active goal");
+            ccv.put("updated_at", now);
+            wdb.insertWithOnConflict("task_checkpoints", null, ccv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {}
+    }
+
+    public JSONObject addMessage(String tid, String role, String content, String thought, long thoughtMs,
+                                 JSONArray toolCalls, JSONArray toolResults, JSONArray editedFiles, JSONArray steps,
+                                 String providerId, String modelId, String forcedId) throws JSONException {
+        return addMessageWithUsage(tid, role, content, thought, thoughtMs, toolCalls, toolResults, editedFiles, steps, providerId, modelId, forcedId, 0, 0);
+    }
+
+    public JSONObject addMessageWithUsage(String tid, String role, String content, String thought, long thoughtMs,
+                                          JSONArray toolCalls, JSONArray toolResults, JSONArray editedFiles, JSONArray steps,
+                                          String providerId, String modelId, String forcedId, int tokensIn, int tokensOut) throws JSONException {
+        String mid = (forcedId == null || forcedId.isEmpty())
+                ? UUID.randomUUID().toString().replace("-", "").substring(0, 14) : forcedId;
+        double now = System.currentTimeMillis() / 1000.0;
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("id", mid);
+        cv.put("thread_id", tid);
+        cv.put("role", role);
+        cv.put("content", content == null ? "" : content);
+        cv.put("thought_text", thought == null ? "" : thought);
+        cv.put("thought_ms", thoughtMs);
+        cv.put("tool_calls_json", toolCalls == null ? "[]" : toolCalls.toString());
+        cv.put("tool_results_json", toolResults == null ? "[]" : toolResults.toString());
+        cv.put("edited_files_json", editedFiles == null ? "[]" : editedFiles.toString());
+        cv.put("steps_json", steps == null ? "[]" : steps.toString());
+        cv.put("provider_id", providerId == null ? "" : providerId);
+        cv.put("model_id", modelId == null ? "" : modelId);
+        cv.put("tokens_in", tokensIn);
+        cv.put("tokens_out", tokensOut);
+        cv.put("created_at", now);
+        db.insert("messages", null, cv);
+
+        ContentValues tv = new ContentValues();
+        tv.put("updated_at", now);
+        if ("user".equals(role) && content != null && !content.trim().isEmpty()) {
+            JSONObject th = getThread(tid);
+            if (th != null && "New Chat".equals(th.optString("title"))) {
+                String line = content.trim().split("\\r?\\n")[0];
+                tv.put("title", line.length() > 48 ? line.substring(0, 48) : line);
+            }
+        }
+        db.update("threads", tv, "id=?", new String[]{tid});
+        return cursorJsonFromValues(mid, tid, role, content, thought, thoughtMs, toolCalls, toolResults, editedFiles, steps, providerId, modelId, now, tokensIn, tokensOut);
+    }
+
+    public JSONObject upsertImportedThreadAndMessages(JSONObject exp) throws JSONException {
+        if (exp == null || !exp.optBoolean("ok", false)) return new JSONObject().put("ok", false);
+        JSONObject th = exp.optJSONObject("thread");
+        JSONArray msgs = exp.optJSONArray("messages");
+        if (th == null || msgs == null) return new JSONObject().put("ok", false);
+        String tid = th.getString("id");
+        double createdAt = th.optDouble("created_at", System.currentTimeMillis() / 1000.0);
+        double updatedAt = th.optDouble("updated_at", createdAt);
+        SQLiteDatabase wdb = getWritableDatabase();
+        wdb.beginTransaction();
+        try {
+            ContentValues tcv = new ContentValues();
+            tcv.put("id", tid);
+            tcv.put("title", th.optString("title", "Imported Chat"));
+            tcv.put("project_name", th.optString("project_name", "jarvis-core"));
+            tcv.put("backend_source", th.optString("backend_source", "antigravity"));
+            tcv.put("active_provider", th.optString("active_provider", "antigravity"));
+            tcv.put("active_model", th.optString("active_model", "gemini-4-hydrogen-xhigh"));
+            tcv.put("created_at", createdAt);
+            tcv.put("updated_at", updatedAt);
+            wdb.insertWithOnConflict("threads", null, tcv, SQLiteDatabase.CONFLICT_REPLACE);
+
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                ContentValues mcv = new ContentValues();
+                mcv.put("id", m.getString("id"));
+                mcv.put("thread_id", tid);
+                mcv.put("role", m.optString("role", "user"));
+                mcv.put("content", m.optString("content", ""));
+                mcv.put("thought_text", m.optString("thought_text", ""));
+                mcv.put("thought_ms", m.optLong("thought_ms", 0));
+                mcv.put("tool_calls_json", "[]");
+                mcv.put("tool_results_json", "[]");
+                mcv.put("edited_files_json", "[]");
+                mcv.put("steps_json", "[]");
+                mcv.put("provider_id", m.optString("provider_id", ""));
+                mcv.put("model_id", m.optString("model_id", ""));
+                mcv.put("tokens_in", m.optInt("tokens_in", 0));
+                mcv.put("tokens_out", m.optInt("tokens_out", 0));
+                mcv.put("created_at", m.optDouble("created_at", updatedAt));
+                wdb.insertWithOnConflict("messages", null, mcv, SQLiteDatabase.CONFLICT_REPLACE);
+            }
+            wdb.setTransactionSuccessful();
+        } finally {
+            wdb.endTransaction();
+        }
+        return new JSONObject().put("ok", true).put("thread_id", tid).put("title", th.optString("title"))
+                .put("imported_count", msgs.length());
+    }
+
+    public JSONObject forkThread(String srcTid, String titleSuffix) throws JSONException {
+        JSONObject src = getThread(srcTid);
+        if (src == null) return createThread("Forked Chat", "default", "jarvis_os", "", "");
+        JSONObject forked = createThread(
+                src.optString("title", "Chat") + (titleSuffix == null ? " (Fork)" : titleSuffix),
+                src.optString("project_name", "default"),
+                src.optString("backend_source", "jarvis_os"),
+                src.optString("active_provider", "gemini"),
+                src.optString("active_model", "gemini-2.5-flash")
+        );
+        String newTid = forked.getString("id");
+        JSONArray msgs = getMessages(srcTid);
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.getJSONObject(i);
+            addMessageWithUsage(
+                    newTid,
+                    m.optString("role", "user"),
+                    m.optString("content", ""),
+                    m.optString("thought_text", ""),
+                    m.optLong("thought_ms", 0),
+                    m.optJSONArray("tool_calls"),
+                    m.optJSONArray("tool_results"),
+                    m.optJSONArray("edited_files"),
+                    m.optJSONArray("steps"),
+                    m.optString("provider_id", ""),
+                    m.optString("model_id", ""),
+                    null,
+                    m.optInt("tokens_in", 0),
+                    m.optInt("tokens_out", 0)
+            );
+        }
+        return getThread(newTid);
+    }
+
+    public String getLastUserPrompt(String tid) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT content FROM messages WHERE thread_id=? AND role='user' ORDER BY created_at DESC LIMIT 1",
+                new String[]{tid})) {
+            return c.moveToFirst() ? c.getString(0) : "";
+        }
+    }
+
+    public JSONArray getMessages(String tid) throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM messages WHERE thread_id=? ORDER BY created_at ASC", new String[]{tid})) {
+            while (c.moveToNext()) {
+                JSONObject o = cursorRowToJson(c);
+                o.put("tool_calls", new JSONArray(o.optString("tool_calls_json", "[]")));
+                o.put("tool_results", new JSONArray(o.optString("tool_results_json", "[]")));
+                o.put("edited_files", new JSONArray(o.optString("edited_files_json", "[]")));
+                o.put("steps", new JSONArray(o.optString("steps_json", "[]")));
+                arr.put(o);
+            }
+        }
+        return arr;
+    }
+
+    public void saveTaskCheckpoint(String tid, String goal, String pending, String digest, List<String> completed, List<String> files) {
+        String finalGoal = goal == null ? "" : goal.trim();
+        try {
+            JSONObject cur = getTaskCheckpoint(tid);
+            String prevGoal = cur.optString("goal", "").trim();
+            if (!prevGoal.isEmpty() && (finalGoal.isEmpty() || (finalGoal.length() <= 32 && prevGoal.length() > 28 && !prevGoal.contains(finalGoal)))) {
+                finalGoal = prevGoal.length() > 260 ? prevGoal : (prevGoal + " | Follow-up: " + finalGoal);
+            }
+        } catch (Exception ignored) {}
+        if (finalGoal.length() > 360) finalGoal = finalGoal.substring(0, 360);
+        ContentValues cv = new ContentValues();
+        cv.put("thread_id", tid);
+        cv.put("goal", finalGoal);
+        cv.put("pending_step", pending == null ? "" : pending);
+        cv.put("rolling_digest", digest == null ? "" : digest);
+        cv.put("completed_steps_json", new JSONArray(completed).toString());
+        cv.put("modified_files_json", new JSONArray(files).toString());
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insertWithOnConflict("task_checkpoints", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public JSONObject getTaskCheckpoint(String tid) throws JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM task_checkpoints WHERE thread_id=?", new String[]{tid})) {
+            if (c.moveToFirst()) return cursorRowToJson(c);
+        }
+        return new JSONObject();
+    }
+
+    public void recordFileCheckpoint(String tid, String messageId, File target) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT id FROM file_checkpoints WHERE thread_id=? AND message_id=? AND file_path=?",
+                new String[]{tid, messageId, target.getAbsolutePath()})) {
+            if (c.moveToFirst()) return;
+        }
+        int existed = target.exists() ? 1 : 0;
+        String prev = "";
+        if (existed == 1 && target.isFile()) {
+            try (FileInputStream fis = new FileInputStream(target)) {
+                byte[] buf = new byte[(int) Math.min(target.length(), 512_000)];
+                int read = fis.read(buf);
+                if (read > 0) prev = new String(buf, 0, read, StandardCharsets.UTF_8);
+            } catch (Exception ignored) {}
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("id", UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        cv.put("thread_id", tid);
+        cv.put("message_id", messageId);
+        cv.put("file_path", target.getAbsolutePath());
+        cv.put("existed", existed);
+        cv.put("previous_content", prev);
+        cv.put("created_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insert("file_checkpoints", null, cv);
+    }
+
+    public JSONArray restoreFileCheckpoint(String tid, String messageId) {
+        JSONArray restored = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT file_path, existed, previous_content FROM file_checkpoints WHERE thread_id=? AND message_id=?",
+                new String[]{tid, messageId})) {
+            while (c.moveToNext()) {
+                File f = new File(c.getString(0));
+                int existed = c.getInt(1);
+                String prev = c.getString(2);
+                try {
+                    if (existed == 1) {
+                        if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(f)) {
+                            fos.write(prev.getBytes(StandardCharsets.UTF_8));
+                        }
+                    } else if (f.exists()) {
+                        f.delete();
+                    }
+                    restored.put(f.getAbsolutePath());
+                } catch (Exception ignored) {}
+            }
+        }
+        return restored;
+    }
+
+    public JSONArray listAgents() throws JSONException {
+        JSONArray arr = new JSONArray();
+        boolean hasAnyKey = !getSecret("oauth_token:google_oauth").isEmpty() || !getProviderKeys("gemini").isEmpty()
+                || !getProviderKeys("groq").isEmpty() || !getProviderKeys("openrouter").isEmpty();
+        // id, name, tagline, color, provider_hint, auth_type, badge, kind, cli
+        String[][] specs = {
+                {"antigravity", "Antigravity (agy)", "Google OAuth • Own Hydrogen/Helium models + live 5h/7d limits", "#6366F1", "antigravity", "google_oauth_or_cli", "Google OAuth", "native_oauth", "agy"},
+                {"aider", "Aider Coding Engine", "Open-Source • BYOK API Brain + Repo-Map/Diff/Shell (or aider CLI)", "#10B981", "openrouter", "api_key", "Open-Source", "open_source", "aider"},
+                {"opencode", "OpenCode Harness", "Open-Source • Multi-provider BYOK loop + Termux opencode CLI", "#22D3EE", "groq", "api_key", "Open-Source", "open_source", "opencode"},
+                {"claude_code", "Claude Code", "Open-Source/CLI • Anthropic BYOK API or Termux claude CLI", "#D97757", "anthropic", "api_key_or_cli", "Open-Source", "open_source", "claude"},
+                {"codex", "Codex Harness", "Open-Source • OpenAI BYOK API or Termux codex CLI", "#10A37F", "openai", "api_key_or_cli", "Open-Source", "open_source", "codex"},
+                {"gemini_cli", "Gemini CLI", "Open-Source • Google/Gemini BYOK API or Termux gemini CLI", "#4285F4", "google_oauth", "google_oauth_or_cli", "Open-Source", "open_source", "gemini"}
+        };
+        for (String[] sp : specs) {
+            boolean connected = !getSecret("oauth_token:" + sp[0]).isEmpty()
+                    || !getSecret("oauth_token:" + sp[4]).isEmpty()
+                    || !getProviderKeys(sp[4]).isEmpty()
+                    || (!"antigravity".equals(sp[0]) && hasAnyKey);
+            arr.put(new JSONObject()
+                    .put("id", sp[0])
+                    .put("name", sp[1])
+                    .put("subtitle", sp[2])
+                    .put("tagline", sp[2])
+                    .put("color", sp[3])
+                    .put("provider_hint", sp[4])
+                    .put("auth_type", sp[5])
+                    .put("badge", sp[6])
+                    .put("kind", sp[7])
+                    .put("cli", sp[8])
+                    .put("supports_oauth", "google_oauth_or_cli".equals(sp[5]))
+                    .put("connected", connected));
+        }
+        return arr;
+    }
+
+    private synchronized JSONArray loadCatalogFromAssets() {
+        if (cachedCatalog != null) return cachedCatalog;
+        JSONArray loaded = new JSONArray();
+        int modSum = 0;
+        try (GZIPInputStream gzis = new GZIPInputStream(appCtx.getAssets().open("providers_catalog.json.gz"));
+             BufferedReader br = new BufferedReader(new InputStreamReader(gzis, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String ln;
+            while ((ln = br.readLine()) != null) sb.append(ln);
+            loaded = new JSONArray(sb.toString());
+            for (int i = 0; i < loaded.length(); i++) {
+                JSONArray ms = loaded.getJSONObject(i).optJSONArray("models");
+                if (ms != null) modSum += ms.length();
+            }
+        } catch (Exception ignored) {}
+        cachedCatalog = loaded;
+        cachedTotalModels = modSum;
+        return cachedCatalog;
+    }
+
+    public JSONObject getCatalogStatsJson() throws JSONException {
+        JSONArray cat = loadCatalogFromAssets();
+        JSONArray dbOnly = listDbProvidersOnly();
+        int pCount = Math.max(cat.length(), dbOnly.length());
+        int mCount = Math.max(cachedTotalModels, 0);
+        return new JSONObject().put("providers", pCount).put("models", mCount);
+    }
+
+    public void ensureCatalogProviderInDb(String pid) {
+        if (pid == null || pid.isEmpty()) return;
+        try {
+            try (Cursor c = getReadableDatabase().rawQuery("SELECT id FROM providers WHERE id=?", new String[]{pid})) {
+                if (c.moveToFirst()) return;
+            }
+            JSONArray cat = loadCatalogFromAssets();
+            for (int i = 0; i < cat.length(); i++) {
+                JSONObject p = cat.getJSONObject(i);
+                if (pid.equals(p.optString("id"))) {
+                    JSONArray ms = p.optJSONArray("models");
+                    if (ms == null) ms = new JSONArray();
+                    JSONObject cfg = new JSONObject(p.toString());
+                    cfg.remove("models");
+                    ContentValues cv = new ContentValues();
+                    cv.put("id", pid);
+                    cv.put("config_json", cfg.toString());
+                    cv.put("enabled", 1);
+                    cv.put("is_custom", 0);
+                    cv.put("priority", p.optInt("priority", 50));
+                    cv.put("models_json", ms.toString());
+                    getWritableDatabase().insertWithOnConflict("providers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private JSONArray listDbProvidersOnly() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM providers ORDER BY priority ASC, id ASC", null)) {
+            while (c.moveToNext()) {
+                JSONObject cfg = new JSONObject(c.getString(c.getColumnIndexOrThrow("config_json")));
+                String pid = cfg.getString("id");
+                cfg.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
+                cfg.put("is_custom", c.getInt(c.getColumnIndexOrThrow("is_custom")) == 1);
+                cfg.put("priority", c.getInt(c.getColumnIndexOrThrow("priority")));
+                JSONArray mods = new JSONArray(c.getString(c.getColumnIndexOrThrow("models_json")));
+                cfg.put("models", mods);
+                cfg.put("models_count", mods.length());
+                String lastSt = c.getString(c.getColumnIndexOrThrow("last_status"));
+                cfg.put("last_status", lastSt);
+                cfg.put("last_latency_ms", c.getInt(c.getColumnIndexOrThrow("last_latency_ms")));
+                List<String> keys = getProviderKeys(pid);
+                String oauthTok = getSecret("oauth_token:" + pid);
+                cfg.put("keys_count", keys.size());
+                cfg.put("oauth_connected", !oauthTok.isEmpty());
+                boolean isLocal = "local".equals(cfg.optString("auth_type"));
+                cfg.put("connected", !keys.isEmpty() || !oauthTok.isEmpty() || (isLocal && "connected".equals(lastSt)));
+                arr.put(cfg);
+            }
+        }
+        return arr;
+    }
+
+    public JSONArray listProviders() throws JSONException {
+        JSONArray dbArr = listDbProvidersOnly();
+        JSONArray cat = loadCatalogFromAssets();
+        Map<String, JSONObject> byId = new LinkedHashMap<>();
+        for (int i = 0; i < dbArr.length(); i++) {
+            JSONObject p = dbArr.getJSONObject(i);
+            byId.put(p.optString("id"), p);
+        }
+        for (int i = 0; i < cat.length(); i++) {
+            JSONObject cp = cat.getJSONObject(i);
+            String pid = cp.optString("id");
+            if (byId.containsKey(pid)) {
+                JSONObject existing = byId.get(pid);
+                // Only fall back to static catalog if DB has zero models for this provider (preserve live fetched & pruned lists)
+                if ((existing.optJSONArray("models") == null || existing.optJSONArray("models").length() == 0)
+                        && cp.optJSONArray("models") != null && cp.optJSONArray("models").length() > 0) {
+                    existing.put("models", cp.optJSONArray("models"));
+                    existing.put("models_count", cp.optJSONArray("models").length());
+                }
+                continue;
+            }
+            JSONObject copy = new JSONObject(cp.toString());
+            List<String> keys = getProviderKeys(pid);
+            String oauthTok = getSecret("oauth_token:" + pid);
+            copy.put("enabled", true);
+            copy.put("is_custom", false);
+            copy.put("last_status", "catalog");
+            copy.put("keys_count", keys.size());
+            copy.put("oauth_connected", !oauthTok.isEmpty());
+            copy.put("connected", !keys.isEmpty() || !oauthTok.isEmpty());
+            copy.put("models_count", copy.optJSONArray("models") != null ? copy.optJSONArray("models").length() : 0);
+            byId.put(pid, copy);
+        }
+        JSONArray merged = new JSONArray();
+        for (JSONObject p : byId.values()) merged.put(p);
+        return merged;
+    }
+
+    public JSONArray getBootstrapProvidersSummary() throws JSONException {
+        JSONArray all = listProviders();
+        JSONArray slim = new JSONArray();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject p = all.getJSONObject(i);
+            boolean keep = p.optBoolean("connected") || p.optBoolean("is_custom") || i < 40;
+            if (!keep) continue;
+            JSONObject s = new JSONObject(p.toString());
+            JSONArray ms = s.optJSONArray("models");
+            JSONArray top = new JSONArray();
+            if (ms != null) {
+                for (int j = 0; j < Math.min(8, ms.length()); j++) top.put(ms.getJSONObject(j));
+                s.put("models_count", ms.length());
+            }
+            s.put("models", top);
+            slim.put(s);
+        }
+        return slim;
+    }
+
+    public String searchCatalogJson(String query, int limit) {
+        try {
+            String q = query == null ? "" : query.trim().toLowerCase();
+            int cap = Math.max(10, Math.min(80, limit));
+            JSONArray rawAll = listProviders();
+            JSONArray all = new JSONArray();
+            for (int i = 0; i < rawAll.length(); i++) {
+                JSONObject p = rawAll.getJSONObject(i);
+                if (p.optBoolean("connected")) all.put(p);
+            }
+            for (int i = 0; i < rawAll.length(); i++) {
+                JSONObject p = rawAll.getJSONObject(i);
+                if (!p.optBoolean("connected")) all.put(p);
+            }
+            JSONArray matchedProvs = new JSONArray();
+            JSONArray matchedModels = new JSONArray();
+            int totalMods = 0;
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject p = all.getJSONObject(i);
+                JSONArray ms = p.optJSONArray("models");
+                int mc = ms != null ? ms.length() : 0;
+                totalMods += mc;
+                String pid = p.optString("id", "").toLowerCase();
+                String pname = p.optString("name", "").toLowerCase();
+                boolean provMatch = q.isEmpty() || pid.contains(q) || pname.contains(q);
+                boolean modelMatchedInProv = false;
+                if (ms != null) {
+                    for (int j = 0; j < ms.length(); j++) {
+                        JSONObject m = ms.getJSONObject(j);
+                        String mid = m.optString("id", "");
+                        String mname = m.optString("name", "");
+                        boolean hit = q.isEmpty() ? j < 3 : (mid.toLowerCase().contains(q) || mname.toLowerCase().contains(q) || provMatch);
+                        if (hit) {
+                            modelMatchedInProv = true;
+                            if (matchedModels.length() < cap) {
+                                matchedModels.put(new JSONObject()
+                                        .put("provider_id", p.optString("id"))
+                                        .put("provider_name", p.optString("name"))
+                                        .put("connected", p.optBoolean("connected"))
+                                        .put("model_id", mid)
+                                        .put("model_name", mname.isEmpty() ? mid : mname)
+                                        .put("context", m.optInt("context", 65536)));
+                            }
+                        }
+                    }
+                }
+                if ((provMatch || modelMatchedInProv) && matchedProvs.length() < cap) {
+                    JSONObject sp = new JSONObject(p.toString());
+                    JSONArray sample = new JSONArray();
+                    if (ms != null) {
+                        for (int j = 0; j < Math.min(6, ms.length()); j++) sample.put(ms.getJSONObject(j));
+                    }
+                    sp.put("models", sample);
+                    sp.put("models_count", mc);
+                    matchedProvs.put(sp);
+                }
+            }
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("total_providers", all.length())
+                    .put("total_models", totalMods)
+                    .put("providers", matchedProvs)
+                    .put("models", matchedModels)
+                    .toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"providers\":[],\"models\":[]}";
+        }
+    }
+
+    public String getProviderFullModelsJson(String pid) {
+        try {
+            JSONObject p = getProvider(pid);
+            if (p == null) return "{\"ok\":false,\"models\":[]}";
+            return new JSONObject().put("ok", true).put("provider", p).put("models", p.optJSONArray("models")).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"models\":[]}";
+        }
+    }
+
+    public JSONObject getProvider(String pid) throws JSONException {
+        JSONArray arr = listProviders();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject p = arr.getJSONObject(i);
+            if (pid.equals(p.optString("id"))) return p;
+        }
+        return null;
+    }
+
+    public JSONObject addCustomProvider(String name, String baseUrl, String protocol, String defModel, String apiKey) throws JSONException {
+        String pid = "custom_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        String cleanUrl = baseUrl.trim().replaceAll("/+$", "");
+        seedProvider(getWritableDatabase(), pid, name.trim(), name.trim(), "#06b6d4", protocol, "api_key",
+                cleanUrl, cleanUrl + "/models", defModel, 40, new String[]{defModel});
+        ContentValues cv = new ContentValues();
+        cv.put("is_custom", 1);
+        getWritableDatabase().update("providers", cv, "id=?", new String[]{pid});
+        if (apiKey != null && !apiKey.trim().isEmpty()) addProviderKey(pid, apiKey);
+        return getProvider(pid);
+    }
+
+    public JSONArray getDeadModels(String providerId) {
+        try {
+            JSONObject map = new JSONObject(getSetting("dead_models", "{}"));
+            JSONArray a = map.optJSONArray(providerId);
+            return a != null ? a : new JSONArray();
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+    }
+
+    public boolean pruneDeadModel(String providerId, String modelId) {
+        if (providerId == null || modelId == null || "auto".equals(modelId)) return false;
+        try {
+            JSONObject deadMap = new JSONObject(getSetting("dead_models", "{}"));
+            JSONArray plist = deadMap.optJSONArray(providerId);
+            if (plist == null) plist = new JSONArray();
+            boolean seen = false;
+            for (int i = 0; i < plist.length(); i++) {
+                if (modelId.equals(plist.optString(i))) seen = true;
+            }
+            if (!seen) plist.put(modelId);
+            deadMap.put(providerId, plist);
+            setSetting("dead_models", deadMap.toString());
+
+            JSONObject prov = getProvider(providerId);
+            if (prov == null) return false;
+            JSONArray old = prov.optJSONArray("models");
+            if (old == null) return false;
+            JSONArray filtered = new JSONArray();
+            boolean removed = false;
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject m = old.getJSONObject(i);
+                if (modelId.equals(m.optString("id"))) removed = true;
+                else filtered.put(m);
+            }
+            if (removed) updateProviderModels(providerId, filtered, null, prov.optInt("last_latency_ms", 0));
+            return removed;
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+
+    public void updateProviderModels(String pid, JSONArray models, String status, int latencyMs) {
+        ensureCatalogProviderInDb(pid);
+        ContentValues cv = new ContentValues();
+        if (models != null) cv.put("models_json", models.toString());
+        if (status != null) cv.put("last_status", status);
+        cv.put("last_latency_ms", latencyMs);
+        getWritableDatabase().update("providers", cv, "id=?", new String[]{pid});
+    }
+
+    public void saveMemory(String title, String content, String scope, String mode) {
+        String cleanTitle = (title == null || title.trim().isEmpty()) ? "Memory" : title.trim();
+        String cleanScope = (scope == null || scope.trim().isEmpty()) ? "global" : scope.trim();
+        String cleanMode = (mode == null || mode.trim().isEmpty()) ? "always" : mode.trim();
+        String cleanBody = content == null ? "" : content.trim();
+        if (cleanBody.isEmpty()) return;
+
+        String mid = "";
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT id FROM memories WHERE scope=? AND LOWER(title)=LOWER(?)",
+                new String[]{cleanScope, cleanTitle})) {
+            if (c.moveToFirst()) mid = c.getString(0);
+        }
+        if (mid.isEmpty()) mid = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+
+        ContentValues cv = new ContentValues();
+        cv.put("id", mid);
+        cv.put("scope", cleanScope);
+        cv.put("project_name", "");
+        cv.put("mode", cleanMode);
+        cv.put("title", cleanTitle);
+        cv.put("content", cleanBody);
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public JSONArray deleteMemory(String id) throws JSONException {
+        if (id != null && !id.trim().isEmpty()) {
+            getWritableDatabase().delete("memories", "id=?", new String[]{id.trim()});
+        }
+        return listMemories();
+    }
+
+    public JSONArray searchMemories(String query, int limit) throws JSONException {
+        String q = query == null ? "" : query.trim();
+        if (q.isEmpty()) return listMemories();
+        JSONArray arr = new JSONArray();
+        String like = "%" + q + "%";
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT * FROM memories WHERE title LIKE ? OR content LIKE ? OR scope LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                new String[]{like, like, like, String.valueOf(Math.max(1, limit))})) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONArray listRecentThreadDigests(String excludeTid, int limit) throws JSONException {
+        JSONArray arr = new JSONArray();
+        String ex = excludeTid == null ? "" : excludeTid;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT t.id, t.title, t.project_name, tc.goal, tc.rolling_digest, tc.pending_step " +
+                        "FROM threads t LEFT JOIN task_checkpoints tc ON t.id = tc.thread_id " +
+                        "WHERE t.id != ? ORDER BY t.updated_at DESC LIMIT ?",
+                new String[]{ex, String.valueOf(Math.max(1, limit))})) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public String exportMemoriesBundleJson() throws JSONException {
+        JSONObject bundle = new JSONObject();
+        bundle.put("app", "JarvisOS");
+        bundle.put("exported_at", System.currentTimeMillis() / 1000.0);
+        bundle.put("memories", listMemories());
+        bundle.put("skills", listSkills());
+        bundle.put("slash_commands", listSlashCommands());
+        bundle.put("notes", listNotes());
+        return bundle.toString(2);
+    }
+
+    public int importMemoriesBundleJson(String raw) throws JSONException {
+        JSONObject b = new JSONObject(raw);
+        int count = 0;
+        JSONArray mems = b.optJSONArray("memories");
+        if (mems != null) {
+            for (int i = 0; i < mems.length(); i++) {
+                JSONObject m = mems.getJSONObject(i);
+                saveMemory(m.optString("title", "Memory"), m.optString("content", ""), m.optString("scope", "global"), m.optString("mode", "always"));
+                count++;
+            }
+        }
+        JSONArray sks = b.optJSONArray("skills");
+        if (sks != null) {
+            for (int i = 0; i < sks.length(); i++) {
+                JSONObject s = sks.getJSONObject(i);
+                saveSkill(s.optString("name", ""), s.optString("description", ""), s.optString("instructions", ""));
+            }
+        }
+        return count;
+    }
+
+    public JSONArray listMemories() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM memories ORDER BY updated_at DESC", null)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public void saveNote(String title, String body) {
+        ContentValues cv = new ContentValues();
+        cv.put("id", UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        cv.put("title", title);
+        cv.put("body", body);
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insertWithOnConflict("notes", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public JSONArray listNotes() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM notes ORDER BY updated_at DESC", null)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    // --- Persistent Message Queue ---
+    public JSONArray enqueueMessage(String threadId, String prompt, String attachmentsJson) {
+        if (threadId == null || threadId.isEmpty() || prompt == null || prompt.trim().isEmpty()) {
+            return listQueue(threadId == null ? "" : threadId);
+        }
+        int nextPos = 1;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT COALESCE(MAX(position), 0) FROM message_queue WHERE thread_id=?", new String[]{threadId})) {
+            if (c.moveToFirst()) nextPos = c.getInt(0) + 1;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("id", UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        cv.put("thread_id", threadId);
+        cv.put("prompt", prompt.trim());
+        cv.put("attachments_json", (attachmentsJson == null || attachmentsJson.isEmpty()) ? "[]" : attachmentsJson);
+        cv.put("position", nextPos);
+        cv.put("created_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insert("message_queue", null, cv);
+        return listQueue(threadId);
+    }
+
+    public JSONArray listQueue(String threadId) {
+        JSONArray arr = new JSONArray();
+        if (threadId == null || threadId.isEmpty()) return arr;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT * FROM message_queue WHERE thread_id=? ORDER BY position ASC, created_at ASC",
+                new String[]{threadId})) {
+            while (c.moveToNext()) {
+                JSONObject o = cursorRowToJson(c);
+                try { o.put("attachments", new JSONArray(o.optString("attachments_json", "[]"))); }
+                catch (Exception e) { o.put("attachments", new JSONArray()); }
+                arr.put(o);
+            }
+        } catch (Exception ignored) {}
+        return arr;
+    }
+
+    public JSONObject popNextQueued(String threadId) {
+        JSONObject item = null;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT * FROM message_queue WHERE thread_id=? ORDER BY position ASC, created_at ASC LIMIT 1",
+                new String[]{threadId})) {
+            if (c.moveToFirst()) {
+                item = cursorRowToJson(c);
+                try { item.put("attachments", new JSONArray(item.optString("attachments_json", "[]"))); }
+                catch (Exception e) { item.put("attachments", new JSONArray()); }
+                getWritableDatabase().delete("message_queue", "id=?", new String[]{item.optString("id")});
+            }
+        } catch (Exception ignored) {}
+        return item == null ? new JSONObject() : item;
+    }
+
+    public JSONArray promoteQueued(String threadId, String id) {
+        int minPos = 1;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT COALESCE(MIN(position), 1) FROM message_queue WHERE thread_id=?", new String[]{threadId})) {
+            if (c.moveToFirst()) minPos = c.getInt(0) - 1;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("position", minPos);
+        getWritableDatabase().update("message_queue", cv, "id=?", new String[]{id});
+        return listQueue(threadId);
+    }
+
+    public JSONArray removeQueued(String threadId, String id) {
+        getWritableDatabase().delete("message_queue", "id=?", new String[]{id});
+        return listQueue(threadId);
+    }
+
+    public JSONArray clearQueue(String threadId) {
+        getWritableDatabase().delete("message_queue", "thread_id=?", new String[]{threadId});
+        return new JSONArray();
+    }
+
+    // --- Built-in + OAuth Auth MCP Servers Registry ---
+    private void seedMcpServers(SQLiteDatabase db) {
+        Object[][] packs = {
+                {"jarvis_mcp", "JarvisOS Core Control", "builtin", "builtin://jarvis_mcp", "none", "", 67},
+                {"browser_mcp", "Autonomous Browser Controller", "builtin", "builtin://browser_mcp", "none", "", 18},
+                {"terminal_mcp", "PTY Shell & Background Tasks", "builtin", "builtin://terminal_mcp", "none", "", 6},
+                {"notes_mcp", "Notes & To-Do Manager", "builtin", "builtin://notes_mcp", "none", "", 9},
+                {"theme_mcp", "Theme & Pet Studio Engine", "builtin", "builtin://theme_mcp", "none", "", 12},
+                {"language_mcp", "Multi-Language Localization", "builtin", "builtin://language_mcp", "none", "", 14},
+                {"custom_plugin_mcp", "Custom Plugins & Skills", "builtin", "builtin://custom_plugin_mcp", "none", "", 12},
+                {"mini_app_mcp", "Mini-Apps Runtime Host", "builtin", "builtin://mini_app_mcp", "none", "", 19},
+                {"checkpoints_mcp", "Project Checkpoints & Backups", "builtin", "builtin://checkpoints_mcp", "none", "", 4},
+                {"github", "GitHub MCP (OAuth / PAT)", "http", "https://api.githubcopilot.com/mcp/", "oauth_or_token", "https://github.com/login/device", 40},
+                {"vercel", "Vercel Deploy MCP (OAuth)", "http", "https://mcp.vercel.com", "oauth_or_token", "https://vercel.com/oauth/authorize", 100},
+                {"stitch", "Google Stitch UI Design MCP (OAuth)", "http", "https://stitch.googleapis.com/mcp", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 18},
+                {"google_search_console", "Google Search Console MCP (OAuth)", "http", "https://searchconsole.googleapis.com/$discovery/rest", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 12},
+                {"google_drive", "Google Drive & YouTube MCP (OAuth)", "http", "https://www.googleapis.com/drive/v3", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 16},
+                {"figma", "Figma Design MCP (OAuth)", "http", "https://mcp.figma.com/mcp", "oauth_or_token", "https://www.figma.com/oauth", 14},
+                {"supabase", "Supabase DB & Auth MCP (OAuth)", "http", "https://mcp.supabase.com/mcp", "oauth_or_token", "https://api.supabase.com/v1/oauth/authorize", 20},
+                {"linear", "Linear Issues MCP (OAuth)", "http", "https://mcp.linear.app/mcp", "oauth_or_token", "https://linear.app/oauth/authorize", 15},
+                {"notion", "Notion Workspace MCP (OAuth)", "http", "https://mcp.notion.com/mcp", "oauth_or_token", "https://api.notion.com/v1/oauth/authorize", 12},
+                {"cloudflare", "Cloudflare Workers MCP (OAuth)", "http", "https://bindings.mcp.cloudflare.com/mcp", "oauth_or_token", "https://dash.cloudflare.com/oauth2/auth", 22},
+                {"slack", "Slack Workspace MCP (OAuth)", "http", "https://slack.com/api", "oauth_or_token", "https://slack.com/oauth/v2/authorize", 10}
+        };
+        for (Object[] p : packs) {
+            ContentValues cv = new ContentValues();
+            cv.put("id", (String) p[0]);
+            cv.put("name", (String) p[1]);
+            cv.put("transport", (String) p[2]);
+            cv.put("command_or_url", (String) p[3]);
+            cv.put("auth_type", (String) p[4]);
+            cv.put("oauth_url", (String) p[5]);
+            cv.put("enabled", 1);
+            cv.put("tools_count", (Integer) p[6]);
+            db.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+        }
+        String legacyPlaceholder = "YOUR_" + "CLIENT_ID";
+        db.execSQL("UPDATE mcp_servers SET oauth_url='https://console.cloud.google.com/apis/credentials' WHERE oauth_url LIKE ?", new Object[]{"%" + legacyPlaceholder + "%"});
+    }
+
+    private void seedSlashCommands(SQLiteDatabase db) {
+        String[][] cmds = {
+                {"/aider", "Aider Coding Engine", "Inspect repository structure via list_files/grep_search, apply surgical edit_file changes, then verify via run_command: "},
+                {"/search", "Live Web Search", "Use search_web and fetch_url to gather up-to-date facts and cite URLs: "},
+                {"/term", "Terminal Command", "Execute cleanly via run_command and inspect actual output: "},
+                {"/doctor", "Environment Diagnostics", "Run tool & storage diagnostics to inspect files access, bridge health, and shell tools."},
+                {"/plan", "Architectural Plan", "Outline clear dependency-ordered steps first before making edits: "}
+        };
+        for (String[] c : cmds) {
+            ContentValues cv = new ContentValues();
+            cv.put("cmd", c[0]);
+            cv.put("title", c[1]);
+            cv.put("prompt_template", c[2]);
+            cv.put("enabled", 1);
+            db.insertWithOnConflict("slash_commands", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+        }
+    }
+
+    public JSONArray listSavedAccounts() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM saved_accounts ORDER BY is_active DESC, last_used_at DESC", null)) {
+            while (c.moveToNext()) {
+                JSONObject o = cursorRowToJson(c);
+                o.put("is_active", c.getInt(c.getColumnIndexOrThrow("is_active")) == 1);
+                arr.put(o);
+            }
+        }
+        return arr;
+    }
+
+    public JSONObject upsertSavedAccount(String email, String name, String provider, String planLabel, String tokenValue, boolean activate) throws JSONException {
+        String cleanEmail = email == null ? "" : email.trim();
+        String prov = (provider == null || provider.trim().isEmpty()) ? "google" : provider.trim();
+        String aid = "acct_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT id FROM saved_accounts WHERE provider=? AND lower(email)=lower(?)", new String[]{prov, cleanEmail})) {
+            if (c.moveToFirst()) aid = c.getString(0);
+        }
+        String secretRef = "acct_tok:" + aid;
+        if (tokenValue != null && !tokenValue.trim().isEmpty()) {
+            setSecret(secretRef, tokenValue.trim());
+            if ("google".equals(prov)) addProviderKey("gemini", tokenValue.trim());
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        if (activate) {
+            ContentValues clear = new ContentValues();
+            clear.put("is_active", 0);
+            db.update("saved_accounts", clear, "provider=?", new String[]{prov});
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("id", aid);
+        cv.put("provider", prov);
+        cv.put("name", (name == null || name.trim().isEmpty()) ? cleanEmail : name.trim());
+        cv.put("email", cleanEmail);
+        cv.put("plan_label", (planLabel == null || planLabel.trim().isEmpty()) ? "Standard" : planLabel.trim());
+        cv.put("secret_ref", secretRef);
+        cv.put("is_active", activate ? 1 : 0);
+        cv.put("last_used_at", System.currentTimeMillis() / 1000.0);
+        db.insertWithOnConflict("saved_accounts", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        if (activate) applyActiveAccountSecret(aid, prov, name, cleanEmail, secretRef);
+        return getSavedAccount(aid);
+    }
+
+    private void applyActiveAccountSecret(String aid, String prov, String name, String email, String secretRef) {
+        if (name != null && !name.isEmpty()) setSetting("account_username", name);
+        else if (email != null && !email.isEmpty()) setSetting("account_username", email);
+        String tok = getSecret(secretRef);
+        if (!tok.isEmpty()) {
+            if ("google".equals(prov)) setSecret("oauth_token:google_oauth", tok);
+            else setSecret("oauth_token:" + prov, tok);
+        }
+    }
+
+    public JSONObject getSavedAccount(String aid) throws JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM saved_accounts WHERE id=?", new String[]{aid})) {
+            if (c.moveToFirst()) {
+                JSONObject o = cursorRowToJson(c);
+                o.put("is_active", c.getInt(c.getColumnIndexOrThrow("is_active")) == 1);
+                return o;
+            }
+        }
+        return new JSONObject();
+    }
+
+    public JSONArray switchSavedAccount(String aid) throws JSONException {
+        JSONObject cur = getSavedAccount(aid);
+        if (!cur.has("id")) return listSavedAccounts();
+        String prov = cur.optString("provider", "google");
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues off = new ContentValues();
+        off.put("is_active", 0);
+        db.update("saved_accounts", off, "provider=?", new String[]{prov});
+        ContentValues on = new ContentValues();
+        on.put("is_active", 1);
+        on.put("last_used_at", System.currentTimeMillis() / 1000.0);
+        db.update("saved_accounts", on, "id=?", new String[]{aid});
+        applyActiveAccountSecret(aid, prov, cur.optString("name"), cur.optString("email"), cur.optString("secret_ref"));
+        return listSavedAccounts();
+    }
+
+    public JSONArray signOutSavedAccount(String prov) throws JSONException {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues off = new ContentValues();
+        off.put("is_active", 0);
+        db.update("saved_accounts", off, "provider=?", new String[]{prov == null ? "google" : prov});
+        if ("google".equals(prov)) setSecret("oauth_token:google_oauth", "");
+        return listSavedAccounts();
+    }
+
+    public JSONArray deleteSavedAccount(String aid) throws JSONException {
+        getWritableDatabase().delete("saved_accounts", "id=?", new String[]{aid});
+        return listSavedAccounts();
+    }
+
+    public JSONArray listSkills() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM skills ORDER BY updated_at DESC", null)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONArray saveSkill(String name, String description, String instructions) throws JSONException {
+        ContentValues cv = new ContentValues();
+        cv.put("id", "sk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10));
+        cv.put("name", name == null ? "Skill" : name.trim());
+        cv.put("description", description == null ? "" : description.trim());
+        cv.put("instructions", instructions == null ? "" : instructions.trim());
+        cv.put("enabled", 1);
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().insertWithOnConflict("skills", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        return listSkills();
+    }
+
+    public JSONArray deleteSkill(String sid) throws JSONException {
+        getWritableDatabase().delete("skills", "id=?", new String[]{sid});
+        return listSkills();
+    }
+
+    public JSONArray listSlashCommands() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM slash_commands ORDER BY cmd ASC", null)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONArray saveSlashCommand(String cmd, String title, String tmpl) throws JSONException {
+        String clean = (cmd == null ? "" : cmd.trim());
+        if (!clean.startsWith("/")) clean = "/" + clean;
+        ContentValues cv = new ContentValues();
+        cv.put("cmd", clean);
+        cv.put("title", (title == null || title.trim().isEmpty()) ? clean : title.trim());
+        cv.put("prompt_template", tmpl == null ? "" : tmpl.trim());
+        cv.put("enabled", 1);
+        getWritableDatabase().insertWithOnConflict("slash_commands", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        return listSlashCommands();
+    }
+
+    public JSONArray deleteSlashCommand(String cmd) throws JSONException {
+        getWritableDatabase().delete("slash_commands", "cmd=?", new String[]{cmd});
+        return listSlashCommands();
+    }
+
+    public JSONArray listRecentCheckpoints() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT thread_id, message_id, file_path, existed, created_at FROM file_checkpoints ORDER BY created_at DESC LIMIT 40", null)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONObject getPlatformVaultSummary() throws JSONException {
+        JSONObject out = new JSONObject();
+        int savedCount = 0;
+        String[] plats = {"github", "vercel", "monetag", "unity_levelplay", "applovin", "itchio", "google_search_console"};
+        for (String p : plats) {
+            boolean has = !getSecret("plat:" + p).isEmpty();
+            out.put(p, has);
+            if (has) savedCount++;
+        }
+        out.put("_saved_count", savedCount);
+        return out;
+    }
+
+    public JSONArray listMcpServers() throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM mcp_servers ORDER BY transport ASC, id ASC", null)) {
+            while (c.moveToNext()) {
+                JSONObject o = cursorRowToJson(c);
+                String sid = o.optString("id");
+                String tok = getMcpAuthToken(sid);
+                o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
+                o.put("signed_in", "none".equals(o.optString("auth_type")) || !tok.isEmpty());
+                arr.put(o);
+            }
+        }
+        return arr;
+    }
+
+    public JSONObject getMcpServer(String sid) throws JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM mcp_servers WHERE id=?", new String[]{sid})) {
+            if (c.moveToFirst()) {
+                JSONObject o = cursorRowToJson(c);
+                String tok = getMcpAuthToken(sid);
+                o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
+                o.put("signed_in", "none".equals(o.optString("auth_type")) || !tok.isEmpty());
+                return o;
+            }
+        }
+        return null;
+    }
+
+    public String getMcpAuthToken(String sid) {
+        String t = getSecret("mcp_token:" + sid);
+        if (!t.isEmpty()) return t;
+        t = getSecret("oauth_token:" + sid);
+        if (!t.isEmpty()) return t;
+        t = getSecret("plat:" + sid);
+        if (!t.isEmpty()) return t;
+        if ("github".equals(sid)) return getSecret("oauth_token:github_oauth");
+        if (sid != null && sid.startsWith("google_") || "stitch".equals(sid)) {
+            String g = getSecret("oauth_token:google_oauth");
+            if (!g.isEmpty()) return g;
+        }
+        return "";
+    }
+
+    public void toggleMcpServer(String sid, boolean enabled) {
+        ContentValues cv = new ContentValues();
+        cv.put("enabled", enabled ? 1 : 0);
+        getWritableDatabase().update("mcp_servers", cv, "id=?", new String[]{sid});
+    }
+
+    public void updateMcpToolsCount(String sid, int count) {
+        ContentValues cv = new ContentValues();
+        cv.put("tools_count", count);
+        getWritableDatabase().update("mcp_servers", cv, "id=?", new String[]{sid});
+    }
+
+    public JSONArray registerCustomMcp(String name, String url, String oauthUrl, String token) throws JSONException {
+        String cleanName = (name == null || name.trim().isEmpty()) ? "Custom MCP" : name.trim();
+        String sid = "mcp_" + cleanName.toLowerCase().replaceAll("[^a-z0-9]", "_");
+        if (sid.length() > 24) sid = sid.substring(0, 24);
+        ContentValues cv = new ContentValues();
+        cv.put("id", sid);
+        cv.put("name", cleanName);
+        cv.put("transport", url != null && (url.trim().startsWith("http://") || url.trim().startsWith("https://")) ? "http" : "stdio");
+        cv.put("command_or_url", url == null ? "" : url.trim());
+        cv.put("auth_type", "oauth_or_token");
+        cv.put("oauth_url", oauthUrl == null ? "" : oauthUrl.trim());
+        cv.put("enabled", 1);
+        cv.put("tools_count", 0);
+        getWritableDatabase().insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        if (token != null && !token.trim().isEmpty()) setSecret("mcp_token:" + sid, token.trim());
+        return listMcpServers();
+    }
+
+    private JSONObject cursorRowToJson(Cursor c) throws JSONException {
+        JSONObject o = new JSONObject();
+        for (int i = 0; i < c.getColumnCount(); i++) {
+            String col = c.getColumnName(i);
+            int type = c.getType(i);
+            if (type == Cursor.FIELD_TYPE_INTEGER) o.put(col, c.getLong(i));
+            else if (type == Cursor.FIELD_TYPE_FLOAT) o.put(col, c.getDouble(i));
+            else if (type == Cursor.FIELD_TYPE_STRING) o.put(col, c.getString(i));
+            else o.put(col, JSONObject.NULL);
+        }
+        return o;
+    }
+
+    private JSONObject cursorJsonFromValues(String mid, String tid, String role, String content, String thought, long thoughtMs,
+                                            JSONArray tcs, JSONArray trs, JSONArray ef, JSONArray steps, String pid, String midModel,
+                                            double ts, int tokensIn, int tokensOut) throws JSONException {
+        JSONObject o = new JSONObject();
+        o.put("id", mid);
+        o.put("thread_id", tid);
+        o.put("role", role);
+        o.put("content", content == null ? "" : content);
+        o.put("thought_text", thought == null ? "" : thought);
+        o.put("thought_ms", thoughtMs);
+        o.put("tool_calls", tcs == null ? new JSONArray() : tcs);
+        o.put("tool_results", trs == null ? new JSONArray() : trs);
+        o.put("edited_files", ef == null ? new JSONArray() : ef);
+        o.put("steps", steps == null ? new JSONArray() : steps);
+        o.put("provider_id", pid == null ? "" : pid);
+        o.put("model_id", midModel == null ? "" : midModel);
+        o.put("tokens_in", tokensIn);
+        o.put("tokens_out", tokensOut);
+        o.put("created_at", ts);
+        return o;
+    }
+}

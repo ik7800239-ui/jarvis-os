@@ -1,0 +1,327 @@
+"""Autonomous Agent Loop with Thought Duration Timing, Failover & Task Checkpoints."""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Any
+
+from .agy_runner import AgyManager
+from .db import JarvisDatabase
+from .providers import FailoverRouter, ProviderClient
+from .tools import CORE_TOOL_SCHEMAS, ToolExecutor
+from .vault import SecretVault
+
+
+class JarvisAgent:
+    """Orchestrates multi-step tool-calling execution & Zero-Amnesia persistence."""
+
+    def __init__(self, db: JarvisDatabase | None = None, vault: SecretVault | None = None) -> None:
+        self.db = db or JarvisDatabase()
+        self.vault = vault or SecretVault()
+        self.client = ProviderClient(self.db, self.vault)
+        self.router = FailoverRouter(self.db, self.vault, self.client)
+        self.tools = ToolExecutor(self.db, self.vault)
+        self.agy = AgyManager()
+
+    def _extract_auto_memories(self, user_text: str) -> None:
+        t = " ".join((user_text or "").split()).strip()
+        if len(t) < 8 or len(t) > 500:
+            return
+        low = t.lower()
+        is_skill = any(k in low for k in ("skill:", "seekh le", "tarika yaad", "workflow yaad", "aisa kiya kar"))
+        is_mem = is_skill or any(
+            k in low
+            for k in (
+                "yaad rakh",
+                "bhoolna mat",
+                "remember ",
+                "don't forget",
+                "dont forget",
+                "hamesha ",
+                "always ",
+                "never ",
+                "kabhi mat",
+                "mera naam",
+                "my name is",
+                "rule:",
+            )
+        )
+        if not is_mem:
+            return
+        title = t[:48]
+        if is_skill:
+            self.db.save_skill(title, "Learned from user", t)
+        else:
+            self.db.save_memory(title, t, scope="global", mode="always")
+
+    def _build_system_prompt(self, thread: dict[str, Any]) -> str:
+        reply_lang = self.db.get_setting("ai_reply_language", "hinglish")
+        active_agent = self.db.get_setting("active_agent", "antigravity")
+        mems = self.db.list_memories(thread.get("project_name", ""))
+        mem_lines = [f"- [{m['scope']}] {m['title']}: {m['content']}" for m in mems[:60] if m.get("mode") == "always"]
+        mem_block = "\n".join(mem_lines) if mem_lines else "- Created by Israil. Act as a decisive engineering partner."
+        recents = self.db.list_recent_digests(thread.get("id", ""), limit=6)
+        recent_lines = [
+            f"- Chat \"{r.get('title', '')}\": {r.get('rolling_digest') or r.get('goal') or ''}"
+            for r in recents
+            if (r.get("title") or r.get("rolling_digest"))
+        ]
+        recent_block = ("\n\nRecent Cross-Chat Context:\n" + "\n".join(recent_lines)) if recent_lines else ""
+        skills = [s for s in self.db.list_skills() if s.get("enabled", 1) == 1]
+        skill_block = ("\n\nEnabled Skills:\n" + "\n".join(f"- {s['name']}: {s['instructions']}" for s in skills[:18])) if skills else ""
+        cp = self.db.get_task_checkpoint(thread.get("id", ""))
+        anchor_lines: list[str] = []
+        if cp.get("goal") or cp.get("pending_step") or cp.get("rolling_digest"):
+            anchor_lines.append("\n[PINNED TASK ANCHOR — NEVER DRIFT ACROSS PROVIDER/MODEL SWITCHES]")
+            if cp.get("goal"):
+                anchor_lines.append(f"Active User Goal: {cp['goal']}")
+            if cp.get("pending_step"):
+                anchor_lines.append(f"Current State: {cp['pending_step']}")
+            if cp.get("rolling_digest"):
+                anchor_lines.append(f"Progress Digest: {cp['rolling_digest']}")
+            if cp.get("modified_files"):
+                anchor_lines.append(f"Modified Files: {', '.join(cp['modified_files'])}")
+            anchor_lines.append("Rule: Stay strictly locked onto this exact task regardless of provider or model switches.")
+        anchor_block = "\n".join(anchor_lines)
+        agent_rules = {
+            "antigravity": "Mode: Antigravity Agent — Plan clearly, inspect files first, edit surgically, run terminal commands/tests, verify outputs honestly.",
+            "aider": "Mode: Aider Coding Agent — Inspect repository structure & git status first, make clean minimal SEARCH/REPLACE edits, run test suite after edits.",
+            "claude_code": "Mode: Claude Code Agent — Deep architectural codebase reasoning, clean edits, run verification before concluding.",
+            "opencode": "Mode: OpenCode Multi-Provider Agent — Fast coding loop with parallel reads and shell verification.",
+            "codex": "Mode: Codex Agent — Autonomous sandboxed implementation & test runner.",
+            "gemini_cli": "Mode: Gemini CLI Agent — Full file/terminal/web workflow via Google OAuth or API.",
+        }.get(active_agent, "Mode: Autonomous Coding & Browser Agent.")
+        return (
+            f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
+            f"{agent_rules}\n"
+            f"Preferred reply language: {reply_lang}.\n"
+            f"You have working tools (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool).\n"
+            f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
+            f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
+            f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
+            f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
+            f"{anchor_block}\n\n"
+            f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
+        )
+
+    def run_turn(
+        self,
+        thread_id: str,
+        user_text: str,
+        max_steps: int = 128,
+        working_dir: str = "",
+        provider_override: str | None = None,
+        model_override: str | None = None,
+    ) -> dict[str, Any]:
+        thread = self.db.get_thread(thread_id)
+        if not thread:
+            raise ValueError(f"Unknown thread_id: {thread_id}")
+        if provider_override and model_override:
+            self.db.switch_thread_model(thread_id, provider_override, model_override)
+            thread = self.db.get_thread(thread_id)  # type: ignore[assignment]
+
+        self.db.add_message(thread_id, "user", user_text)
+        self._extract_auto_memories(user_text)
+        turn_msg_id = uuid.uuid4().hex[:16]
+        t_start = time.monotonic()
+
+        active_provider = thread["active_provider"]
+        active_model = thread["active_model"]
+        sys_prompt = self._build_system_prompt(thread)
+
+        cp = self.db.get_task_checkpoint(thread_id)
+        prev_goal = (cp.get("goal") or "").strip()
+        new_clean = user_text.strip()[:260]
+        if prev_goal and len(prev_goal) > 28 and len(new_clean) <= 32 and new_clean not in prev_goal:
+            pinned_goal = prev_goal if len(prev_goal) > 220 else f"{prev_goal} | Follow-up: {new_clean}"
+        else:
+            pinned_goal = new_clean
+        self.db.save_task_checkpoint(
+            thread_id,
+            goal=pinned_goal,
+            pending_step="Executing initial reasoning & tools",
+            working_dir=working_dir or cp.get("working_dir", ""),
+        )
+
+        edited_files: list[str] = list(cp.get("modified_files", []))
+        completed_steps: list[str] = list(cp.get("completed_steps", []))
+        ui_steps: list[dict[str, Any]] = []
+        thoughts: list[str] = []
+        total_in = 0
+        total_out = 0
+        final_text = ""
+        auto_switched = False
+        failover_log: list[str] = []
+
+        # Route via real Antigravity CLI when active_agent == "antigravity" or user picked an agy/* model
+        active_agent = self.db.get_setting("active_agent", "antigravity")
+        use_agy = (
+            (active_provider in ("antigravity", "agy") or str(active_model).startswith(("gemini-helium-", "gemini-4-hydrogen-")))
+            or (active_agent == "antigravity" and active_provider in ("auto", "antigravity", "agy", "google_oauth", ""))
+        )
+        if use_agy and self.agy.is_signed_in():
+            agy_conv_key = f"agy_conv:{thread_id}"
+            agy_conv_id = self.db.get_setting(agy_conv_key, "")
+            hist_digest = ""
+            if not agy_conv_id:
+                prior = [m for m in self.db.get_messages(thread_id) if m.get("role") in ("user", "assistant") and m.get("content")][-10:]
+                if len(prior) > 1:
+                    hist_lines = [f"{m['role'].upper()}: {str(m['content'])[:320]}" for m in prior[:-1]]
+                    hist_digest = "\n[Recent Chat Memory]\n" + "\n".join(hist_lines) + "\n"
+            agy_prompt = (
+                f"{sys_prompt}{hist_digest}\n[User Message]\n{user_text}"
+                if not agy_conv_id
+                else f"[Pinned Goal: {pinned_goal}]\n{user_text}"
+            )
+            effort = self.db.get_setting("thinking_level", "extra_high").replace("extra_high", "xhigh").replace("fast", "low")
+            agy_res = self.agy.run_sync(
+                prompt=agy_prompt,
+                cwd=working_dir or cp.get("working_dir", ""),
+                model=active_model if str(active_model).startswith("gemini-") else "gemini-4-hydrogen-xhigh",
+                effort=effort,
+                conversation_id=agy_conv_id,
+            )
+            err_low = str(agy_res.get("error") or "").lower()
+            if not (agy_res.get("ok") and agy_res.get("content")) and agy_conv_id and "conversation" in err_low and any(w in err_low for w in ("not found", "does not exist", "unknown", "invalid", "expired")):
+                self.db.set_setting(agy_conv_key, "")
+                prior = [m for m in self.db.get_messages(thread_id) if m.get("role") in ("user", "assistant") and m.get("content")][-10:]
+                hist_lines = [f"{m['role'].upper()}: {str(m['content'])[:320]}" for m in prior[:-1]]
+                retry_hist = ("\n[Recent Chat Memory]\n" + "\n".join(hist_lines) + "\n") if hist_lines else ""
+                agy_res = self.agy.run_sync(
+                    prompt=f"{sys_prompt}{retry_hist}\n[User Message]\n{user_text}",
+                    cwd=working_dir or cp.get("working_dir", ""),
+                    model=active_model if str(active_model).startswith("gemini-") else "gemini-4-hydrogen-xhigh",
+                    effort=effort,
+                    conversation_id="",
+                )
+            if agy_res.get("ok") and agy_res.get("content"):
+                if agy_res.get("conversation_id"):
+                    self.db.set_setting(agy_conv_key, str(agy_res["conversation_id"]))
+                thought_ms = int(agy_res.get("thought_ms") or int((time.monotonic() - t_start) * 1000))
+                self.db.save_task_checkpoint(
+                    thread_id,
+                    pending_step="Completed via Antigravity CLI",
+                    rolling_digest=f"Goal: {pinned_goal[:90]} | Outcome: {str(agy_res['content'])[:120]}",
+                )
+                return self.db.add_message(
+                    thread_id=thread_id,
+                    role="assistant",
+                    content=str(agy_res["content"]),
+                    thought_text=str(agy_res.get("thought_text") or ""),
+                    thought_ms=thought_ms,
+                    steps=list(agy_res.get("steps") or []),
+                    provider_id="antigravity",
+                    model_id=str(agy_res.get("model") or active_model),
+                    tokens_in=int(agy_res.get("tokens_in") or 0),
+                    tokens_out=int(agy_res.get("tokens_out") or 0),
+                    message_id=turn_msg_id,
+                )
+            failover_log.append(f"agy->{agy_res.get('error', 'quota/error')}")
+            auto_switched = True
+
+        for _step in range(max_steps):
+            history = self.db.get_messages(thread_id)
+            cp = self.db.get_task_checkpoint(thread_id)
+            res = self.router.invoke_with_failover(
+                thread_id=thread_id,
+                canonical_messages=history,
+                system_prompt=sys_prompt,
+                tool_schemas=CORE_TOOL_SCHEMAS,
+                preferred_provider=active_provider,
+                preferred_model=active_model,
+                rolling_digest=cp.get("rolling_digest", ""),
+                checkpoint=cp,
+            )
+            active_provider = res["provider_id"]
+            active_model = res["model_id"]
+            if res.get("auto_switched"):
+                auto_switched = True
+            failover_log.extend(res.get("failover_log", []))
+            total_in += res.get("tokens_in", 0)
+            total_out += res.get("tokens_out", 0)
+            if res.get("thought"):
+                thoughts.append(res["thought"])
+
+            tcs = res.get("tool_calls") or []
+            if not tcs:
+                final_text = res.get("content") or "(No text returned)"
+                break
+
+            # Execute tools locally & record protocol-clean tool sequence
+            step_results: list[dict[str, Any]] = []
+            self.db.add_message(
+                thread_id,
+                "assistant",
+                res.get("content") or "",
+                tool_calls=tcs,
+                provider_id=active_provider,
+                model_id=active_model,
+            )
+            for tc in tcs:
+                out = self.tools.execute(
+                    name=tc["name"],
+                    args=tc.get("arguments", {}),
+                    thread_id=thread_id,
+                    turn_msg_id=turn_msg_id,
+                    edited_files=edited_files,
+                    default_cwd=working_dir,
+                )
+                out_str = json.dumps(out, ensure_ascii=False)
+                tr = {"id": tc.get("id", ""), "name": tc["name"], "output": out_str}
+                step_results.append(tr)
+                ui_steps.append({
+                    "tool": tc["name"],
+                    "args": tc.get("arguments", {}),
+                    "ok": bool(out.get("ok", True)) if isinstance(out, dict) else True,
+                    "output": out,
+                    "preview": out_str[:1200],
+                })
+                completed_steps.append(f"{tc['name']}({', '.join(list(tc.get('arguments', {}).keys())[:3])})")
+
+            self.db.add_message(
+                thread_id,
+                "tool",
+                "",
+                tool_results=step_results,
+                provider_id=active_provider,
+                model_id=active_model,
+            )
+            self.db.save_task_checkpoint(
+                thread_id,
+                completed_steps=completed_steps[-20:],
+                pending_step="Synthesizing next tool call or final reply",
+                modified_files=edited_files[-30:],
+            )
+
+        if not final_text and ui_steps:
+            final_text = f"Completed {len(ui_steps)} tool steps."
+
+        thought_ms = int((time.monotonic() - t_start) * 1000)
+        self.db.save_task_checkpoint(
+            thread_id,
+            completed_steps=completed_steps[-20:],
+            pending_step="Completed",
+            modified_files=edited_files[-30:],
+            rolling_digest=f"Last ask: {user_text[:120]} -> Done ({len(ui_steps)} tools).",
+        )
+        saved = self.db.add_message(
+            thread_id=thread_id,
+            role="assistant",
+            content=final_text,
+            thought_text="\n\n".join(thoughts),
+            thought_ms=thought_ms,
+            edited_files=edited_files,
+            steps=ui_steps,
+            provider_id=active_provider,
+            model_id=active_model,
+            tokens_in=total_in,
+            tokens_out=total_out,
+            message_id=turn_msg_id,
+        )
+        return {
+            **saved,
+            "auto_switched": auto_switched,
+            "failover_log": failover_log,
+        }

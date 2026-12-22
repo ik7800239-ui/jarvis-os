@@ -1,0 +1,3258 @@
+package com.israil.jarvisos;
+
+import android.Manifest;
+import android.accessibilityservice.AccessibilityService;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Environment;
+import android.text.Html;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Full standalone Multi-Provider + Auto-Switch + Token-Diet + Self-Controlling Browser Agent Engine on Android.
+ */
+public class AgentNativeEngine {
+
+    public interface BrowserBridge {
+        String runBrowserAction(String op, String url, String ref, String text, String script);
+    }
+
+    public interface TurnProgressListener {
+        void onEvent(String threadId, JSONObject event);
+    }
+
+    private final Context ctx;
+    private final JarvisDbHelper db;
+    private final BrowserBridge browserBridge;
+    private final Map<String, Long> cooldowns = new HashMap<>();
+    private final Map<String, ShellTask> tasks = new ConcurrentHashMap<>();
+    private volatile boolean cancelled = false;
+    private volatile HttpURLConnection activeConn = null;
+    private volatile Process activeShellProc = null;
+    private volatile Thread activeTurnThread = null;
+    private volatile String activeAgyJobId = "";
+    private volatile List<JSONObject> activeTurnMedia = new ArrayList<>();
+    private volatile long lastBridgeUpgradeMs = 0L;
+    private volatile long lastTermuxWakeMs = 0L;
+    private final ExecutorService fastPool = Executors.newCachedThreadPool();
+    private volatile List<String> cachedLiveBridges = Collections.emptyList();
+    private volatile long cachedLiveBridgesAt = 0L;
+    private volatile String cachedActiveAgyUrl = "";
+    private volatile long cachedActiveAgyAt = 0L;
+
+    public void invalidateBridgeCaches() {
+        cachedLiveBridgesAt = 0L;
+        cachedActiveAgyAt = 0L;
+        cachedActiveAgyUrl = "";
+    }
+
+    private static boolean isReadOnlyTool(String tName) {
+        return "read_file".equals(tName) || "list_files".equals(tName) || "find_files".equals(tName)
+                || "grep_search".equals(tName) || "code_symbols".equals(tName)
+                || "search_web".equals(tName) || "fetch_url".equals(tName);
+    }
+
+    private static class ShellTask {
+        String id;
+        String command;
+        String cwd;
+        Process proc;
+        OutputStream stdin;
+        final List<String> logs = new ArrayList<>();
+        volatile boolean done = false;
+        volatile int exitCode = -1;
+    }
+
+    public AgentNativeEngine(Context ctx, JarvisDbHelper db, BrowserBridge browserBridge) {
+        this.ctx = ctx;
+        this.db = db;
+        this.browserBridge = browserBridge;
+    }
+
+    public void requestStop() {
+        cancelled = true;
+        final HttpURLConnection conn = activeConn;
+        final Process shellProc = activeShellProc;
+        final Thread turnThread = activeTurnThread;
+        final String agyJob = activeAgyJobId;
+        activeConn = null;
+        activeShellProc = null;
+        activeAgyJobId = "";
+        if (shellProc != null) {
+            try { shellProc.destroyForcibly(); } catch (Exception ignored) {}
+        }
+        if (agyJob != null && !agyJob.isEmpty()) {
+            new Thread(() -> {
+                try {
+                    String b = getActiveBridgeBaseUrl();
+                    if (!b.isEmpty()) {
+                        bridgePostJson("/api/agy/stop", new JSONObject().put("id", agyJob), 2500);
+                    }
+                } catch (Exception ignored) {}
+            }, "jarvis-stop-agy").start();
+        }
+        if (turnThread != null) {
+            try { turnThread.interrupt(); } catch (Exception ignored) {}
+        }
+        if (conn != null) {
+            new Thread(() -> {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }, "jarvis-stop-http").start();
+        }
+    }
+
+    private static class HttpResp {
+        int code;
+        String body;
+        int latencyMs;
+    }
+
+    private interface SseEventConsumer {
+        void onEvent(String eventName, String dataLine) throws Exception;
+    }
+
+    private HttpResp httpStreamSse(String urlStr, String bodyJson, Map<String, String> headers, int timeoutMs, SseEventConsumer consumer) throws Exception {
+        if (cancelled) throw new IllegalStateException("Stopped by user");
+        long t0 = System.currentTimeMillis();
+        URL url = new URL(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        activeConn = conn;
+        try {
+            conn.setRequestMethod("POST");
+            conn.setInstanceFollowRedirects(true);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", "JarvisOS-Android/1.0");
+            conn.setRequestProperty("Connection", "keep-alive");
+            conn.setRequestProperty("Accept", "text/event-stream, application/json");
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+                }
+            }
+            if (bodyJson != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bodyJson.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            if (cancelled) throw new IllegalStateException("Stopped by user");
+            int code = conn.getResponseCode();
+            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String ctype = conn.getContentType() != null ? conn.getContentType().toLowerCase() : "";
+            boolean isSse = code < 400 && (ctype.contains("text/event-stream") || urlStr.contains("alt=sse"));
+            StringBuilder rawBuf = new StringBuilder();
+            if (is != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    String line;
+                    String curEvent = "";
+                    StringBuilder dataAcc = new StringBuilder();
+                    boolean sawAnySseData = false;
+                    while ((line = br.readLine()) != null) {
+                        if (cancelled) throw new IllegalStateException("Stopped by user");
+                        if (!isSse) {
+                            rawBuf.append(line).append('\n');
+                            continue;
+                        }
+                        if (line.startsWith("event:")) {
+                            curEvent = line.substring(6).trim();
+                        } else if (line.startsWith("data:")) {
+                            sawAnySseData = true;
+                            if (dataAcc.length() > 0) dataAcc.append('\n');
+                            dataAcc.append(line.substring(5).trim());
+                        } else if (line.isEmpty()) {
+                            if (dataAcc.length() > 0) {
+                                String payloadLine = dataAcc.toString();
+                                dataAcc.setLength(0);
+                                if (!"[DONE]".equals(payloadLine) && consumer != null) {
+                                    consumer.onEvent(curEvent, payloadLine);
+                                }
+                                curEvent = "";
+                            }
+                        } else if (!sawAnySseData) {
+                            rawBuf.append(line).append('\n');
+                        }
+                    }
+                    if (isSse && dataAcc.length() > 0) {
+                        String payloadLine = dataAcc.toString();
+                        if (!"[DONE]".equals(payloadLine) && consumer != null) {
+                            consumer.onEvent(curEvent, payloadLine);
+                        }
+                    }
+                }
+            }
+            HttpResp r = new HttpResp();
+            r.code = code;
+            r.body = rawBuf.toString();
+            r.latencyMs = (int) (System.currentTimeMillis() - t0);
+            return r;
+        } finally {
+            if (activeConn == conn) activeConn = null;
+        }
+    }
+
+    private HttpResp httpCall(String urlStr, String method, String bodyJson, Map<String, String> headers, int timeoutMs) throws Exception {
+        if (cancelled) throw new IllegalStateException("Stopped by user");
+        long t0 = System.currentTimeMillis();
+        URL url = new URL(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        activeConn = conn;
+        try {
+            conn.setRequestMethod(method);
+            conn.setInstanceFollowRedirects(true);
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", "JarvisOS-Android/1.0");
+            conn.setRequestProperty("Connection", "keep-alive");
+            boolean hasAccept = false;
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if ("accept".equalsIgnoreCase(e.getKey())) hasAccept = true;
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+                }
+            }
+            if (!hasAccept) conn.setRequestProperty("Accept", "application/json");
+            if (bodyJson != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bodyJson.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            if (cancelled) throw new IllegalStateException("Stopped by user");
+            int code = conn.getResponseCode();
+            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder sb = new StringBuilder();
+            if (is != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        if (cancelled) throw new IllegalStateException("Stopped by user");
+                        sb.append(line).append('\n');
+                    }
+                }
+            }
+            HttpResp r = new HttpResp();
+            r.code = code;
+            r.body = sb.toString();
+            r.latencyMs = (int) (System.currentTimeMillis() - t0);
+            return r;
+        } finally {
+            if (activeConn == conn) activeConn = null;
+        }
+    }
+
+    private String pickKey(String pid) {
+        String oauth = db.getSecret("oauth_token:" + pid);
+        if (!oauth.isEmpty()) return "OAUTH:" + oauth;
+        long now = System.currentTimeMillis();
+        for (String k : db.getProviderKeys(pid)) {
+            Long cd = cooldowns.get(pid + ":" + k);
+            if (cd == null || cd <= now) return "KEY:" + k;
+        }
+        List<String> all = db.getProviderKeys(pid);
+        return all.isEmpty() ? "" : "KEY:" + all.get(0);
+    }
+
+    public JSONObject fetchModels(String providerId) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject prov = db.getProvider(providerId);
+            if (prov == null) return out.put("ok", false).put("message", "Unknown provider");
+            String auth = pickKey(providerId);
+            if (auth.isEmpty() && !"local".equals(prov.optString("auth_type"))) {
+                return out.put("ok", false).put("message", "Not connected — add API key or Sign In")
+                        .put("models", prov.optJSONArray("models"));
+            }
+            String proto = prov.optString("protocol", "openai");
+            String modelsUrl = prov.optString("models_url", "");
+            Map<String, String> hdrs = new HashMap<>();
+            if (auth.startsWith("OAUTH:")) {
+                hdrs.put("Authorization", "Bearer " + auth.substring(6));
+            } else if (auth.startsWith("KEY:")) {
+                String tok = auth.substring(4);
+                if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
+                    modelsUrl += (modelsUrl.contains("?") ? "&" : "?") + "key=" + URLEncoder.encode(tok, "UTF-8");
+                } else if ("anthropic".equals(proto)) {
+                    hdrs.put("x-api-key", tok);
+                    hdrs.put("anthropic-version", "2023-06-01");
+                } else {
+                    hdrs.put("Authorization", "Bearer " + tok);
+                }
+            }
+            HttpResp hr = httpCall(modelsUrl, "GET", null, hdrs, 20000);
+            if (hr.code >= 400) {
+                db.updateProviderModels(providerId, null, "error HTTP " + hr.code, 0);
+                return out.put("ok", false).put("message", "HTTP " + hr.code).put("models", prov.optJSONArray("models"));
+            }
+            JSONObject body = new JSONObject(hr.body);
+            JSONArray parsed = new JSONArray();
+            if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
+                JSONArray raw = body.optJSONArray("models");
+                if (raw != null) {
+                    for (int i = 0; i < raw.length(); i++) {
+                        JSONObject m = raw.getJSONObject(i);
+                        String id = m.optString("name", "").replace("models/", "");
+                        if (!id.isEmpty()) {
+                            parsed.put(new JSONObject().put("id", id).put("name", m.optString("displayName", id))
+                                    .put("context", m.optInt("inputTokenLimit", 1048576)).put("tools", true));
+                        }
+                    }
+                }
+            } else if ("ollama".equals(providerId)) {
+                JSONArray raw = body.optJSONArray("models");
+                if (raw != null) {
+                    for (int i = 0; i < raw.length(); i++) {
+                        String id = raw.getJSONObject(i).optString("name", "");
+                        parsed.put(new JSONObject().put("id", id).put("name", id).put("context", 32768).put("tools", true));
+                    }
+                }
+            } else {
+                JSONArray raw = body.optJSONArray("data");
+                if (raw != null) {
+                    for (int i = 0; i < raw.length(); i++) {
+                        JSONObject m = raw.getJSONObject(i);
+                        String id = m.optString("id", "");
+                        if (!id.isEmpty()) {
+                            parsed.put(new JSONObject().put("id", id).put("name", m.optString("name", id))
+                                    .put("context", m.optInt("context_length", 131072)).put("tools", true));
+                        }
+                    }
+                }
+            }
+            if (parsed.length() == 0) parsed = prov.optJSONArray("models");
+            JSONArray dead = db.getDeadModels(providerId);
+            JSONArray clean = new JSONArray();
+            if (parsed != null) {
+                for (int i = 0; i < parsed.length(); i++) {
+                    JSONObject m = parsed.getJSONObject(i);
+                    String mid = m.optString("id", "");
+                    boolean isDead = false;
+                    for (int j = 0; j < dead.length(); j++) {
+                        if (mid.equals(dead.optString(j))) { isDead = true; break; }
+                    }
+                    if (!isDead && !mid.isEmpty()) clean.put(m);
+                }
+            }
+            db.updateProviderModels(providerId, clean, "connected", hr.latencyMs);
+            return out.put("ok", true).put("latency_ms", hr.latencyMs).put("models_count", clean.length()).put("models", clean).put("message", "Connected cleanly");
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    public JSONObject testConnection(String providerId) {
+        try {
+            JSONObject r = fetchModels(providerId);
+            if (!r.has("ok")) return new JSONObject().put("ok", false).put("message", "Network error or timeout");
+            return r;
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    public JSONObject runTurnSync(String threadId, String userText, String provOverride, String modOverride) throws Exception {
+        return runTurnSync(threadId, userText, provOverride, modOverride, "[]");
+    }
+
+    public JSONObject runTurnSync(String threadId, String userText, String provOverride, String modOverride, String attachmentsJson) throws Exception {
+        return runTurnSync(threadId, userText, provOverride, modOverride, attachmentsJson, null);
+    }
+
+    private static void emitTurnEvent(TurnProgressListener listener, String threadId, JSONObject ev) {
+        if (listener == null || ev == null) return;
+        try { listener.onEvent(threadId, ev); } catch (Exception ignored) {}
+    }
+
+    public JSONObject runTurnSync(String threadId, String userText, String provOverride, String modOverride,
+                                  String attachmentsJson, TurnProgressListener progressListener) throws Exception {
+        cancelled = false;
+        if (provOverride != null && !provOverride.isEmpty() && modOverride != null && !modOverride.isEmpty()) {
+            db.switchThreadModel(threadId, provOverride, modOverride);
+        }
+        JSONObject thread = db.getThread(threadId);
+        if (thread == null) throw new IllegalArgumentException("Thread not found");
+
+        List<JSONObject> mediaList = new ArrayList<>();
+        StringBuilder attNote = new StringBuilder();
+        try {
+            JSONArray atts = new JSONArray((attachmentsJson == null || attachmentsJson.trim().isEmpty()) ? "[]" : attachmentsJson);
+            for (int i = 0; i < atts.length(); i++) {
+                JSONObject a = atts.optJSONObject(i);
+                if (a == null) continue;
+                String kind = a.optString("kind", "file");
+                String b64 = a.optString("base64", "");
+                String path = a.optString("path", a.optString("name", ""));
+                String name = a.optString("name", "attachment");
+                String mime = a.optString("mime", "image".equals(kind) ? "image/jpeg" : ("video".equals(kind) ? "video/mp4" : "application/octet-stream"));
+                long sz = a.optLong("size", 0);
+                if (!b64.isEmpty() && ("image".equals(kind) || "video".equals(kind) || mime.startsWith("audio/") || "application/pdf".equals(mime))) {
+                    mediaList.add(new JSONObject().put("kind", kind).put("mime", mime).put("data", b64));
+                }
+                attNote.append("\n[Attached ").append(kind).append(" | name=").append(name)
+                        .append(" | mime=").append(mime).append(" | size=").append(sz)
+                        .append("B | path=").append(path).append("]");
+            }
+        } catch (Exception ignored) {}
+        this.activeTurnMedia = mediaList;
+        String storedUserText = (userText == null ? "" : userText) + attNote;
+
+        activeTurnThread = Thread.currentThread();
+        try {
+            db.addMessage(threadId, "user", storedUserText, "", 0, null, null, null, null, "", "", null);
+            String turnMsgId = UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+            long t0 = System.currentTimeMillis();
+
+            String activeAgent = db.getSetting("active_agent", "antigravity");
+            String activeProvider = thread.optString("active_provider", "auto");
+            String activeModel = thread.optString("active_model", "auto");
+            extractAutoMemories(userText);
+            String sysPrompt = buildSystemPrompt(threadId);
+
+            boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
+            boolean explicitAgy = "antigravity".equals(activeProvider) || "agy".equals(activeProvider)
+                    || activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium");
+            boolean wantsAgy = explicitAgy
+                    || ("antigravity".equals(activeAgent)
+                        && ("auto".equals(activeProvider) || activeProvider.isEmpty())
+                        && this.activeTurnMedia.isEmpty());
+            if (wantsAgy) {
+                JSONObject agyMsg = tryRunViaAntigravityBridge(threadId, storedUserText, activeModel, turnMsgId, t0, progressListener);
+                if (agyMsg != null) return agyMsg;
+                if (cancelled) {
+                    return db.addMessageWithUsage(threadId, "assistant", "[Stopped by user]", "", System.currentTimeMillis() - t0,
+                            null, null, new JSONArray(), new JSONArray(), activeProvider, activeModel, turnMsgId, 0, 0);
+                }
+                if (explicitAgy && !autoSwitch) {
+                    throw new IllegalStateException("Selected Antigravity model (" + activeModel + ") is unavailable: Termux/AntiGem Bridge is offline or Antigravity quota/login is inactive. Turn ON Auto Switch or reconnect Bridge.");
+                }
+                if (explicitAgy && autoSwitch) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Antigravity (" + activeModel + ") unavailable — trying connected API providers..."));
+                }
+            }
+
+            List<String> editedFiles = new ArrayList<>();
+            List<String> completedSteps = new ArrayList<>();
+            JSONArray uiSteps = new JSONArray();
+            StringBuilder thoughtAgg = new StringBuilder();
+            String finalText = "";
+            int totalIn = 0;
+            int totalOut = 0;
+
+            for (int step = 0; step < 128 && !cancelled; step++) {
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
+                        .put("step", step + 1).put("model", activeModel));
+                JSONArray history = db.getMessages(threadId);
+                JSONObject cp = db.getTaskCheckpoint(threadId);
+                JSONObject llmRes;
+                try {
+                    llmRes = invokeWithFailover(threadId, history, sysPrompt, activeProvider, activeModel, cp, progressListener);
+                } catch (Exception stepEx) {
+                    if (cancelled) break;
+                    throw stepEx;
+                }
+                if (cancelled) break;
+                activeProvider = llmRes.optString("provider_id", activeProvider);
+                activeModel = llmRes.optString("model_id", activeModel);
+                String switchedFrom = llmRes.optString("switched_from", "");
+                if (!switchedFrom.isEmpty()) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Switched " + switchedFrom + " -> " + activeProvider + "/" + activeModel));
+                }
+                totalIn += llmRes.optInt("tokens_in", 0);
+                totalOut += llmRes.optInt("tokens_out", 0);
+                String th = llmRes.optString("thought", "");
+                if (!th.isEmpty()) {
+                    thoughtAgg.append(th).append("\n");
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thought")
+                            .put("step", step + 1).put("text", th.length() > 360 ? th.substring(0, 360) + "..." : th));
+                }
+                JSONArray tcs = llmRes.optJSONArray("tool_calls");
+                if (tcs == null || tcs.length() == 0) {
+                    finalText = llmRes.optString("content", "");
+                    break;
+                }
+
+                db.addMessage(threadId, "assistant", llmRes.optString("content", ""), "", 0, tcs, null, null, null, activeProvider, activeModel, null);
+                JSONArray trArr = new JSONArray();
+                boolean canParallelRead = tcs.length() > 1;
+                if (canParallelRead) {
+                    for (int i = 0; i < tcs.length(); i++) {
+                        if (!isReadOnlyTool(tcs.getJSONObject(i).optString("name", ""))) {
+                            canParallelRead = false;
+                            break;
+                        }
+                    }
+                }
+                if (canParallelRead && !cancelled) {
+                    int nTools = tcs.length();
+                    String[] tNames = new String[nTools];
+                    String[] tcIds = new String[nTools];
+                    JSONObject[] tArgsArr = new JSONObject[nTools];
+                    @SuppressWarnings("unchecked")
+                    Future<String>[] futs = new Future[nTools];
+                    for (int i = 0; i < nTools; i++) {
+                        JSONObject tc = tcs.getJSONObject(i);
+                        tNames[i] = tc.optString("name", "");
+                        tcIds[i] = tc.optString("id", "tc_" + i);
+                        JSONObject argObj = tc.optJSONObject("arguments");
+                        tArgsArr[i] = argObj != null ? argObj : new JSONObject();
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_start")
+                                .put("step", uiSteps.length() + i + 1).put("tool", tNames[i]).put("args", tArgsArr[i]));
+                        final String fn = tNames[i];
+                        final JSONObject fa = tArgsArr[i];
+                        futs[i] = fastPool.submit(() -> executeTool(fn, fa, threadId, turnMsgId, new ArrayList<>()));
+                    }
+                    for (int i = 0; i < nTools && !cancelled; i++) {
+                        String resultJson;
+                        try {
+                            resultJson = futs[i].get(45, TimeUnit.SECONDS);
+                        } catch (Exception ex) {
+                            resultJson = new JSONObject().put("ok", false).put("error", String.valueOf(ex.getMessage())).toString();
+                        }
+                        trArr.put(new JSONObject().put("id", tcIds[i]).put("name", tNames[i]).put("output", resultJson));
+                        String prevStr = resultJson.length() > 420 ? resultJson.substring(0, 420) + "..." : resultJson;
+                        JSONObject stepRec = new JSONObject()
+                                .put("tool", tNames[i])
+                                .put("args", tArgsArr[i])
+                                .put("output", resultJson.length() > 4000 ? resultJson.substring(0, 4000) : resultJson)
+                                .put("preview", prevStr);
+                        uiSteps.put(stepRec);
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_done")
+                                .put("step", uiSteps.length()).put("tool", tNames[i]).put("args", tArgsArr[i])
+                                .put("output", stepRec.optString("output")).put("preview", prevStr));
+                        completedSteps.add(tNames[i]);
+                    }
+                } else {
+                    for (int i = 0; i < tcs.length() && !cancelled; i++) {
+                        JSONObject tc = tcs.getJSONObject(i);
+                        String tName = tc.optString("name", "");
+                        JSONObject tArgs = tc.optJSONObject("arguments");
+                        if (tArgs == null) tArgs = new JSONObject();
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_start")
+                                .put("step", uiSteps.length() + 1).put("tool", tName).put("args", tArgs));
+                        String resultJson = executeTool(tName, tArgs, threadId, turnMsgId, editedFiles);
+                        trArr.put(new JSONObject().put("id", tc.optString("id", "tc_" + i)).put("name", tName).put("output", resultJson));
+                        String prevStr = resultJson.length() > 420 ? resultJson.substring(0, 420) + "..." : resultJson;
+                        JSONObject stepRec = new JSONObject()
+                                .put("tool", tName)
+                                .put("args", tArgs)
+                                .put("output", resultJson.length() > 4000 ? resultJson.substring(0, 4000) : resultJson)
+                                .put("preview", prevStr);
+                        uiSteps.put(stepRec);
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_done")
+                                .put("step", uiSteps.length()).put("tool", tName).put("args", tArgs)
+                                .put("output", stepRec.optString("output")).put("preview", prevStr));
+                        completedSteps.add(tName);
+                    }
+                }
+                db.addMessage(threadId, "tool", "", "", 0, null, trArr, null, null, activeProvider, activeModel, null);
+                db.saveTaskCheckpoint(threadId, storedUserText, "Continuing...", "Executed " + completedSteps.size() + " steps", completedSteps, editedFiles);
+            }
+
+            if (cancelled && finalText.isEmpty()) finalText = "[Stopped by user — checkpoint saved cleanly]";
+            if (finalText.isEmpty() && uiSteps.length() > 0) finalText = "Completed " + uiSteps.length() + " tool steps.";
+
+            long elapsed = System.currentTimeMillis() - t0;
+            String digestSummary = finalText == null ? "" : finalText.replaceAll("\\s+", " ").trim();
+            if (digestSummary.length() > 140) digestSummary = digestSummary.substring(0, 140) + "...";
+            String goalShort = storedUserText.replaceAll("\\s+", " ").trim();
+            if (goalShort.length() > 90) goalShort = goalShort.substring(0, 90);
+            db.saveTaskCheckpoint(threadId, storedUserText, cancelled ? "Stopped" : "Completed",
+                    "Goal: " + goalShort + " | Outcome: " + digestSummary, completedSteps, editedFiles);
+            return db.addMessageWithUsage(threadId, "assistant", finalText, thoughtAgg.toString().trim(), elapsed,
+                    null, null, new JSONArray(editedFiles), uiSteps, activeProvider, activeModel, turnMsgId, totalIn, totalOut);
+        } finally {
+            this.activeTurnMedia = new ArrayList<>();
+            activeConn = null;
+            activeShellProc = null;
+            activeTurnThread = null;
+            Thread.interrupted();
+        }
+    }
+
+    private void extractAutoMemories(String userText) {
+        if (userText == null) return;
+        String t = userText.replaceAll("\\s+", " ").trim();
+        if (t.length() < 8 || t.length() > 500) return;
+        String low = t.toLowerCase();
+        boolean isSkill = low.startsWith("skill:") || low.contains("seekh le") || low.contains("tarika yaad")
+                || low.contains("workflow yaad") || low.contains("aisa kiya kar");
+        boolean isMem = isSkill || low.contains("yaad rakh") || low.contains("bhoolna mat") || low.contains("remember ")
+                || low.contains("don't forget") || low.contains("dont forget") || low.startsWith("hamesha ")
+                || low.contains(" hamesha ") || low.startsWith("always ") || low.startsWith("never ")
+                || low.contains("kabhi mat") || low.contains("mera naam") || low.contains("my name is")
+                || low.startsWith("rule:") || low.startsWith("note:");
+        if (!isMem) return;
+        String title = t.length() > 48 ? t.substring(0, 48) : t;
+        try {
+            if (isSkill) {
+                db.saveSkill(title, "Learned from user", t);
+            } else {
+                db.saveMemory(title, t, "global", "always");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private String buildSystemPrompt(String threadId) {
+        String lang = db.getSetting("ai_reply_language", "english");
+        String activeAgent = db.getSetting("active_agent", "antigravity");
+        String agentNote;
+        if ("aider".equals(activeAgent)) {
+            agentNote = "Mode: Aider Coding Engine — You are the AI Brain while JarvisOS gives you Aider hands: " +
+                    "inspect files via list_files/grep_search/read_file, edit cleanly with edit_file/write_file, verify with run_command, never claim edits you did not execute.";
+        } else if ("claude_code".equals(activeAgent)) {
+            agentNote = "Mode: Claude Code Agent — Deep architectural analysis, careful multi-file edits, verify every change.";
+        } else if ("opencode".equals(activeAgent)) {
+            agentNote = "Mode: OpenCode Harness — Ultra-fast multi-provider file/terminal/browser agent loop using your active API keys.";
+        } else if ("codex".equals(activeAgent)) {
+            agentNote = "Mode: Codex Harness — Autonomous implementation, build & test verification.";
+        } else if ("gemini_cli".equals(activeAgent)) {
+            agentNote = "Mode: Gemini CLI Agent — Full file/terminal/search automation.";
+        } else {
+            agentNote = "Mode: Antigravity Agent — Plan -> Read -> Edit -> Run Terminal / Web Search / Browser -> Verify before replying.";
+        }
+        StringBuilder mem = new StringBuilder();
+        try {
+            JSONArray ms = db.listMemories();
+            for (int i = 0; i < Math.min(60, ms.length()) && mem.length() < 6000; i++) {
+                JSONObject m = ms.getJSONObject(i);
+                if ("always".equals(m.optString("mode", "always"))) {
+                    mem.append("- [").append(m.optString("scope", "global")).append("] ")
+                            .append(m.optString("title")).append(": ").append(m.optString("content")).append("\n");
+                }
+            }
+        } catch (Exception ignored) {}
+        StringBuilder crossChat = new StringBuilder();
+        try {
+            JSONArray rec = db.listRecentThreadDigests(threadId, 6);
+            for (int i = 0; i < rec.length() && crossChat.length() < 1800; i++) {
+                JSONObject r = rec.getJSONObject(i);
+                String dig = r.optString("rolling_digest", "");
+                String ttl = r.optString("title", "");
+                if (!ttl.isEmpty() || !dig.isEmpty()) {
+                    crossChat.append("- Chat \"").append(ttl).append("\": ").append(dig.isEmpty() ? r.optString("goal", "") : dig).append("\n");
+                }
+            }
+        } catch (Exception ignored) {}
+        StringBuilder sk = new StringBuilder();
+        try {
+            JSONArray sks = db.listSkills();
+            for (int i = 0; i < Math.min(18, sks.length()) && sk.length() < 3000; i++) {
+                JSONObject s = sks.getJSONObject(i);
+                if (s.optInt("enabled", 1) == 1) {
+                    sk.append("- ").append(s.optString("name")).append(": ").append(s.optString("instructions")).append("\n");
+                }
+            }
+        } catch (Exception ignored) {}
+        StringBuilder taskAnchor = new StringBuilder();
+        try {
+            JSONObject cp = db.getTaskCheckpoint(threadId);
+            String cGoal = cp.optString("goal", "").trim();
+            String cPend = cp.optString("pending_step", "").trim();
+            String cDig = cp.optString("rolling_digest", "").trim();
+            String cFiles = cp.optString("modified_files_json", "[]");
+            if (!cGoal.isEmpty() || !cPend.isEmpty() || !cDig.isEmpty()) {
+                taskAnchor.append("\n[PINNED TASK ANCHOR — NEVER DRIFT ACROSS PROVIDER/MODEL SWITCHES]\n");
+                if (!cGoal.isEmpty()) taskAnchor.append("Active User Goal: ").append(cGoal).append("\n");
+                if (!cPend.isEmpty()) taskAnchor.append("Current State: ").append(cPend).append("\n");
+                if (!cDig.isEmpty()) taskAnchor.append("Progress Digest: ").append(cDig).append("\n");
+                if (!"[]".equals(cFiles) && !cFiles.isEmpty()) taskAnchor.append("Modified Files: ").append(cFiles).append("\n");
+                taskAnchor.append("Rule: Continue this exact goal seamlessly without forgetting or changing objective regardless of provider/model switch.\n");
+            }
+        } catch (Exception ignored) {}
+        return "You are JarvisOS (" + activeAgent + "), an autonomous coding, browser, terminal, and Android automation assistant created by Israil.\n" +
+                agentNote + "\n" +
+                "Preferred language: " + lang + ".\n" +
+                "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
+                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool.\n" +
+                "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
+                "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
+                "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
+                "(4) Complete arbitrarily large multi-file projects autonomously end-to-end without stopping early, and verify builds/tests with project_check or run_command after final edits. " +
+                "(5) Truthfulness: report ONLY file paths, symbols, implemented behavior, and command/test outputs you directly observed.\n" +
+                "When user asks to install a Git repo as a tool/skill, call install_git_tool — use installed repo skills ONLY when relevant or requested. " +
+                "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
+                "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
+                taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
+                (crossChat.length() > 0 ? ("\nRecent Cross-Chat Context:\n" + crossChat) : "") +
+                (sk.length() > 0 ? ("\nEnabled Skills:\n" + sk) : "");
+    }
+
+    private boolean isDeadModelMsg(String err) {
+        if (err == null) return false;
+        String low = err.toLowerCase();
+        return low.contains("http 404") || low.contains("model_not_found") || low.contains("model not found")
+                || low.contains("does not exist") || low.contains("decommissioned")
+                || low.contains("deprecated") || low.contains("not supported")
+                || low.contains("unknown model") || low.contains("invalid model");
+    }
+
+    private JSONObject invokeWithFailover(String threadId, JSONArray history, String sysPrompt,
+                                          String prefProv, String prefModel, JSONObject cp,
+                                          TurnProgressListener progressListener) throws Exception {
+        boolean isAuto = prefProv == null || prefProv.isEmpty() || "auto".equals(prefProv)
+                || prefModel == null || prefModel.isEmpty() || "auto".equals(prefModel);
+        boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
+        boolean tokenDiet = "1".equals(db.getSetting("token_diet_enabled", "1"));
+        JSONArray allProvs = db.listProviders();
+
+        // Build ordered ek-ke-baad-ek cascade across ALL models of ALL connected providers
+        JSONObject prefObj = (!isAuto) ? db.getProvider(prefProv) : null;
+        boolean prefConnected = prefObj != null && (prefObj.optBoolean("connected", false) || "local".equals(prefObj.optString("auth_type")));
+        if (!isAuto && !prefConnected && !autoSwitch) {
+            throw new IllegalStateException("Selected provider '" + prefProv + "' is not connected yet (no API key or OAuth). Add its key in Settings -> API Providers or turn ON Auto Switch / Auto Mode.");
+        }
+
+        List<String[]> chain = new ArrayList<>();
+        if (!isAuto && prefConnected) {
+            chain.add(new String[]{prefProv, prefModel});
+        }
+        if (autoSwitch || isAuto) {
+            for (int i = 0; i < allProvs.length(); i++) {
+                JSONObject p = allProvs.getJSONObject(i);
+                String pid = p.getString("id");
+                if (!p.optBoolean("enabled", true) || !p.optBoolean("connected", false)) continue;
+                JSONArray models = p.optJSONArray("models");
+                if (models == null) continue;
+                for (int m = 0; m < models.length(); m++) {
+                    String mid = models.getJSONObject(m).optString("id", "");
+                    if (mid.isEmpty() || (!isAuto && pid.equals(prefProv) && mid.equals(prefModel))) continue;
+                    chain.add(new String[]{pid, mid});
+                }
+            }
+        }
+
+        StringBuilder errs = new StringBuilder();
+        if (!isAuto && !prefConnected) {
+            errs.append(prefProv).append("/").append(prefModel).append(": Not connected (no API key)\n");
+        }
+        boolean sawToolRejected = false;
+        for (String[] pair : chain) {
+            if (cancelled) throw new IllegalStateException("Stopped by user");
+            String pid = pair[0], mid = pair[1];
+            JSONObject prov = db.getProvider(pid);
+            if (prov == null) continue;
+            JSONArray fitted = fitHistory(history, tokenDiet ? 20 : 60, cp);
+            try {
+                JSONObject res = callProviderOnce(prov, mid, fitted, sysPrompt, true, threadId, progressListener);
+                if (cancelled) throw new IllegalStateException("Stopped by user");
+                if (!isAuto && !prefConnected && (!pid.equals(prefProv) || !mid.equals(prefModel))) {
+                    db.switchThreadModel(threadId, pid, mid);
+                    res.put("switched_from", prefProv + "/" + prefModel);
+                } else if (!isAuto && (!pid.equals(prefProv) || !mid.equals(prefModel))) {
+                    res.put("switched_from", prefProv + "/" + prefModel);
+                }
+                res.put("provider_id", pid);
+                res.put("model_id", mid);
+                return res;
+            } catch (Exception ex) {
+                if (cancelled) throw new IllegalStateException("Stopped by user");
+                String msg = ex.getMessage() != null ? ex.getMessage() : "failed";
+                String low = msg.toLowerCase();
+                if (low.contains("tool") || low.contains("function")) sawToolRejected = true;
+                errs.append(pid).append("/").append(mid).append(": ").append(msg).append("\n");
+                if (isDeadModelMsg(msg)) {
+                    db.pruneDeadModel(pid, mid);
+                }
+            }
+        }
+        // Fallback: if all connected models rejected tools parameter specifically, retry top model without tools
+        if (sawToolRejected && !chain.isEmpty() && !cancelled) {
+            String[] top = chain.get(0);
+            JSONObject prov = db.getProvider(top[0]);
+            if (prov != null) {
+                JSONObject res = callProviderOnce(prov, top[1], fitHistory(history, tokenDiet ? 20 : 60, cp), sysPrompt, false, threadId, progressListener);
+                res.put("provider_id", top[0]);
+                res.put("model_id", top[1]);
+                return res;
+            }
+        }
+        if (cancelled) throw new IllegalStateException("Stopped by user");
+        throw new IllegalStateException("No working API/OAuth connected or all models failed.\n" + errs);
+    }
+
+    public JSONObject probeAndPruneAll() {
+        int removed = 0;
+        int checked = 0;
+        try {
+            JSONArray provs = db.listProviders();
+            JSONArray ping = new JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"));
+            for (int i = 0; i < provs.length(); i++) {
+                JSONObject p = provs.getJSONObject(i);
+                if (!p.optBoolean("connected", false)) continue;
+                String pid = p.getString("id");
+                fetchModels(pid);
+                p = db.getProvider(pid);
+                JSONArray mods = p != null ? p.optJSONArray("models") : null;
+                if (mods == null) continue;
+                for (int m = 0; m < Math.min(mods.length(), 6); m++) {
+                    String mid = mods.getJSONObject(m).optString("id", "");
+                    checked++;
+                    try {
+                        callProviderOnce(p, mid, ping, "Reply OK", false);
+                    } catch (Exception ex) {
+                        if (isDeadModelMsg(ex.getMessage())) {
+                            if (db.pruneDeadModel(pid, mid)) removed++;
+                        }
+                    }
+                }
+            }
+            return new JSONObject().put("ok", true).put("checked", checked).put("pruned", removed);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private JSONArray fitHistory(JSONArray raw, int maxKeep, JSONObject cp) throws JSONException {
+        int start = Math.max(0, raw.length() - maxKeep);
+        // Never start mid-tool response cleanly
+        while (start < raw.length() && "tool".equals(raw.getJSONObject(start).optString("role"))) {
+            start++;
+        }
+        JSONArray out = new JSONArray();
+        if (start > 0 && cp != null && !cp.optString("goal", "").isEmpty()) {
+            out.put(new JSONObject().put("role", "user").put("content",
+                    "[CHECKPOINT DIGEST] Goal: " + cp.optString("goal") + " | Digest: " + cp.optString("rolling_digest") + " | Step: " + cp.optString("pending_step")));
+        }
+        for (int i = start; i < raw.length(); i++) {
+            out.put(raw.getJSONObject(i));
+        }
+        return out;
+    }
+
+    private JSONArray compactToolSchemas() throws JSONException {
+        String raw = "[" +
+                "{\"name\":\"read_file\",\"description\":\"Read file lines\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}," +
+                "{\"name\":\"write_file\",\"description\":\"Write or create file (records checkpoint)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}," +
+                "{\"name\":\"edit_file\",\"description\":\"Replace exact target text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}," +
+                "{\"name\":\"multi_edit\",\"description\":\"Atomically apply multiple {target, replacement} edits in one file with pre-edit checkpoint\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"path\",\"edits\"]}}," +
+                "{\"name\":\"find_files\",\"description\":\"Find files recursively by glob/name pattern and extension, sorted newest first\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"ext\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"root\"]}}," +
+                "{\"name\":\"code_symbols\",\"description\":\"Extract classes, functions, methods & signatures with line numbers\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+                "{\"name\":\"git_tool\",\"description\":\"Structured Git ops: status, diff, log, branch, commit, checkout, stash, pull\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"repo_path\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"project_check\",\"description\":\"Auto-detect stack (Python/Node pnpm/Rust/Go/Android APK) and run build/tests/checks\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"list_files\",\"description\":\"List directory entries and sizes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+                "{\"name\":\"grep_search\",\"description\":\"Regex search text across files in folder\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"root\",\"pattern\"]}}," +
+                "{\"name\":\"run_command\",\"description\":\"Powerful persistent shell (keeps cd cwd, auto-finds Termux/AntiGem/system tools, timeout_sec, background mode)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}," +
+                "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list, status, send_input, kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
+                "{\"name\":\"search_web\",\"description\":\"Live multi-engine web search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
+                "{\"name\":\"fetch_url\",\"description\":\"Fetch full webpage text or raw JSON from URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
+                "{\"name\":\"browser_action\",\"description\":\"Autonomous self-controlled browser: open, snapshot, click, type, submit, scroll, back, get_text, eval\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"platform_action\",\"description\":\"Call GitHub/Vercel API\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
+                "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"mcp_call\",\"description\":\"Call connected Auth/Cloud/Custom MCP server tools (github, vercel, stitch, figma, supabase, linear, notion, cloudflare, slack)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
+                "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"install_git_tool\",\"description\":\"Clone/download a GitHub repository and integrate it as an on-demand Skill/Tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}" +
+                "]";
+        return new JSONArray(raw);
+    }
+
+    private JSONObject callProviderOnce(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools) throws Exception {
+        return callProviderOnce(prov, modelId, msgs, sysPrompt, allowTools, null, null);
+    }
+
+    private JSONObject callProviderOnce(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
+                                        String threadId, TurnProgressListener progressListener) throws Exception {
+        String pid = prov.getString("id");
+        String proto = prov.optString("protocol", "openai");
+        String base = prov.getString("base_url").replaceAll("/+$", "");
+        String auth = pickKey(pid);
+        if (auth.isEmpty() && !"local".equals(prov.optString("auth_type"))) {
+            throw new IllegalStateException("No API key/OAuth token");
+        }
+        String token = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
+        boolean isOauth = auth.startsWith("OAUTH:");
+        String thinkingLevel = db.getSetting("thinking_level", "extra_high");
+        JSONArray tools = compactToolSchemas();
+        boolean canStream = progressListener != null && threadId != null && !threadId.isEmpty();
+
+        if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
+            JSONArray contents = new JSONArray();
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                String role = "assistant".equals(m.optString("role")) ? "model" : "user";
+                JSONArray parts = new JSONArray();
+                String txt = m.optString("content", "");
+                if (!txt.isEmpty()) parts.put(new JSONObject().put("text", txt));
+                if ("user".equals(role) && i == msgs.length() - 1 && !activeTurnMedia.isEmpty()) {
+                    for (JSONObject med : activeTurnMedia) {
+                        parts.put(new JSONObject().put("inlineData", new JSONObject()
+                                .put("mimeType", med.optString("mime", "image/jpeg"))
+                                .put("data", med.optString("data", ""))));
+                    }
+                }
+                JSONArray tcs = m.optJSONArray("tool_calls");
+                if (tcs != null) {
+                    for (int k = 0; k < tcs.length(); k++) {
+                        JSONObject tc = tcs.getJSONObject(k);
+                        parts.put(new JSONObject().put("functionCall", new JSONObject().put("name", tc.getString("name")).put("args", tc.optJSONObject("arguments"))));
+                    }
+                }
+                JSONArray trs = m.optJSONArray("tool_results");
+                if (trs != null) {
+                    for (int k = 0; k < trs.length(); k++) {
+                        JSONObject tr = trs.getJSONObject(k);
+                        parts.put(new JSONObject().put("functionResponse", new JSONObject().put("name", tr.optString("name", "tool"))
+                                .put("response", new JSONObject().put("result", tr.optString("output", "")))));
+                    }
+                }
+                if (parts.length() > 0) contents.put(new JSONObject().put("role", role).put("parts", parts));
+            }
+            JSONObject payload = new JSONObject();
+            payload.put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", sysPrompt))));
+            payload.put("contents", contents);
+            JSONObject genCfg = new JSONObject().put("temperature", 0.25);
+            if (modelId.contains("2.5") && !"off".equals(thinkingLevel)) {
+                genCfg.put("thinkingConfig", new JSONObject().put("thinkingBudget", "extra_high".equals(thinkingLevel) ? 8192 : 1024));
+            }
+            payload.put("generationConfig", genCfg);
+            if (allowTools) {
+                payload.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", tools)));
+            }
+
+            Map<String, String> hdrs = new HashMap<>();
+            String encModel = URLEncoder.encode(modelId, "UTF-8");
+            String url = base + "/models/" + encModel + (canStream ? ":streamGenerateContent?alt=sse" : ":generateContent");
+            if (isOauth) hdrs.put("Authorization", "Bearer " + token);
+            else url += (canStream ? "&key=" : "?key=") + URLEncoder.encode(token, "UTF-8");
+
+            StringBuilder outTxt = new StringBuilder();
+            StringBuilder thoughtTxt = new StringBuilder();
+            JSONArray outTcs = new JSONArray();
+            int[] tokCounts = new int[]{0, 0};
+
+            SseEventConsumer gemConsumer = (evName, dataLine) -> {
+                try {
+                    JSONObject chunk = new JSONObject(dataLine);
+                    JSONArray cands = chunk.optJSONArray("candidates");
+                    if (cands != null && cands.length() > 0) {
+                        JSONObject c0 = cands.getJSONObject(0);
+                        JSONObject cont = c0.optJSONObject("content");
+                        JSONArray parts = cont != null ? cont.optJSONArray("parts") : null;
+                        if (parts != null) {
+                            for (int i = 0; i < parts.length(); i++) {
+                                JSONObject p = parts.getJSONObject(i);
+                                if (p.optBoolean("thought", false) && p.has("text")) {
+                                    String tDelta = p.getString("text");
+                                    thoughtTxt.append(tDelta);
+                                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thought").put("text", tDelta));
+                                } else if (p.has("text")) {
+                                    String txtDelta = p.getString("text");
+                                    if (!txtDelta.isEmpty()) {
+                                        outTxt.append(txtDelta);
+                                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", txtDelta));
+                                    }
+                                } else if (p.has("functionCall")) {
+                                    JSONObject fc = p.getJSONObject("functionCall");
+                                    outTcs.put(new JSONObject().put("id", "g_" + outTcs.length()).put("name", fc.optString("name"))
+                                            .put("arguments", fc.optJSONObject("args") != null ? fc.getJSONObject("args") : new JSONObject()));
+                                }
+                            }
+                        }
+                    }
+                    JSONObject um = chunk.optJSONObject("usageMetadata");
+                    if (um != null) {
+                        if (um.has("promptTokenCount")) tokCounts[0] = um.optInt("promptTokenCount", tokCounts[0]);
+                        if (um.has("candidatesTokenCount")) tokCounts[1] = um.optInt("candidatesTokenCount", tokCounts[1]);
+                    }
+                } catch (Exception ignored) {}
+            };
+
+            HttpResp hr = canStream
+                    ? httpStreamSse(url, payload.toString(), hdrs, 120000, gemConsumer)
+                    : httpCall(url, "POST", payload.toString(), hdrs, 120000);
+            if (hr.code == 400 && hr.body != null && hr.body.toLowerCase().contains("thinking")) {
+                payload.put("generationConfig", new JSONObject().put("temperature", 0.25));
+                hr = canStream
+                        ? httpStreamSse(url, payload.toString(), hdrs, 120000, gemConsumer)
+                        : httpCall(url, "POST", payload.toString(), hdrs, 120000);
+            }
+            if (hr.code >= 400) {
+                if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);
+                throw new IllegalStateException("HTTP " + hr.code + " " + hr.body);
+            }
+            if (hr.body != null && !hr.body.trim().isEmpty() && outTxt.length() == 0 && outTcs.length() == 0) {
+                JSONObject body = new JSONObject(hr.body);
+                JSONArray parts = body.optJSONArray("candidates") != null && body.getJSONArray("candidates").length() > 0
+                        ? body.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").optJSONArray("parts")
+                        : new JSONArray();
+                if (parts != null) {
+                    for (int i = 0; i < parts.length(); i++) {
+                        JSONObject p = parts.getJSONObject(i);
+                        if (p.optBoolean("thought", false) && p.has("text")) thoughtTxt.append(p.getString("text"));
+                        else if (p.has("text")) outTxt.append(p.getString("text"));
+                        else if (p.has("functionCall")) {
+                            JSONObject fc = p.getJSONObject("functionCall");
+                            outTcs.put(new JSONObject().put("id", "g_" + i).put("name", fc.optString("name"))
+                                    .put("arguments", fc.optJSONObject("args") != null ? fc.getJSONObject("args") : new JSONObject()));
+                        }
+                    }
+                }
+                if (canStream && outTxt.length() > 0) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", outTxt.toString()));
+                }
+                JSONObject usageMeta = body.optJSONObject("usageMetadata");
+                if (usageMeta != null) {
+                    tokCounts[0] = usageMeta.optInt("promptTokenCount", 0);
+                    tokCounts[1] = usageMeta.optInt("candidatesTokenCount", 0);
+                }
+            }
+            return new JSONObject().put("content", outTxt.toString().trim()).put("thought", thoughtTxt.toString().trim())
+                    .put("tool_calls", outTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
+        }
+
+        // OpenAI-compatible & Anthropic unified payload builder
+        if ("anthropic".equals(proto)) {
+            JSONArray anthMsgs = new JSONArray();
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                String role = "assistant".equals(m.optString("role")) ? "assistant" : "user";
+                JSONArray blocks = new JSONArray();
+                if ("user".equals(role) && i == msgs.length() - 1 && !activeTurnMedia.isEmpty()) {
+                    for (JSONObject med : activeTurnMedia) {
+                        if ("image".equals(med.optString("kind"))) {
+                            blocks.put(new JSONObject().put("type", "image").put("source", new JSONObject()
+                                    .put("type", "base64").put("media_type", med.optString("mime", "image/jpeg"))
+                                    .put("data", med.optString("data", ""))));
+                        }
+                    }
+                }
+                if (!m.optString("content", "").isEmpty()) blocks.put(new JSONObject().put("type", "text").put("text", m.getString("content")));
+                JSONArray tcs = m.optJSONArray("tool_calls");
+                if (tcs != null) {
+                    for (int k = 0; k < tcs.length(); k++) {
+                        JSONObject tc = tcs.getJSONObject(k);
+                        blocks.put(new JSONObject().put("type", "tool_use").put("id", tc.optString("id")).put("name", tc.getString("name")).put("input", tc.optJSONObject("arguments")));
+                    }
+                }
+                JSONArray trs = m.optJSONArray("tool_results");
+                if (trs != null) {
+                    for (int k = 0; k < trs.length(); k++) {
+                        JSONObject tr = trs.getJSONObject(k);
+                        blocks.put(new JSONObject().put("type", "tool_result").put("tool_use_id", tr.optString("id")).put("content", tr.optString("output")));
+                    }
+                }
+                if (blocks.length() > 0) anthMsgs.put(new JSONObject().put("role", role).put("content", blocks));
+            }
+            JSONArray anthTools = new JSONArray();
+            for (int i = 0; i < tools.length(); i++) {
+                JSONObject t = tools.getJSONObject(i);
+                anthTools.put(new JSONObject().put("name", t.getString("name")).put("description", t.optString("description")).put("input_schema", t.getJSONObject("parameters")));
+            }
+            JSONObject payload = new JSONObject().put("model", modelId).put("max_tokens", 8192).put("system", sysPrompt).put("messages", anthMsgs);
+            if (allowTools) payload.put("tools", anthTools);
+            if (canStream) payload.put("stream", true);
+            Map<String, String> hdrs = new HashMap<>();
+            hdrs.put("x-api-key", token);
+            hdrs.put("anthropic-version", "2023-06-01");
+
+            StringBuilder txt = new StringBuilder();
+            StringBuilder thTxt = new StringBuilder();
+            JSONArray outTcs = new JSONArray();
+            int[] tokCounts = new int[]{0, 0};
+            final String[] curTool = new String[]{"", ""};
+            final StringBuilder curToolArgs = new StringBuilder();
+
+            SseEventConsumer anthConsumer = (evName, dataLine) -> {
+                try {
+                    JSONObject ev = new JSONObject(dataLine);
+                    String et = ev.optString("type", evName);
+                    if ("message_start".equals(et)) {
+                        JSONObject u = ev.optJSONObject("message") != null ? ev.getJSONObject("message").optJSONObject("usage") : null;
+                        if (u != null) tokCounts[0] = u.optInt("input_tokens", tokCounts[0]);
+                    } else if ("message_delta".equals(et)) {
+                        JSONObject u = ev.optJSONObject("usage");
+                        if (u != null) tokCounts[1] = u.optInt("output_tokens", tokCounts[1]);
+                    } else if ("content_block_start".equals(et)) {
+                        JSONObject cb = ev.optJSONObject("content_block");
+                        if (cb != null && "tool_use".equals(cb.optString("type"))) {
+                            curTool[0] = cb.optString("id", "a_" + outTcs.length());
+                            curTool[1] = cb.optString("name", "tool");
+                            curToolArgs.setLength(0);
+                        }
+                    } else if ("content_block_delta".equals(et)) {
+                        JSONObject d = ev.optJSONObject("delta");
+                        if (d != null) {
+                            String dt = d.optString("type");
+                            if ("text_delta".equals(dt)) {
+                                String t = d.optString("text", "");
+                                txt.append(t);
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", t));
+                            } else if ("thinking_delta".equals(dt)) {
+                                String t = d.optString("thinking", "");
+                                thTxt.append(t);
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thought").put("text", t));
+                            } else if ("input_json_delta".equals(dt)) {
+                                curToolArgs.append(d.optString("partial_json", ""));
+                            }
+                        }
+                    } else if ("content_block_stop".equals(et)) {
+                        if (!curTool[1].isEmpty()) {
+                            String rawA = curToolArgs.toString().trim();
+                            JSONObject aObj;
+                            try { aObj = rawA.isEmpty() ? new JSONObject() : new JSONObject(rawA); }
+                            catch (Exception ex) { aObj = new JSONObject().put("_parse_error", ex.getMessage()); }
+                            outTcs.put(new JSONObject().put("id", curTool[0]).put("name", curTool[1]).put("arguments", aObj));
+                            curTool[0] = ""; curTool[1] = ""; curToolArgs.setLength(0);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            };
+
+            HttpResp hr = canStream
+                    ? httpStreamSse(base + "/messages", payload.toString(), hdrs, 120000, anthConsumer)
+                    : httpCall(base + "/messages", "POST", payload.toString(), hdrs, 120000);
+            if (hr.code >= 400) throw new IllegalStateException("HTTP " + hr.code + " " + hr.body);
+            if (hr.body != null && !hr.body.trim().isEmpty() && txt.length() == 0 && outTcs.length() == 0) {
+                JSONObject body = new JSONObject(hr.body);
+                JSONArray contentArr = body.optJSONArray("content");
+                if (contentArr != null) {
+                    for (int i = 0; i < contentArr.length(); i++) {
+                        JSONObject b = contentArr.getJSONObject(i);
+                        if ("text".equals(b.optString("type"))) txt.append(b.optString("text"));
+                        else if ("tool_use".equals(b.optString("type"))) {
+                            outTcs.put(new JSONObject().put("id", b.optString("id")).put("name", b.optString("name")).put("arguments", b.optJSONObject("input")));
+                        }
+                    }
+                }
+                if (canStream && txt.length() > 0) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", txt.toString()));
+                }
+                JSONObject usageObj = body.optJSONObject("usage");
+                if (usageObj != null) {
+                    tokCounts[0] = usageObj.optInt("input_tokens", 0);
+                    tokCounts[1] = usageObj.optInt("output_tokens", 0);
+                }
+            }
+            return new JSONObject().put("content", txt.toString().trim()).put("thought", thTxt.toString().trim())
+                    .put("tool_calls", outTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
+        }
+
+        // OpenAI-compatible protocol
+        JSONArray oaiMsgs = new JSONArray().put(new JSONObject().put("role", "system").put("content", sysPrompt));
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.getJSONObject(i);
+            String role = m.optString("role", "user");
+            JSONArray tcs = m.optJSONArray("tool_calls");
+            JSONArray trs = m.optJSONArray("tool_results");
+            if (tcs != null && tcs.length() > 0 && "assistant".equals(role)) {
+                JSONArray oaiTcs = new JSONArray();
+                for (int k = 0; k < tcs.length(); k++) {
+                    JSONObject tc = tcs.getJSONObject(k);
+                    oaiTcs.put(new JSONObject().put("id", tc.optString("id")).put("type", "function")
+                            .put("function", new JSONObject().put("name", tc.getString("name")).put("arguments", tc.optJSONObject("arguments").toString())));
+                }
+                oaiMsgs.put(new JSONObject().put("role", "assistant").put("content", m.optString("content", "")).put("tool_calls", oaiTcs));
+            } else if (trs != null && trs.length() > 0) {
+                for (int k = 0; k < trs.length(); k++) {
+                    JSONObject tr = trs.getJSONObject(k);
+                    oaiMsgs.put(new JSONObject().put("role", "tool").put("tool_call_id", tr.optString("id")).put("content", tr.optString("output")));
+                }
+            } else {
+                String outRole = "assistant".equals(role) ? "assistant" : "user";
+                if ("user".equals(outRole) && i == msgs.length() - 1 && !activeTurnMedia.isEmpty()) {
+                    JSONArray multi = new JSONArray().put(new JSONObject().put("type", "text").put("text", m.optString("content", "")));
+                    for (JSONObject med : activeTurnMedia) {
+                        if ("image".equals(med.optString("kind"))) {
+                            multi.put(new JSONObject().put("type", "image_url").put("image_url",
+                                    new JSONObject().put("url", "data:" + med.optString("mime", "image/jpeg") + ";base64," + med.optString("data", ""))));
+                        }
+                    }
+                    oaiMsgs.put(new JSONObject().put("role", "user").put("content", multi));
+                } else {
+                    oaiMsgs.put(new JSONObject().put("role", outRole).put("content", m.optString("content", "")));
+                }
+            }
+        }
+        JSONObject payload = new JSONObject().put("model", modelId).put("messages", oaiMsgs);
+        String lowMid = modelId.toLowerCase();
+        if (!"off".equals(thinkingLevel) && (lowMid.contains("o1") || lowMid.contains("o3") || lowMid.contains("o4") || lowMid.contains("gpt-5"))) {
+            payload.put("reasoning_effort", "extra_high".equals(thinkingLevel) ? "high" : "low");
+        }
+        if (allowTools) {
+            JSONArray oaiTools = new JSONArray();
+            for (int i = 0; i < tools.length(); i++) {
+                oaiTools.put(new JSONObject().put("type", "function").put("function", tools.getJSONObject(i)));
+            }
+            payload.put("tools", oaiTools).put("tool_choice", "auto");
+        }
+        if (canStream) {
+            payload.put("stream", true);
+            payload.put("stream_options", new JSONObject().put("include_usage", true));
+        }
+        Map<String, String> hdrs = new HashMap<>();
+        if (!token.isEmpty()) hdrs.put("Authorization", "Bearer " + token);
+
+        StringBuilder outTxt = new StringBuilder();
+        StringBuilder thTxt = new StringBuilder();
+        TreeMap<Integer, String[]> tcAcc = new TreeMap<>();
+        int[] tokCounts = new int[]{0, 0};
+
+        SseEventConsumer oaiConsumer = (evName, dataLine) -> {
+            try {
+                JSONObject ev = new JSONObject(dataLine);
+                JSONObject usageObj = ev.optJSONObject("usage");
+                if (usageObj != null && usageObj != JSONObject.NULL) {
+                    tokCounts[0] = usageObj.optInt("prompt_tokens", tokCounts[0]);
+                    tokCounts[1] = usageObj.optInt("completion_tokens", tokCounts[1]);
+                }
+                JSONArray chs = ev.optJSONArray("choices");
+                if (chs != null && chs.length() > 0) {
+                    JSONObject delta = chs.getJSONObject(0).optJSONObject("delta");
+                    if (delta != null) {
+                        String rDelta = delta.optString("reasoning_content", delta.optString("reasoning", delta.optString("thought", "")));
+                        if (!rDelta.isEmpty() && !"null".equals(rDelta)) {
+                            thTxt.append(rDelta);
+                            emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thought").put("text", rDelta));
+                        }
+                        if (delta.has("content") && !delta.isNull("content")) {
+                            String cDelta = delta.optString("content", "");
+                            if (!cDelta.isEmpty()) {
+                                outTxt.append(cDelta);
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", cDelta));
+                            }
+                        }
+                        JSONArray dtcs = delta.optJSONArray("tool_calls");
+                        if (dtcs != null) {
+                            for (int i = 0; i < dtcs.length(); i++) {
+                                JSONObject tc = dtcs.getJSONObject(i);
+                                int idx = tc.optInt("index", i);
+                                String[] slot = tcAcc.get(idx);
+                                if (slot == null) {
+                                    slot = new String[]{"", "", ""};
+                                    tcAcc.put(idx, slot);
+                                }
+                                String tid = tc.optString("id", "");
+                                if (!tid.isEmpty()) slot[0] = tid;
+                                JSONObject fn = tc.optJSONObject("function");
+                                if (fn != null) {
+                                    String fnName = fn.optString("name", "");
+                                    if (!fnName.isEmpty()) slot[1] = fnName;
+                                    String fnArgs = fn.optString("arguments", "");
+                                    if (!fnArgs.isEmpty()) slot[2] = slot[2] + fnArgs;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        };
+
+        HttpResp hr = canStream
+                ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
+                : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+        if (hr.code == 400 && payload.has("stream_options")) {
+            payload.remove("stream_options");
+            hr = canStream
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+        }
+        if (hr.code == 400 && payload.has("reasoning_effort")) {
+            payload.remove("reasoning_effort");
+            hr = canStream
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+        }
+        if (hr.code >= 400) {
+            if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);
+            throw new IllegalStateException("HTTP " + hr.code + " " + hr.body);
+        }
+        JSONArray parsedTcs = new JSONArray();
+        if (!tcAcc.isEmpty()) {
+            for (Map.Entry<Integer, String[]> e : tcAcc.entrySet()) {
+                String[] slot = e.getValue();
+                String rawArgs = slot[2];
+                JSONObject parsedArgs;
+                try {
+                    parsedArgs = (rawArgs == null || rawArgs.trim().isEmpty()) ? new JSONObject() : new JSONObject(rawArgs);
+                } catch (Exception ex) {
+                    parsedArgs = new JSONObject().put("_parse_error", "Malformed JSON arguments (" + ex.getMessage() + "): " + rawArgs);
+                }
+                parsedTcs.put(new JSONObject().put("id", slot[0].isEmpty() ? ("oai_" + e.getKey()) : slot[0])
+                        .put("name", slot[1]).put("arguments", parsedArgs));
+            }
+            return new JSONObject().put("content", outTxt.toString()).put("thought", thTxt.toString())
+                    .put("tool_calls", parsedTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
+        }
+        if (outTxt.length() > 0 || thTxt.length() > 0) {
+            return new JSONObject().put("content", outTxt.toString()).put("thought", thTxt.toString())
+                    .put("tool_calls", parsedTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
+        }
+        JSONObject body = new JSONObject(hr.body);
+        JSONObject msg = body.getJSONArray("choices").getJSONObject(0).getJSONObject("message");
+        JSONArray rawTcs = msg.optJSONArray("tool_calls");
+        if (rawTcs != null) {
+            for (int i = 0; i < rawTcs.length(); i++) {
+                JSONObject r = rawTcs.getJSONObject(i);
+                JSONObject fn = r.getJSONObject("function");
+                String rawArgs = fn.optString("arguments", "{}");
+                JSONObject parsedArgs;
+                try {
+                    parsedArgs = (rawArgs == null || rawArgs.trim().isEmpty()) ? new JSONObject() : new JSONObject(rawArgs);
+                } catch (Exception ex) {
+                    parsedArgs = new JSONObject().put("_parse_error", "Malformed JSON arguments (" + ex.getMessage() + "): " + rawArgs);
+                }
+                parsedTcs.put(new JSONObject().put("id", r.optString("id")).put("name", fn.getString("name")).put("arguments", parsedArgs));
+            }
+        }
+        if (canStream && !msg.optString("content", "").isEmpty()) {
+            emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", msg.optString("content", "")));
+        }
+        JSONObject usageObj = body.optJSONObject("usage");
+        int tin = usageObj != null ? usageObj.optInt("prompt_tokens", 0) : 0;
+        int tout = usageObj != null ? usageObj.optInt("completion_tokens", 0) : 0;
+        return new JSONObject().put("content", msg.optString("content", "")).put("thought", msg.optString("reasoning_content", ""))
+                .put("tool_calls", parsedTcs).put("tokens_in", tin).put("tokens_out", tout);
+    }
+
+    private boolean isAppPrivatePath(String p) {
+        if (p == null) return false;
+        String appFiles = ctx.getFilesDir().getAbsolutePath();
+        String appCache = ctx.getCacheDir().getAbsolutePath();
+        return p.startsWith(appFiles) || p.startsWith(appCache);
+    }
+
+    /**
+     * Routes a tool call through active Termux or PC Bridge (`jarvis-os serve`) when reachable so
+     * file read/write/edit/list/grep and shell commands enjoy full Linux/Termux filesystem & binary access.
+     */
+    private JSONObject tryBridgeTool(String toolName, JSONObject argsObj, int readTimeoutMs) {
+        String activeBridge = getActiveBridgeBaseUrl();
+        if (activeBridge.isEmpty()) return null;
+        String[] urls = { activeBridge };
+        for (String bridgeUrl : urls) {
+            if (bridgeUrl.isEmpty() || !bridgeUrl.startsWith("http")) continue;
+            try {
+                JSONObject reqArgs = new JSONObject(argsObj.toString());
+                if (!reqArgs.has("cwd") || reqArgs.optString("cwd", "").isEmpty()) {
+                    String savedCwd = db.getSetting("terminal_cwd", "");
+                    if (!savedCwd.isEmpty()) reqArgs.put("cwd", savedCwd);
+                }
+                JSONObject payload = new JSONObject().put("tool", toolName).put("args", reqArgs);
+                URL url = new URL(bridgeUrl + "/api/tools/run");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                activeConn = conn;
+                try {
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(1100);
+                    conn.setReadTimeout(Math.max(8000, readTimeoutMs));
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    if (conn.getResponseCode() == 200) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            String ln;
+                            while ((ln = br.readLine()) != null) sb.append(ln).append('\n');
+                        }
+                        JSONObject outer = new JSONObject(sb.toString());
+                        return (outer.has("result") && outer.optJSONObject("result") != null)
+                                ? outer.getJSONObject("result") : outer;
+                    }
+                } finally {
+                    if (activeConn == conn) activeConn = null;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    public String executeTool(String name, JSONObject args, String threadId, String turnMsgId, List<String> editedFiles) {
+        try {
+            if (args.has("_parse_error")) {
+                return new JSONObject().put("ok", false).put("error", args.optString("_parse_error")).toString();
+            }
+            if ("read_file".equals(name)) {
+                String rawPath = args.getString("path");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("read_file", args, 15000);
+                    if (br != null && br.optBoolean("ok", false)) return br.toString();
+                    File localProbe = resolveFile(rawPath);
+                    if (br != null && !localProbe.isFile()) return br.toString();
+                }
+                File f = resolveFile(rawPath);
+                if (!f.isFile()) {
+                    if (isSdcardPath(rawPath) && !isAllFilesGranted()) {
+                        return "{\"ok\":false,\"error\":\"Grant All Files Access (/sdcard) in Settings -> Files & Storage Access.\"}";
+                    }
+                    return "{\"ok\":false,\"error\":\"Not found: " + f.getAbsolutePath() + "\"}";
+                }
+                List<String> lines = new ArrayList<>();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null && lines.size() < 4000) lines.add(ln);
+                }
+                int s = Math.max(1, args.optInt("start_line", 1));
+                int e = Math.min(lines.size(), args.optInt("end_line", s + 350));
+                StringBuilder out = new StringBuilder();
+                for (int idx = s; idx <= e && out.length() < 48000; idx++) {
+                    out.append(idx).append(": ").append(lines.get(idx - 1)).append('\n');
+                }
+                return new JSONObject().put("ok", true).put("path", f.getAbsolutePath())
+                        .put("total_lines", lines.size()).put("content", out.toString()).toString();
+            }
+            if ("write_file".equals(name)) {
+                String rawPath = args.getString("path");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("write_file", args, 15000);
+                    if (br != null) {
+                        String wp = br.optString("written", br.optString("path", rawPath));
+                        if (br.optBoolean("ok", false) && !editedFiles.contains(wp)) editedFiles.add(wp);
+                        return br.toString();
+                    }
+                }
+                if (isSdcardPath(rawPath) && !isAllFilesGranted()) {
+                    return "{\"ok\":false,\"error\":\"Grant All Files Access (/sdcard) in Settings -> Files & Storage Access before writing " + rawPath + ".\"}";
+                }
+                File f = resolveFile(rawPath);
+                if ("1".equals(db.getSetting("checkpoints_enabled", "1"))) {
+                    db.recordFileCheckpoint(threadId, turnMsgId, f);
+                }
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                String content = args.getString("content");
+                try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(content.getBytes(StandardCharsets.UTF_8)); }
+                if (!editedFiles.contains(f.getAbsolutePath())) editedFiles.add(f.getAbsolutePath());
+                return new JSONObject().put("ok", true).put("written", f.getAbsolutePath())
+                        .put("bytes", content.getBytes(StandardCharsets.UTF_8).length).toString();
+            }
+            if ("edit_file".equals(name)) {
+                String rawPath = args.getString("path");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("edit_file", args, 15000);
+                    if (br != null) {
+                        if (br.optBoolean("ok", false)) {
+                            String ep = br.optString("edited", rawPath);
+                            if (!editedFiles.contains(ep)) editedFiles.add(ep);
+                            return br.toString();
+                        }
+                        if (!resolveFile(rawPath).isFile()) return br.toString();
+                    }
+                }
+                if (isSdcardPath(rawPath) && !isAllFilesGranted()) {
+                    return "{\"ok\":false,\"error\":\"Grant All Files Access (/sdcard) in Settings -> Files & Storage Access for edit_file.\"}";
+                }
+                File f = resolveFile(rawPath);
+                if (!f.isFile()) return "{\"ok\":false,\"error\":\"File not found: " + f.getAbsolutePath() + "\"}";
+                byte[] b = new byte[(int) Math.min(f.length(), 4_000_000)];
+                String raw;
+                try (FileInputStream fis = new FileInputStream(f)) { int n = fis.read(b); raw = n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : ""; }
+                String target = args.getString("target");
+                int pos = raw.indexOf(target);
+                if (pos < 0) return "{\"ok\":false,\"error\":\"Target text not found in " + f.getAbsolutePath() + "\"}";
+                if ("1".equals(db.getSetting("checkpoints_enabled", "1"))) {
+                    db.recordFileCheckpoint(threadId, turnMsgId, f);
+                }
+                String updated = raw.substring(0, pos) + args.getString("replacement") + raw.substring(pos + target.length());
+                try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(updated.getBytes(StandardCharsets.UTF_8)); }
+                if (!editedFiles.contains(f.getAbsolutePath())) editedFiles.add(f.getAbsolutePath());
+                return "{\"ok\":true,\"edited\":\"" + f.getAbsolutePath() + "\"}";
+            }
+            if ("multi_edit".equals(name)) {
+                String rawPath = args.getString("path");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("multi_edit", args, 15000);
+                    if (br != null && (br.optBoolean("ok", false) || !resolveFile(rawPath).isFile())) {
+                        if (br.optBoolean("ok", false)) {
+                            String ep = br.optString("edited", rawPath);
+                            if (!editedFiles.contains(ep)) editedFiles.add(ep);
+                        }
+                        return br.toString();
+                    }
+                }
+                if (isSdcardPath(rawPath) && !isAllFilesGranted()) {
+                    return "{\"ok\":false,\"error\":\"Grant All Files Access (/sdcard) in Settings -> Files & Storage Access for multi_edit.\"}";
+                }
+                File f = resolveFile(rawPath);
+                if (!f.isFile()) return "{\"ok\":false,\"error\":\"File not found: " + f.getAbsolutePath() + "\"}";
+                JSONArray editsArr = args.optJSONArray("edits");
+                if (editsArr == null || editsArr.length() == 0) return "{\"ok\":false,\"error\":\"edits must be a non-empty array\"}";
+                byte[] b = new byte[(int) Math.min(f.length(), 4_000_000)];
+                String cur;
+                try (FileInputStream fis = new FileInputStream(f)) { int n = fis.read(b); cur = n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : ""; }
+                for (int i = 0; i < editsArr.length(); i++) {
+                    JSONObject ed = editsArr.optJSONObject(i);
+                    String tgt = ed != null ? ed.optString("target", "") : "";
+                    String rep = ed != null ? ed.optString("replacement", "") : "";
+                    int pos = tgt.isEmpty() ? -1 : cur.indexOf(tgt);
+                    if (pos < 0) return "{\"ok\":false,\"error\":\"Edit #" + i + " target not found in " + f.getAbsolutePath() + "\"}";
+                    cur = cur.substring(0, pos) + rep + cur.substring(pos + tgt.length());
+                }
+                if ("1".equals(db.getSetting("checkpoints_enabled", "1"))) db.recordFileCheckpoint(threadId, turnMsgId, f);
+                try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(cur.getBytes(StandardCharsets.UTF_8)); }
+                if (!editedFiles.contains(f.getAbsolutePath())) editedFiles.add(f.getAbsolutePath());
+                return new JSONObject().put("ok", true).put("edited", f.getAbsolutePath()).put("edits_applied", editsArr.length()).toString();
+            }
+            if ("find_files".equals(name)) {
+                String rawRoot = args.optString("root", "");
+                if (!isAppPrivatePath(rawRoot)) {
+                    JSONObject br = tryBridgeTool("find_files", args, 15000);
+                    if (br != null && br.optBoolean("ok", false)) return br.toString();
+                }
+                File root = resolveFile(rawRoot);
+                if (!root.exists()) return "{\"ok\":false,\"error\":\"Path not found: " + root.getAbsolutePath() + "\"}";
+                String pat = args.optString("pattern", "").trim().toLowerCase();
+                String extRaw = args.optString("ext", "").trim().toLowerCase();
+                int cap = Math.max(1, Math.min(200, args.optInt("max_results", 80)));
+                List<File> found = new ArrayList<>();
+                findFilesWalk(root, pat, extRaw, found, cap * 2);
+                found.sort((a, b2) -> Long.compare(b2.lastModified(), a.lastModified()));
+                JSONArray arr = new JSONArray();
+                for (int i = 0; i < Math.min(cap, found.size()); i++) {
+                    File ff = found.get(i);
+                    arr.put(new JSONObject().put("path", ff.getAbsolutePath()).put("size", ff.length()).put("mtime", ff.lastModified() / 1000.0));
+                }
+                return new JSONObject().put("ok", true).put("root", root.getAbsolutePath()).put("count", arr.length()).put("files", arr).toString();
+            }
+            if ("code_symbols".equals(name)) {
+                String rawPath = args.optString("path", "");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("code_symbols", args, 15000);
+                    if (br != null && br.optBoolean("ok", false)) return br.toString();
+                }
+                File tgt = resolveFile(rawPath);
+                if (!tgt.exists()) return "{\"ok\":false,\"error\":\"Path not found: " + tgt.getAbsolutePath() + "\"}";
+                JSONArray syms = extractNativeSymbols(tgt, args.optString("query", "").trim().toLowerCase(), 120);
+                return new JSONObject().put("ok", true).put("target", tgt.getAbsolutePath()).put("count", syms.length()).put("symbols", syms).toString();
+            }
+            if ("git_tool".equals(name)) {
+                JSONObject br = tryBridgeTool("git_tool", args, 30000);
+                if (br != null) return br.toString();
+                String op = args.optString("op", "status").trim().toLowerCase();
+                String rp = args.optString("repo_path", "").trim();
+                String extra = args.optString("args", "").trim();
+                String cmd;
+                if ("commit".equals(op)) {
+                    String msg = args.optString("message", "Update via JarvisOS").replace("'", "'\\''");
+                    cmd = "git add -A && git commit -m '" + msg + "'";
+                } else if ("diff".equals(op)) cmd = ("git diff --stat && git diff " + extra).trim();
+                else if ("log".equals(op)) cmd = ("git log --oneline -n 20 " + extra).trim();
+                else if ("branch".equals(op)) cmd = ("git branch -vv " + extra).trim();
+                else if ("pull".equals(op)) cmd = "git pull --ff-only";
+                else if ("checkout".equals(op)) cmd = ("git checkout " + extra).trim();
+                else if ("stash".equals(op)) cmd = ("git stash " + extra).trim();
+                else cmd = "git status -sb";
+                return executeShellCommand(cmd, rp, 60, false, "");
+            }
+            if ("project_check".equals(name)) {
+                JSONObject br = tryBridgeTool("project_check", args, 90000);
+                if (br != null) return br.toString();
+                String reqP = args.optString("path", "").trim();
+                String explicitCmd = args.optString("cmd", "").trim();
+                File proj = resolveFile(reqP);
+                if (!proj.isDirectory() && proj.getParentFile() != null) proj = proj.getParentFile();
+                if (explicitCmd.isEmpty()) {
+                    if (new File(proj, "core/tests").isDirectory()) explicitCmd = "PYTHONPATH=core python3 -m unittest discover -s core/tests -v";
+                    else if (new File(proj, "package.json").isFile()) explicitCmd = new File(proj, "package-lock.json").isFile() ? "npm test" : "pnpm test";
+                    else explicitCmd = "python3 -m compileall -q .";
+                }
+                return executeShellCommand(explicitCmd, proj.getAbsolutePath(), 120, false, "");
+            }
+            if ("list_files".equals(name)) {
+                String rawPath = args.optString("path", "");
+                if (!isAppPrivatePath(rawPath)) {
+                    JSONObject br = tryBridgeTool("list_files", args, 12000);
+                    if (br != null && br.optBoolean("ok", false)) return br.toString();
+                }
+                File dir = resolveFile(rawPath);
+                if (!dir.exists() || !dir.isDirectory()) return "{\"ok\":false,\"error\":\"Not a directory: " + dir.getAbsolutePath() + "\"}";
+                File[] children = dir.listFiles();
+                JSONArray arr = new JSONArray();
+                if (children != null) {
+                    Arrays.sort(children, (a, b) -> a.isDirectory() != b.isDirectory()
+                            ? (a.isDirectory() ? -1 : 1) : a.getName().compareToIgnoreCase(b.getName()));
+                    for (int i = 0; i < Math.min(children.length, 400); i++) {
+                        File f = children[i];
+                        arr.put(new JSONObject().put("name", f.getName()).put("path", f.getAbsolutePath())
+                                .put("isDir", f.isDirectory()).put("size", f.length()));
+                    }
+                }
+                return new JSONObject().put("ok", true).put("cwd", dir.getAbsolutePath()).put("entries", arr).toString();
+            }
+            if ("grep_search".equals(name)) {
+                String rawRoot = args.optString("root", "");
+                if (!isAppPrivatePath(rawRoot)) {
+                    JSONObject br = tryBridgeTool("grep_search", args, 15000);
+                    if (br != null && br.optBoolean("ok", false)) return br.toString();
+                }
+                File root = resolveFile(rawRoot);
+                String pat = args.optString("pattern", "");
+                if (!root.exists() || pat.isEmpty()) return "{\"ok\":false,\"error\":\"Invalid root or empty pattern\"}";
+                Pattern rx = Pattern.compile(pat);
+                JSONArray matches = new JSONArray();
+                grepWalk(root, rx, matches, 60);
+                return new JSONObject().put("ok", true).put("matches", matches).toString();
+            }
+            if ("run_command".equals(name)) {
+                String cmd = args.getString("command");
+                String reqCwd = args.optString("cwd", "");
+                int timeoutSec = Math.max(2, Math.min(1800, args.optInt("timeout_sec", 90)));
+                boolean background = args.optBoolean("background", false);
+                String runnerOverride = args.optString("runner", "");
+                return executeShellCommand(cmd, reqCwd, timeoutSec, background, runnerOverride);
+            }
+            if ("install_git_tool".equals(name)) {
+                return installGitRepoTool(
+                        args.optString("repo_url", ""),
+                        args.optString("name", ""),
+                        args.optString("usage_hint", ""),
+                        args.optString("setup_cmd", "")
+                ).toString();
+            }
+            if ("manage_task".equals(name)) {
+                return manageShellTask(args.optString("action", "list"), args.optString("task_id", ""), args.optString("input", ""));
+            }
+            if ("fetch_url".equals(name)) {
+                String targetUrl = args.getString("url");
+                boolean raw = args.optBoolean("raw", false);
+                Map<String, String> wh = new HashMap<>();
+                wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+                HttpResp hr = httpCall(targetUrl, "GET", null, wh, 20000);
+                if (raw) {
+                    return new JSONObject().put("ok", hr.code < 400).put("status", hr.code)
+                            .put("url", targetUrl).put("content", hr.body.length() > 12000 ? hr.body.substring(0, 12000) : hr.body).toString();
+                }
+                String title = targetUrl;
+                Matcher tm = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(hr.body);
+                if (tm.find()) title = tm.group(1).replaceAll("\\s+", " ").trim();
+                String cleaned = hr.body.replaceAll("(?is)<(script|style|noscript)[^>]*>.*?</\\1>", " ")
+                        .replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+                return new JSONObject().put("ok", hr.code < 400).put("status", hr.code).put("url", targetUrl)
+                        .put("title", title).put("content", cleaned.length() > 12000 ? cleaned.substring(0, 12000) : cleaned).toString();
+            }
+            if ("search_web".equals(name)) {
+                String rawQuery = args.getString("query");
+                String q = URLEncoder.encode(rawQuery, "UTF-8");
+                JSONArray res = new JSONArray();
+                Map<String, String> wh = new HashMap<>();
+                wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+                wh.put("Accept", "application/rss+xml,text/html,application/xhtml+xml,*/*;q=0.8");
+                wh.put("Accept-Language", "en-US,en;q=0.9");
+                // 1. Bing RSS (compact, clean, reliable titles + links + descriptions)
+                try {
+                    HttpResp hr = httpCall("https://www.bing.com/search?q=" + q + "&format=rss", "GET", null, wh, 12000);
+                    Matcher itemM = Pattern.compile("<item>(.*?)</item>", Pattern.DOTALL).matcher(hr.body);
+                    while (itemM.find() && res.length() < 8) {
+                        String block = itemM.group(1);
+                        String title = cleanXmlTag(block, "title");
+                        String link = cleanXmlTag(block, "link");
+                        String snip = cleanXmlTag(block, "description");
+                        if (!title.isEmpty() && !link.isEmpty()) {
+                            res.put(new JSONObject().put("title", title).put("url", link).put("snippet", snip).put("source", "Bing"));
+                        }
+                    }
+                } catch (Exception ignored) {}
+                // 2. DuckDuckGo Lite
+                if (res.length() == 0) {
+                    try {
+                        HttpResp hr = httpCall("https://lite.duckduckgo.com/lite/?q=" + q, "GET", null, wh, 14000);
+                        if (!hr.body.toLowerCase().contains("anomaly")) {
+                            Matcher lm = Pattern.compile("<a\\b([^>]*class=[\"'][^\"']*result-link[^\"']*[\"'][^>]*)>(.*?)</a>", Pattern.DOTALL).matcher(hr.body);
+                            Matcher sm = Pattern.compile("class=[\"']result-snippet[\"'][^>]*>(.*?)</td>", Pattern.DOTALL).matcher(hr.body);
+                            List<String> snips = new ArrayList<>();
+                            while (sm.find()) snips.add(stripHtml(sm.group(1)));
+                            int idx = 0;
+                            while (lm.find() && res.length() < 8) {
+                                Matcher hm = Pattern.compile("href=[\"']([^\"']+)[\"']").matcher(lm.group(1));
+                                String u = hm.find() ? stripHtml(hm.group(1)) : "";
+                                u = unwrapUddg(u);
+                                String ttl = stripHtml(lm.group(2));
+                                String sn = idx < snips.size() ? snips.get(idx) : "";
+                                idx++;
+                                if (!ttl.isEmpty() && !u.isEmpty()) {
+                                    res.put(new JSONObject().put("title", ttl).put("url", u).put("snippet", sn).put("source", "DuckDuckGo"));
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                // 3. DuckDuckGo HTML fallback (attribute-order independent + snippets)
+                if (res.length() == 0) {
+                    try {
+                        HttpResp hr = httpCall("https://html.duckduckgo.com/html/?q=" + q, "GET", null, wh, 14000);
+                        if (!hr.body.toLowerCase().contains("anomaly")) {
+                            Matcher lm = Pattern.compile("<a\\b([^>]*class=[\"'][^\"']*result__a[^\"']*[\"'][^>]*)>(.*?)</a>", Pattern.DOTALL).matcher(hr.body);
+                            Matcher sm = Pattern.compile("class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</(?:a|div|span)>", Pattern.DOTALL).matcher(hr.body);
+                            List<String> snips = new ArrayList<>();
+                            while (sm.find()) snips.add(stripHtml(sm.group(1)));
+                            int idx = 0;
+                            while (lm.find() && res.length() < 8) {
+                                Matcher hm = Pattern.compile("href=[\"']([^\"']+)[\"']").matcher(lm.group(1));
+                                String u = hm.find() ? unwrapUddg(stripHtml(hm.group(1))) : "";
+                                String ttl = stripHtml(lm.group(2));
+                                String sn = idx < snips.size() ? snips.get(idx) : "";
+                                idx++;
+                                if (!ttl.isEmpty() && !u.isEmpty()) {
+                                    res.put(new JSONObject().put("url", u).put("title", ttl).put("snippet", sn).put("source", "DuckDuckGo"));
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                // 4. DuckDuckGo Instant Answer JSON
+                if (res.length() == 0) {
+                    try {
+                        HttpResp hr = httpCall("https://api.duckduckgo.com/?q=" + q + "&format=json&no_html=1&skip_disambig=1", "GET", null, null, 12000);
+                        JSONObject d = new JSONObject(hr.body);
+                        if (!d.optString("AbstractText", "").isEmpty()) {
+                            res.put(new JSONObject().put("title", d.optString("Heading", rawQuery)).put("url", d.optString("AbstractURL")).put("snippet", d.optString("AbstractText")).put("source", "DDG Instant"));
+                        }
+                        JSONArray rel = d.optJSONArray("RelatedTopics");
+                        if (rel != null) {
+                            for (int i = 0; i < Math.min(rel.length(), 6); i++) {
+                                JSONObject t = rel.optJSONObject(i);
+                                if (t != null && !t.optString("Text", "").isEmpty()) {
+                                    res.put(new JSONObject().put("title", t.optString("Text").substring(0, Math.min(72, t.optString("Text").length()))).put("url", t.optString("FirstURL")).put("snippet", t.optString("Text")).put("source", "DDG"));
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                // 5. Wikipedia REST fallback
+                if (res.length() == 0) {
+                    try {
+                        HttpResp hr = httpCall("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + q + "&utf8=&format=json", "GET", null, null, 12000);
+                        JSONArray items = new JSONObject(hr.body).getJSONObject("query").optJSONArray("search");
+                        if (items != null) {
+                            for (int i = 0; i < Math.min(items.length(), 6); i++) {
+                                JSONObject it = items.getJSONObject(i);
+                                String title = it.optString("title", "");
+                                String snip = stripHtml(it.optString("snippet", ""));
+                                res.put(new JSONObject().put("title", title).put("url", "https://en.wikipedia.org/wiki/" + URLEncoder.encode(title.replace(" ", "_"), "UTF-8")).put("snippet", snip).put("source", "Wikipedia"));
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                // 6. Real Android Chromium WebView fallback if all plain-HTTP scrapers were filtered
+                if (res.length() == 0 && browserBridge != null) {
+                    try {
+                        String bSnap = browserBridge.runBrowserAction("open", "https://www.bing.com/search?q=" + q, "", "", "");
+                        JSONObject bj = new JSONObject(bSnap);
+                        JSONArray els = bj.optJSONArray("interactive_elements");
+                        if (els != null) {
+                            for (int i = 0; i < els.length() && res.length() < 6; i++) {
+                                JSONObject e = els.getJSONObject(i);
+                                String href = e.optString("href", "");
+                                String lbl = e.optString("label", "");
+                                if (href.startsWith("http") && !href.contains("bing.com/") && lbl.length() > 8) {
+                                    res.put(new JSONObject().put("title", lbl).put("url", href).put("snippet", "").put("source", "WebView Search"));
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                return new JSONObject().put("ok", res.length() > 0).put("query", rawQuery).put("results", res).toString();
+            }
+            if ("browser_action".equals(name)) {
+                if (browserBridge != null) {
+                    return browserBridge.runBrowserAction(args.optString("op"), args.optString("url"), args.optString("ref"), args.optString("text"), args.optString("script"));
+                }
+                return "{\"ok\":false,\"error\":\"Open main JarvisOS window for interactive WebView browser\"}";
+            }
+            if ("platform_action".equals(name)) {
+                String plat = args.optString("platform", "github");
+                String tok = db.getMcpAuthToken(plat);
+                if (tok.isEmpty()) return "{\"ok\":false,\"error\":\"No " + plat + " token or OAuth signed in yet (open Settings -> MCP Servers)\"}";
+                String ep = args.optString("endpoint", "").replaceAll("^/+", "");
+                String base = "github".equals(plat) ? "https://api.github.com/" : "https://api.vercel.com/";
+                Map<String, String> h = new HashMap<>();
+                h.put("Authorization", "Bearer " + tok);
+                HttpResp hr = httpCall(base + ep, args.optString("method", "GET"), null, h, 20000);
+                return new JSONObject().put("ok", hr.code < 400).put("status", hr.code).put("body", hr.body.length() > 4000 ? hr.body.substring(0, 4000) : hr.body).toString();
+            }
+            if ("mcp_call".equals(name)) {
+                String sid = args.optString("server_id", "");
+                String method = args.optString("method", "tools/call");
+                String toolName = args.optString("tool_name", "");
+                JSONObject mArgs = args.optJSONObject("arguments");
+                return callMcpServer(sid, method, toolName, mArgs == null ? new JSONObject() : mArgs).toString();
+            }
+            if ("memory_and_notes".equals(name)) {
+                String op = args.optString("op");
+                if ("save_memory".equals(op)) { db.saveMemory(args.optString("title", "Memory"), args.optString("content", ""), "global", "always"); return "{\"ok\":true}"; }
+                if ("search_memories".equals(op)) return new JSONObject().put("ok", true).put("memories", db.searchMemories(args.optString("content", args.optString("title", "")), 40)).toString();
+                if ("delete_memory".equals(op)) return new JSONObject().put("ok", true).put("memories", db.deleteMemory(args.optString("title", args.optString("content", "")))).toString();
+                if ("list_memories".equals(op)) return new JSONObject().put("ok", true).put("memories", db.listMemories()).toString();
+                if ("save_skill".equals(op)) { db.saveSkill(args.optString("title", "Skill"), "Learned Skill", args.optString("content", "")); return "{\"ok\":true}"; }
+                if ("save_note".equals(op)) { db.saveNote(args.optString("title", "Note"), args.optString("content", "")); return "{\"ok\":true}"; }
+                if ("list_notes".equals(op)) return new JSONObject().put("ok", true).put("notes", db.listNotes()).toString();
+            }
+            if ("accessibility_action".equals(name)) {
+                JarvisOSAccessibilityService svc = JarvisOSAccessibilityService.instance;
+                if (svc == null) return "{\"ok\":false,\"error\":\"Accessibility Service not enabled in Android Settings\"}";
+                boolean shield = "1".equals(db.getSetting("banking_shield", "1"));
+                String op = args.optString("op");
+                if ("dump".equals(op)) return svc.dumpScreenSummary(shield);
+                if ("click".equals(op)) return "{\"ok\":" + svc.clickText(args.optString("text"), shield) + "}";
+                if ("type".equals(op)) return "{\"ok\":" + svc.typeFocused(args.optString("text")) + "}";
+                if ("back".equals(op)) return "{\"ok\":" + svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) + "}";
+                if ("home".equals(op)) return "{\"ok\":" + svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) + "}";
+            }
+            return "{\"ok\":false,\"error\":\"Unknown tool: " + name + "\"}";
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+
+    public boolean isAllFilesGranted() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            return ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private boolean isSdcardPath(String rawPath) {
+        if (rawPath == null) return false;
+        String p = rawPath.trim();
+        return p.startsWith("/sdcard") || p.startsWith("/storage/emulated");
+    }
+
+    private String cleanXmlTag(String xml, String tag) {
+        Matcher m = Pattern.compile("<" + tag + "[^>]*>(.*?)</" + tag + ">", Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
+        if (!m.find()) return "";
+        String inner = m.group(1).replace("<![CDATA[", "").replace("]]>", "");
+        return stripHtml(inner);
+    }
+
+    private String stripHtml(String s) {
+        if (s == null) return "";
+        String plain = Html.fromHtml(s, Html.FROM_HTML_MODE_LEGACY).toString();
+        return plain.replaceAll("\\s+", " ").trim();
+    }
+
+    private String unwrapUddg(String u) {
+        if (u == null) return "";
+        try {
+            Matcher uddg = Pattern.compile("uddg=([^&]+)").matcher(u);
+            if (uddg.find()) return java.net.URLDecoder.decode(uddg.group(1), "UTF-8");
+        } catch (Exception ignored) {}
+        return u.startsWith("//") ? ("https:" + u) : u;
+    }
+
+    private File resolveDefaultCwd() {
+        String saved = db.getSetting("terminal_cwd", "").trim();
+        if (!saved.isEmpty()) {
+            File sf = new File(saved);
+            if (sf.isDirectory() && sf.canWrite()) return sf;
+        }
+        if (isAllFilesGranted()) {
+            File ext = Environment.getExternalStorageDirectory();
+            if (ext != null && ext.isDirectory() && ext.canRead()) return ext;
+        }
+        File appProj = new File(ctx.getFilesDir(), "projects");
+        if (!appProj.exists()) appProj.mkdirs();
+        return appProj;
+    }
+
+    private File resolveFile(String p) {
+        if (p == null || p.trim().isEmpty() || "~".equals(p.trim())) return resolveDefaultCwd();
+        String s = p.trim();
+        if (s.startsWith("~/")) return new File(resolveDefaultCwd(), s.substring(2));
+        if (s.startsWith("/")) return new File(s);
+        return new File(resolveDefaultCwd(), s);
+    }
+
+    private void grepWalk(File dir, Pattern rx, JSONArray out, int limit) {
+        if (out.length() >= limit) return;
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (out.length() >= limit) return;
+            String n = f.getName();
+            if (f.isDirectory()) {
+                if (".git".equals(n) || "node_modules".equals(n) || "build".equals(n) || "__pycache__".equals(n)) continue;
+                grepWalk(f, rx, out, limit);
+            } else if (f.isFile() && f.length() < 600_000) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                    String line;
+                    int ln = 0;
+                    while ((line = br.readLine()) != null && out.length() < limit) {
+                        ln++;
+                        if (rx.matcher(line).find()) {
+                            String trimmed = line.trim();
+                            if (trimmed.length() > 160) trimmed = trimmed.substring(0, 160);
+                            out.put(f.getAbsolutePath() + ":" + ln + ": " + trimmed);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private File getNativeLibDir() {
+        String nld = ctx.getApplicationInfo().nativeLibraryDir;
+        return (nld != null && !nld.isEmpty()) ? new File(nld) : new File("/system/bin");
+    }
+
+    public boolean hasBuiltInBusyBox() {
+        File nld = getNativeLibDir();
+        return new File(nld, "libjarvis_sh.so").isFile() && new File(nld, "libbusybox.so").isFile();
+    }
+
+    public boolean isPackageInstalled(String pkg) {
+        try {
+            ctx.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Generates Built-in Linux profile (`$FILES/usr/etc/jarvis_profile.sh`) exposing
+     * 100+ BusyBox applets as native ash functions (no symlinks required on Android 16).
+     */
+    public File ensureBuiltInEnv() {
+        File usrEtc = new File(ctx.getFilesDir(), "usr/etc");
+        File usrHome = new File(ctx.getFilesDir(), "home");
+        File tmpDir = new File(ctx.getCacheDir(), "tmp");
+        if (!usrEtc.exists()) usrEtc.mkdirs();
+        if (!usrHome.exists()) usrHome.mkdirs();
+        if (!tmpDir.exists()) tmpDir.mkdirs();
+
+        File profile = new File(usrEtc, "jarvis_profile.sh");
+        File nld = getNativeLibDir();
+        File shWrap = new File(nld, "libjarvis_sh.so");
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("export PREFIX=").append(quoteSh(new File(ctx.getFilesDir(), "usr").getAbsolutePath())).append("\n");
+            sb.append("export JARVIS_LIB_DIR=").append(quoteSh(nld.getAbsolutePath())).append("\n");
+            sb.append("export JARVIS_SH=").append(quoteSh(shWrap.getAbsolutePath())).append("\n");
+            sb.append("export LD_LIBRARY_PATH=").append(quoteSh(nld.getAbsolutePath())).append(":\"${LD_LIBRARY_PATH:-}\"\n");
+            sb.append("export TMPDIR=").append(quoteSh(tmpDir.getAbsolutePath())).append("\n");
+            sb.append("export PATH=").append(quoteSh(nld.getAbsolutePath())).append(":\"${PATH:-/system/bin:/system/xbin}\"\n");
+            sb.append("export TERM=xterm-256color\n");
+            sb.append("export PS1='\\w $ '\n");
+            if (hasBuiltInBusyBox()) {
+                String applets = "busybox awk tar unzip wget grep egrep fgrep sed find vi less more nc httpd top ps pstree pkill pgrep killall df du free uptime head tail wc sort uniq cut tr paste diff patch cmp comm xxd hexdump sha1sum sha256sum sha512sum md5sum base64 uuencode uudecode gzip gunzip zcat bzip2 bunzip2 bzcat xzcat unxz lzcat unlzma cpio chmod chown chgrp tac rev tee xargs seq timeout watch date cal env printenv uname id whoami hostname ifconfig ip ipaddr iplink iproute netstat ping ping6 traceroute nslookup clear reset tree which strings stat readlink realpath dirname basename mktemp dos2unix unix2dos shuf split fold expand unexpand nl od dc bc nproc nohup setsid stty tty yes ls mkdir rmdir cp mv rm ln touch cat";
+                sb.append("for __a in ").append(applets).append("; do\n")
+                  .append("  eval \"$__a(){ \\\"$JARVIS_SH\\\" --applet $__a \\\"\\$@\\\"; }\"\n")
+                  .append("done\n")
+                  .append("unset __a\n");
+            }
+            try (FileOutputStream fos = new FileOutputStream(profile)) {
+                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
+        return profile;
+    }
+
+    private static String quoteSh(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    public String getBuiltInShellBinary() {
+        File nld = getNativeLibDir();
+        File shWrap = new File(nld, "libjarvis_sh.so");
+        if (shWrap.isFile()) return shWrap.getAbsolutePath();
+        String b = findBin("bash");
+        return !b.isEmpty() ? b : "/system/bin/sh";
+    }
+
+    public String[] buildPtyEnvArray(File workDir) {
+        File profile = ensureBuiltInEnv();
+        Map<String, String> env = new HashMap<>(System.getenv());
+        configureShellEnv(env, new File(ctx.getCacheDir(), "tmp"), profile);
+        env.put("PWD", workDir.getAbsolutePath());
+        String[] arr = new String[env.size()];
+        int i = 0;
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            arr[i++] = e.getKey() + "=" + e.getValue();
+        }
+        return arr;
+    }
+
+    private void configureShellEnv(Map<String, String> env, File tmpDir, File profile) {
+        File nld = getNativeLibDir();
+        env.put("PATH", buildSmartPath(env));
+        env.put("LD_LIBRARY_PATH", nld.getAbsolutePath() + (env.containsKey("LD_LIBRARY_PATH") ? ":" + env.get("LD_LIBRARY_PATH") : ""));
+        env.put("JARVIS_LIB_DIR", nld.getAbsolutePath());
+        env.put("JARVIS_SH", new File(nld, "libjarvis_sh.so").getAbsolutePath());
+        env.put("ENV", profile.getAbsolutePath());
+        env.put("TMPDIR", tmpDir.getAbsolutePath());
+        env.put("HOME", new File(ctx.getFilesDir(), "home").getAbsolutePath());
+        env.put("TERM", "xterm-256color");
+        env.put("LANG", "C.UTF-8");
+    }
+
+    private String readPublishedBridgeUrl() {
+        try {
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            File f = new File(dl, ".jarvis-bridge-url");
+            if (f.isFile() && f.length() < 200) {
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    byte[] b = new byte[(int) f.length()];
+                    int n = fis.read(b);
+                    if (n > 0) {
+                        String u = new String(b, 0, n, StandardCharsets.UTF_8).trim().replaceAll("/+$", "");
+                        if (u.startsWith("http")) return u;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    public List<String> listLiveBridgeUrls() {
+        long now = System.currentTimeMillis();
+        if (now - cachedLiveBridgesAt < 10_000L && !cachedLiveBridges.isEmpty()) {
+            return new ArrayList<>(cachedLiveBridges);
+        }
+        List<String> urls = new ArrayList<>();
+        String pub = readPublishedBridgeUrl();
+        if (!pub.isEmpty()) urls.add(pub);
+        String cfg = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
+        if (!cfg.isEmpty()) urls.add(cfg);
+        for (int p = 18765; p <= 18769; p++) urls.add("http://127.0.0.1:" + p);
+        String pc = db.getSetting("pc_bridge_url", "").trim().replaceAll("/+$", "");
+        if (!pc.isEmpty()) urls.add(pc);
+
+        List<String> unique = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String b : urls) {
+            if (!b.isEmpty() && b.startsWith("http") && seen.add(b)) unique.add(b);
+        }
+        List<Future<String>> futs = new ArrayList<>(unique.size());
+        for (final String b : unique) {
+            futs.add(fastPool.submit(() -> {
+                HttpURLConnection c = null;
+                try {
+                    c = (HttpURLConnection) new URL(b + "/api/health").openConnection();
+                    c.setConnectTimeout(220);
+                    c.setReadTimeout(300);
+                    int rc = c.getResponseCode();
+                    if (rc == 200) {
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                            StringBuilder sb = new StringBuilder();
+                            String l;
+                            while ((l = br.readLine()) != null && sb.length() < 512) sb.append(l);
+                            if (sb.toString().toLowerCase().contains("jarvis")) return b;
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+                }
+                return "";
+            }));
+        }
+        List<String> live = new ArrayList<>();
+        for (Future<String> f : futs) {
+            try {
+                String res = f.get(450, TimeUnit.MILLISECONDS);
+                if (res != null && !res.isEmpty()) live.add(res);
+            } catch (Exception ignored) {}
+        }
+        if (!live.isEmpty()) {
+            cachedLiveBridges = Collections.unmodifiableList(live);
+            cachedLiveBridgesAt = System.currentTimeMillis();
+        }
+        return live;
+    }
+
+    public String getActiveBridgeBaseUrl() {
+        String cfg = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
+        List<String> live = listLiveBridgeUrls();
+        if (live.isEmpty()) return "";
+        String chosen = live.get(0);
+        if (chosen.startsWith("http://127.0.0.1:") && !chosen.equals(cfg)) {
+            db.setSetting("termux_bridge_url", chosen);
+        }
+        return chosen;
+    }
+
+    public String getActiveAgyBridgeUrl() {
+        long now = System.currentTimeMillis();
+        if (!cachedActiveAgyUrl.isEmpty() && now - cachedActiveAgyAt < 12_000L) {
+            return cachedActiveAgyUrl;
+        }
+        List<String> live = listLiveBridgeUrls();
+        if (live.isEmpty()) return "";
+        String fallback = "";
+        for (String b : live) {
+            try {
+                JSONObject h = bridgeGetAt(b, "/api/health", 450);
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version"))) {
+                    if (ensureOldTermuxBridgeUpgraded(b)) {
+                        try { Thread.sleep(900); } catch (Exception ignored) {}
+                    }
+                }
+                JSONObject st = bridgeGetAt(b, "/api/agy/status", 900);
+                String err = st.optString("error", "");
+                if (err.startsWith("Unknown GET")) {
+                    ensureOldTermuxBridgeUpgraded(b);
+                    continue;
+                }
+                if (st.optBoolean("installed", false) || st.optBoolean("connected", false)) {
+                    cachedActiveAgyUrl = b;
+                    cachedActiveAgyAt = System.currentTimeMillis();
+                    return b;
+                }
+                if (fallback.isEmpty()) fallback = b;
+            } catch (Exception ignored) {}
+        }
+        String out = !fallback.isEmpty() ? fallback : live.get(0);
+        if (!out.isEmpty()) {
+            cachedActiveAgyUrl = out;
+            cachedActiveAgyAt = System.currentTimeMillis();
+        }
+        return out;
+    }
+
+    public void stageBridgeAssetToDownloads() {
+        try {
+            if (!isAllFilesGranted()) return;
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dl == null || (!dl.exists() && !dl.mkdirs())) return;
+            String src = readAssetUtf8("bridge/jarvis_bridge.py");
+            if (src.isEmpty()) return;
+            File out = new File(dl, ".jarvis-bridge-latest.py");
+            if (out.isFile() && out.length() == src.getBytes(StandardCharsets.UTF_8).length) return;
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(src.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private String readAssetUtf8(String assetPath) {
+        try (InputStream is = ctx.getAssets().open(assetPath)) {
+            byte[] buf = new byte[128 * 1024];
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
+            return baos.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public boolean ensureOldTermuxBridgeUpgraded(String bridgeUrl) {
+        long now = System.currentTimeMillis();
+        if (now - lastBridgeUpgradeMs < 35_000L) return false;
+        lastBridgeUpgradeMs = now;
+        invalidateBridgeCaches();
+        try {
+            String bridgeSrc = readAssetUtf8("bridge/jarvis_bridge.py");
+            if (bridgeSrc.isEmpty()) return false;
+            int port = 18765;
+            try {
+                int p = new URL(bridgeUrl).getPort();
+                if (p > 0) port = p;
+            } catch (Exception ignored) {}
+            JSONObject wr = bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
+                    .put("tool", "write_file")
+                    .put("args", new JSONObject().put("path", "~/.jarvis-bridge/bridge.py").put("content", bridgeSrc)), 6000);
+            if (!wr.optBoolean("ok", false)) return false;
+            String restartCmd = "mkdir -p ~/.jarvis-bridge ~/.termux/boot && "
+                    + "chmod +x ~/.jarvis-bridge/bridge.py && "
+                    + "(pkill -f '.jarvis-bridge/bridge.py' 2>/dev/null || true); sleep 0.3; "
+                    + "setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port " + port + " </dev/null >~/.jarvis-bridge/bridge.log 2>&1 &";
+            bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
+                    .put("tool", "run_command")
+                    .put("args", new JSONObject().put("command", restartCmd).put("timeout_sec", 6)), 3500);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public void trySilentWakeTermuxBridge() {
+        if (!isPackageInstalled("com.termux")) return;
+        long now = System.currentTimeMillis();
+        if (now - lastTermuxWakeMs < 5000L) return;
+        lastTermuxWakeMs = now;
+        invalidateBridgeCaches();
+        stageBridgeAssetToDownloads();
+        String wakeScript = "mkdir -p ~/.jarvis-bridge ~/.termux ~/.termux/boot && "
+                + "[ -s /sdcard/Download/.jarvis-bridge-latest.py ] && cp -f /sdcard/Download/.jarvis-bridge-latest.py ~/.jarvis-bridge/bridge.py || true; "
+                + "if ! (curl -fsS http://127.0.0.1:18765/api/health 2>/dev/null | grep -qi jarvis); then "
+                + "  if [ -x ~/.jarvis-bridge/start.sh ]; then setsid bash ~/.jarvis-bridge/start.sh </dev/null >/dev/null 2>&1 & "
+                + "  elif [ -s ~/.jarvis-bridge/bridge.py ]; then setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port 18765 </dev/null >~/.jarvis-bridge/bridge.log 2>&1 & "
+                + "  fi; "
+                + "fi";
+        try {
+            Intent ti = new Intent("com.termux.RUN_COMMAND");
+            ti.setClassName("com.termux", "com.termux.app.RunCommandService");
+            ti.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
+            ti.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{"-lc", wakeScript});
+            ti.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home");
+            ti.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(ti);
+            else ctx.startService(ti);
+        } catch (Exception e1) {
+            try {
+                Intent ti2 = new Intent("com.termux.RUN_COMMAND");
+                ti2.setClassName("com.termux", "com.termux.app.RunCommandService");
+                ti2.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
+                ti2.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{"-lc", wakeScript});
+                ti2.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+                ctx.startService(ti2);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public String findBin(String name, String... extraPaths) {
+        for (String p : extraPaths) {
+            File f = new File(p);
+            if (f.isFile() && f.canExecute()) return f.getAbsolutePath();
+        }
+        String nld = getNativeLibDir().getAbsolutePath();
+        String[] dirs = {
+                nld,
+                "/data/data/com.termux/files/usr/bin",
+                "/data/user/0/ai.antigem/files/usr/bin",
+                "/sbin",
+                "/system/bin",
+                "/system/xbin",
+                "/vendor/bin",
+                "/apex/com.android.runtime/bin"
+        };
+        for (String d : dirs) {
+            File f = new File(d, name);
+            if (f.isFile() && f.canExecute()) return f.getAbsolutePath();
+        }
+        return "";
+    }
+
+    private String buildSmartPath(Map<String, String> env) {
+        String nld = getNativeLibDir().getAbsolutePath();
+        List<String> segs = Arrays.asList(
+                nld,
+                "/data/data/com.termux/files/usr/bin",
+                "/data/user/0/ai.antigem/files/usr/bin",
+                "/sbin",
+                "/system/bin",
+                "/system/xbin",
+                "/vendor/bin",
+                "/apex/com.android.runtime/bin"
+        );
+        StringBuilder sb = new StringBuilder();
+        for (String s : segs) {
+            if (new File(s).isDirectory()) sb.append(s).append(':');
+        }
+        String cur = env.get("PATH");
+        if (cur != null && !cur.isEmpty()) sb.append(cur);
+        else sb.append("/system/bin:/system/xbin");
+        return sb.toString();
+    }
+
+    public String probeCapabilitiesJson() {
+        try {
+            ensureBuiltInEnv();
+            boolean builtInBb = hasBuiltInBusyBox();
+            JSONObject caps = new JSONObject();
+            caps.put("cwd", resolveDefaultCwd().getAbsolutePath());
+            caps.put("all_files_granted", isAllFilesGranted());
+            caps.put("permission_mode", db.getSetting("command_permission_mode", "auto_run"));
+            caps.put("runner", db.getSetting("terminal_runner", "auto"));
+            caps.put("bridge_url", db.getSetting("termux_bridge_url", "http://127.0.0.1:18765"));
+            caps.put("pty_native", JarvisPty.isNativeLoaded());
+            caps.put("ash", builtInBb);
+            caps.put("bash", !findBin("bash").isEmpty());
+            caps.put("python3", !findBin("python3").isEmpty());
+            caps.put("node", !findBin("node").isEmpty());
+            caps.put("git", !findBin("git").isEmpty());
+            caps.put("curl", !findBin("curl").isEmpty());
+            caps.put("busybox", builtInBb || !findBin("busybox").isEmpty());
+            caps.put("awk", builtInBb);
+            caps.put("tar", builtInBb);
+            caps.put("wget", builtInBb);
+            caps.put("rish", !findBin("rish").isEmpty());
+            caps.put("su", !findBin("su").isEmpty());
+            caps.put("termux_installed", isPackageInstalled("com.termux"));
+            caps.put("antigem_installed", isPackageInstalled("ai.antigem"));
+            caps.put("shizuku_installed", isPackageInstalled("moe.shizuku.privileged.api") || !findBin("rish").isEmpty());
+            caps.put("agy_bin", "");
+            caps.put("agy_version", "");
+            caps.put("bridge_env", "");
+            boolean bridgeLive = false;
+            List<String> liveList = listLiveBridgeUrls();
+            if (!liveList.isEmpty()) {
+                bridgeLive = true;
+                String primaryB = liveList.get(0);
+                caps.put("bridge_url", primaryB);
+                for (String activeB : liveList) {
+                    try {
+                        HttpResp hHr = httpCall(activeB + "/api/health", "GET", null, null, 1200);
+                        if (hHr.code == 200) {
+                            JSONObject hj = new JSONObject(hHr.body);
+                            String envStr = hj.optString("env", "bridge");
+                            String bVer = hj.optString("bridge_version", "");
+                            if (!bVer.isEmpty()) caps.put("bridge_version", bVer);
+                            if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
+                                caps.put("bridge_env", envStr);
+                            }
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.6.0".equals(bVer)) {
+                                final String upgradeTarget = activeB;
+                                new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    try {
+                        HttpResp cliHr = httpCall(activeB + "/api/cli/status", "GET", null, null, 1500);
+                        if (cliHr.code == 200) {
+                            JSONObject cj = new JSONObject(cliHr.body);
+                            if (caps.optString("agy_bin", "").isEmpty() && !cj.optString("agy_bin", "").isEmpty()) {
+                                caps.put("agy_bin", cj.optString("agy_bin", ""));
+                            }
+                            if (caps.optString("agy_version", "").isEmpty() && !cj.optString("agy_version", "").isEmpty()) {
+                                caps.put("agy_version", cj.optString("agy_version", ""));
+                            }
+                            JSONObject bs = cj.optJSONObject("bins");
+                            if (bs != null) {
+                                if (bs.optBoolean("python3")) caps.put("python3", true);
+                                if (bs.optBoolean("git")) caps.put("git", true);
+                                if (bs.optBoolean("node")) caps.put("node", true);
+                                if (bs.optBoolean("bash")) caps.put("bash", true);
+                                if (bs.optBoolean("curl")) caps.put("curl", true);
+                                if (bs.optBoolean("aider")) caps.put("aider", true);
+                                if (bs.optBoolean("opencode")) caps.put("opencode", true);
+                                if (bs.optBoolean("claude")) caps.put("claude", true);
+                                if (bs.optBoolean("codex")) caps.put("codex", true);
+                                if (bs.optBoolean("gemini")) caps.put("gemini", true);
+                                if (bs.optBoolean("agy")) caps.put("agy", true);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            caps.put("bridge_live", bridgeLive);
+            caps.put("bg_tasks", tasks.size());
+            return caps.toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    public String runTerminalDirectJson(String cmd, String cwd, boolean background) {
+        try {
+            return executeShellCommand(cmd, cwd == null ? "" : cwd, 60, background, "");
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    private String executeShellCommand(String cmd, String reqCwd, int timeoutSec, boolean background, String runnerOverride) throws Exception {
+        String permMode = db.getSetting("command_permission_mode", "auto_run");
+        if ("restricted".equals(permMode)) {
+            return new JSONObject().put("ok", false).put("command", cmd).put("exit_code", 126)
+                    .put("error", "Shell blocked by Commands & Permissions (Restricted). Switch to Auto-run in Settings -> Antigravity.")
+                    .put("output", "Blocked: Commands & Permissions is set to Restricted.").toString();
+        }
+        String runnerMode = (runnerOverride != null && !runnerOverride.trim().isEmpty())
+                ? runnerOverride.trim().toLowerCase()
+                : db.getSetting("terminal_runner", "auto").trim().toLowerCase();
+
+        File workDir = resolveDefaultCwd();
+        if (reqCwd != null && !reqCwd.trim().isEmpty()) {
+            File req = resolveFile(reqCwd.trim());
+            if (req.isDirectory()) workDir = req;
+        }
+
+        if ("auto".equals(runnerMode) || "bridge".equals(runnerMode)) {
+            JSONObject bridgeArgs = new JSONObject().put("command", cmd)
+                    .put("cwd", reqCwd).put("timeout_sec", timeoutSec).put("background", background);
+            JSONObject j = tryBridgeTool("run_command", bridgeArgs, timeoutSec * 1000);
+            if (j != null) {
+                String newCwd = j.optString("cwd", "");
+                if (!newCwd.isEmpty()) db.setSetting("terminal_cwd", newCwd);
+                String combined = (j.optString("stdout", "") + (j.optString("stderr", "").isEmpty() ? "" : "\n" + j.optString("stderr", ""))).trim();
+                if (!j.has("output") && !combined.isEmpty()) j.put("output", combined);
+                if (!j.has("command")) j.put("command", cmd);
+                j.put("runner", "termux_bridge");
+                return j.toString();
+            }
+        }
+
+        File profile = ensureBuiltInEnv();
+        File nld = getNativeLibDir();
+        File shWrap = new File(nld, "libjarvis_sh.so");
+        String bashBin = findBin("bash");
+
+        List<String> argv = new ArrayList<>();
+        String usedRunner;
+        boolean usingBuiltInSh = false;
+        if ("shizuku".equals(runnerMode) && !findBin("rish").isEmpty()) {
+            argv.add(findBin("rish"));
+            argv.add("-c");
+            usedRunner = "rish (Shizuku)";
+        } else if ("root".equals(runnerMode) && !findBin("su").isEmpty()) {
+            argv.add(findBin("su"));
+            argv.add("-c");
+            usedRunner = "su (Root)";
+        } else if (!"builtin".equals(runnerMode) && !bashBin.isEmpty()) {
+            argv.add(bashBin);
+            argv.add("-c");
+            usedRunner = bashBin;
+        } else if (shWrap.isFile() && new File(nld, "libbusybox.so").isFile()) {
+            argv.add(shWrap.getAbsolutePath());
+            argv.add("-c");
+            usedRunner = "Built-in BusyBox ash";
+            usingBuiltInSh = true;
+        } else {
+            argv.add("/system/bin/sh");
+            argv.add("-c");
+            usedRunner = "/system/bin/sh";
+        }
+
+        File tmpDir = new File(ctx.getCacheDir(), "tmp");
+        if (!tmpDir.exists()) tmpDir.mkdirs();
+
+        String profilePrefix = usingBuiltInSh ? (". " + quoteSh(profile.getAbsolutePath()) + " >/dev/null 2>&1\n") : "";
+
+        if (background) {
+            argv.add(profilePrefix + cmd);
+            ProcessBuilder pb = new ProcessBuilder(argv).directory(workDir).redirectErrorStream(true);
+            configureShellEnv(pb.environment(), tmpDir, profile);
+            Process proc = pb.start();
+            ShellTask t = new ShellTask();
+            t.id = "task-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+            t.command = cmd;
+            t.cwd = workDir.getAbsolutePath();
+            t.proc = proc;
+            t.stdin = proc.getOutputStream();
+            tasks.put(t.id, t);
+            new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) {
+                        synchronized (t.logs) {
+                            t.logs.add(ln);
+                            if (t.logs.size() > 500) t.logs.remove(0);
+                        }
+                    }
+                    t.exitCode = proc.waitFor();
+                } catch (Exception ignored) {
+                } finally {
+                    t.done = true;
+                }
+            }).start();
+            return new JSONObject().put("ok", true).put("background", true).put("task_id", t.id)
+                    .put("command", cmd).put("cwd", t.cwd).put("runner", usedRunner)
+                    .put("output", "Started background task " + t.id).toString();
+        }
+
+        String marker = "__JARVIS_CWD__=";
+        String wrappedCmd = profilePrefix + cmd + "\n__J_RC=$?\nprintf '\\n" + marker + "%s\\n' \"$PWD\"\nexit $__J_RC";
+        argv.add(wrappedCmd);
+        ProcessBuilder pb = new ProcessBuilder(argv).directory(workDir).redirectErrorStream(true);
+        configureShellEnv(pb.environment(), tmpDir, profile);
+
+        Process p = pb.start();
+        activeShellProc = p;
+        StringBuilder rawOut = new StringBuilder();
+        Thread gobbler = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String l;
+                while ((l = br.readLine()) != null && rawOut.length() < 16000) rawOut.append(l).append('\n');
+            } catch (Exception ignored) {}
+        });
+        gobbler.start();
+
+        boolean finished;
+        try {
+            finished = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+        } finally {
+            if (activeShellProc == p) activeShellProc = null;
+        }
+        if (!finished) {
+            p.destroyForcibly();
+            gobbler.join(500);
+            return new JSONObject().put("ok", false).put("command", cmd).put("exit_code", -1).put("timed_out", true)
+                    .put("cwd", workDir.getAbsolutePath()).put("runner", usedRunner)
+                    .put("output", rawOut + (cancelled ? "\n[Stopped by user]" : ("\n[Timed out after " + timeoutSec + "s]"))).toString();
+        }
+        gobbler.join(1000);
+        int code = p.exitValue();
+        String newCwd = workDir.getAbsolutePath();
+        StringBuilder cleaned = new StringBuilder();
+        for (String ln : rawOut.toString().split("\n")) {
+            if (ln.startsWith(marker)) {
+                String candidate = ln.substring(marker.length()).trim();
+                if (!candidate.isEmpty() && new File(candidate).isDirectory()) {
+                    newCwd = candidate;
+                    db.setSetting("terminal_cwd", newCwd);
+                }
+            } else {
+                cleaned.append(ln).append('\n');
+            }
+        }
+        String outStr = cleaned.toString().trim();
+        return new JSONObject().put("ok", code == 0).put("command", cmd).put("exit_code", code)
+                .put("cwd", newCwd).put("runner", usedRunner).put("output", outStr).toString();
+    }
+
+    public String manageShellTask(String action, String taskId, String input) {
+        try {
+            if ("list".equals(action)) {
+                JSONArray arr = new JSONArray();
+                for (ShellTask t : tasks.values()) {
+                    arr.put(new JSONObject().put("id", t.id).put("command", t.command)
+                            .put("cwd", t.cwd).put("done", t.done).put("exit_code", t.exitCode));
+                }
+                return new JSONObject().put("ok", true).put("tasks", arr).toString();
+            }
+            ShellTask t = tasks.get(taskId);
+            if (t == null) return "{\"ok\":false,\"error\":\"Unknown task_id: " + taskId + "\"}";
+            if ("status".equals(action) || "logs".equals(action)) {
+                StringBuilder sb = new StringBuilder();
+                synchronized (t.logs) {
+                    int start = Math.max(0, t.logs.size() - 120);
+                    for (int i = start; i < t.logs.size(); i++) sb.append(t.logs.get(i)).append('\n');
+                }
+                return new JSONObject().put("ok", true).put("id", t.id).put("done", t.done)
+                        .put("exit_code", t.exitCode).put("output", sb.toString()).toString();
+            }
+            if ("kill".equals(action)) {
+                t.proc.destroyForcibly();
+                t.done = true;
+                return new JSONObject().put("ok", true).put("killed", t.id).toString();
+            }
+            if ("send_input".equals(action) && t.stdin != null) {
+                t.stdin.write((input + "\n").getBytes(StandardCharsets.UTF_8));
+                t.stdin.flush();
+                return "{\"ok\":true}";
+            }
+            return "{\"ok\":false,\"error\":\"Unsupported manage_task action\"}";
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public JSONObject callMcpServer(String sid, String method, String toolName, JSONObject arguments) {
+        try {
+            JSONObject srv = db.getMcpServer(sid);
+            if (srv == null) return new JSONObject().put("ok", false).put("error", "Unknown MCP server: " + sid);
+            if (!srv.optBoolean("enabled", true)) return new JSONObject().put("ok", false).put("error", "MCP server disabled: " + sid);
+            String tr = srv.optString("transport", "http");
+            if ("builtin".equals(tr)) {
+                return new JSONObject().put("ok", true).put("server", sid)
+                        .put("note", "Built-in MCP tools are directly available (run_command, browser_action, list_files, memory_and_notes).");
+            }
+            JSONObject params = "tools/call".equals(method)
+                    ? new JSONObject().put("name", toolName).put("arguments", arguments)
+                    : arguments;
+            if ("stdio".equals(tr)) {
+                String bridgeUrl = getActiveBridgeBaseUrl();
+                if (!bridgeUrl.isEmpty()) {
+                    JSONObject body = new JSONObject().put("tool", "mcp_call").put("args", new JSONObject()
+                            .put("server_id", sid).put("method", method).put("tool_name", toolName).put("arguments", arguments));
+                    HttpResp hr = httpCall(bridgeUrl + "/api/tools/run", "POST", body.toString(), null, 25000);
+                    return new JSONObject(hr.body);
+                }
+                return new JSONObject().put("ok", false).put("error", "Start Termux `jarvis-os serve` for stdio MCP servers");
+            }
+            String ep = srv.optString("command_or_url", "");
+            String tok = db.getMcpAuthToken(sid);
+            JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
+            Map<String, String> hdrs = new HashMap<>();
+            hdrs.put("Accept", "application/json, text/event-stream");
+            if (!tok.isEmpty()) hdrs.put("Authorization", "Bearer " + tok);
+            HttpResp hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
+            String bodyStr = hr.body == null ? "" : hr.body.trim();
+            if (bodyStr.startsWith("data:") || bodyStr.contains("\ndata:")) {
+                for (String ln : bodyStr.split("\n")) {
+                    if (ln.startsWith("data:")) {
+                        String chunk = ln.substring(5).trim();
+                        if (!chunk.isEmpty() && !"[DONE]".equals(chunk)) {
+                            bodyStr = chunk;
+                            break;
+                        }
+                    }
+                }
+            }
+            JSONObject parsed = bodyStr.startsWith("{") ? new JSONObject(bodyStr) : new JSONObject().put("raw", bodyStr);
+            if ("tools/list".equals(method) && parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
+                db.updateMcpToolsCount(sid, parsed.getJSONObject("result").getJSONArray("tools").length());
+            }
+            parsed.put("ok", hr.code < 400).put("status", hr.code).put("signed_in", !tok.isEmpty());
+            return parsed;
+        } catch (Exception e) {
+            try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return new JSONObject(); }
+        }
+    }
+
+    /**
+     * Clones or downloads a GitHub/Git repository into ~/.jarvis-tools/<repo>, inspects entry scripts/docs,
+     * runs optional setup command, and registers it cleanly as an on-demand Jarvis Skill.
+     */
+    public JSONObject installGitRepoTool(String repoUrl, String customName, String usageHint, String setupCmd) {
+        JSONObject out = new JSONObject();
+        try {
+            String rawUrl = repoUrl == null ? "" : repoUrl.trim();
+            if (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://")) {
+                return out.put("ok", false).put("error", "Valid http(s) Git URL required");
+            }
+            String cleanBase = rawUrl.replaceAll("/+$", "").replaceAll("\\.git$", "");
+            String rawRepoName = cleanBase.contains("/") ? cleanBase.substring(cleanBase.lastIndexOf('/') + 1) : "git-tool";
+            String repoName = rawRepoName.replaceAll("[^a-zA-Z0-9._-]", "_");
+            if (repoName.isEmpty()) repoName = "git-tool";
+            String skillName = (customName != null && !customName.trim().isEmpty()) ? customName.trim() : repoName;
+
+            String installDir;
+            String readmeSnippet = "";
+            String entryFiles = "";
+            String setupOutput = "";
+            boolean clonedViaBridge = false;
+
+            if (!getActiveBridgeBaseUrl().isEmpty()) {
+                String toolsParent = "~/.jarvis-tools";
+                String cloneCmd = "mkdir -p " + toolsParent + " && if [ -d " + toolsParent + "/" + repoName + "/.git ]; then git -C "
+                        + toolsParent + "/" + repoName + " pull --ff-only; else git clone --depth 1 "
+                        + quoteSh(rawUrl) + " " + toolsParent + "/" + repoName + "; fi && cd " + toolsParent + "/" + repoName
+                        + (setupCmd != null && !setupCmd.trim().isEmpty() ? (" && " + setupCmd.trim()) : "")
+                        + " && ls -la";
+                JSONObject br = tryBridgeTool("run_command", new JSONObject().put("command", cloneCmd).put("timeout_sec", 300), 300_000);
+                if (br != null && br.optBoolean("ok", false)) {
+                    clonedViaBridge = true;
+                    installDir = br.optString("cwd", "~/.jarvis-tools/" + repoName);
+                    setupOutput = br.optString("output", "");
+                    entryFiles = setupOutput.length() > 600 ? setupOutput.substring(0, 600) : setupOutput;
+                } else {
+                    installDir = new File(new File(ctx.getFilesDir(), "home/.jarvis-tools"), repoName).getAbsolutePath();
+                }
+            } else {
+                installDir = new File(new File(ctx.getFilesDir(), "home/.jarvis-tools"), repoName).getAbsolutePath();
+            }
+
+            if (!clonedViaBridge) {
+                File destRoot = new File(installDir);
+                if (!destRoot.exists()) destRoot.mkdirs();
+                String dlUrl = cleanBase + "/archive/refs/heads/main.zip";
+                byte[] zipBytes = downloadBytesWithFallback(dlUrl, cleanBase + "/archive/refs/heads/master.zip");
+                if (zipBytes == null || zipBytes.length == 0) {
+                    return out.put("ok", false).put("error", "Could not download repo archive (" + rawUrl + "). Connect Termux for full `git clone`.");
+                }
+                String canonicalRoot = destRoot.getCanonicalPath() + File.separator;
+                List<String> topEntries = new ArrayList<>();
+                try (ZipInputStream zis = new ZipInputStream(new java.io.ByteArrayInputStream(zipBytes))) {
+                    ZipEntry ze;
+                    while ((ze = zis.getNextEntry()) != null) {
+                        String nm = ze.getName();
+                        int slash = nm.indexOf('/');
+                        String rel = (slash >= 0 && slash + 1 < nm.length()) ? nm.substring(slash + 1) : "";
+                        if (rel.isEmpty()) continue;
+                        File target = new File(destRoot, rel);
+                        String canonicalTarget = target.getCanonicalPath();
+                        if (!canonicalTarget.startsWith(canonicalRoot)) continue;
+                        if (ze.isDirectory()) {
+                            target.mkdirs();
+                        } else {
+                            if (target.getParentFile() != null) target.getParentFile().mkdirs();
+                            try (FileOutputStream fos = new FileOutputStream(target)) {
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = zis.read(buf)) > 0) fos.write(buf, 0, n);
+                            }
+                            if (!rel.contains("/") && topEntries.size() < 18) topEntries.add(rel);
+                            if (readmeSnippet.isEmpty() && ("README.md".equalsIgnoreCase(rel) || "SKILL.md".equalsIgnoreCase(rel))) {
+                                byte[] rb = new byte[(int) Math.min(target.length(), 900)];
+                                try (FileInputStream fis = new FileInputStream(target)) {
+                                    int rn = fis.read(rb);
+                                    if (rn > 0) readmeSnippet = new String(rb, 0, rn, StandardCharsets.UTF_8).replaceAll("\\s+", " ").trim();
+                                }
+                            }
+                        }
+                    }
+                }
+                entryFiles = String.join(", ", topEntries);
+            }
+
+            StringBuilder instr = new StringBuilder();
+            instr.append("On-demand Git tool installed from ").append(rawUrl).append(" at ").append(installDir).append(". ");
+            if (usageHint != null && !usageHint.trim().isEmpty()) {
+                instr.append("Purpose: ").append(usageHint.trim()).append(". ");
+            }
+            instr.append("Use ONLY when user asks for '").append(skillName).append("' or this capability. ");
+            if (!entryFiles.isEmpty()) instr.append("Files: ").append(entryFiles).append(". ");
+            if (!readmeSnippet.isEmpty()) instr.append("Docs: ").append(readmeSnippet);
+            db.saveSkill(skillName, "Git Tool: " + rawUrl, instr.toString());
+            db.saveMemory("Installed Git Tool: " + skillName, instr.toString(), "global", "always");
+
+            return out.put("ok", true)
+                    .put("skill_name", skillName)
+                    .put("repo_url", rawUrl)
+                    .put("install_dir", installDir)
+                    .put("via", clonedViaBridge ? "termux_git" : "zip_archive")
+                    .put("entries", entryFiles)
+                    .put("setup_output", setupOutput.length() > 800 ? setupOutput.substring(0, 800) : setupOutput);
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    private JSONObject bridgePostAt(String baseUrl, String path, JSONObject body, int timeoutMs) throws Exception {
+        String base = (baseUrl == null || baseUrl.trim().isEmpty())
+                ? db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "")
+                : baseUrl.trim().replaceAll("/+$", "");
+        URL url = new URL(base + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(2500);
+        conn.setReadTimeout(timeoutMs);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        conn.setRequestProperty("Accept", "application/json");
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write((body != null ? body.toString() : "{}").getBytes(StandardCharsets.UTF_8));
+        }
+        int code = conn.getResponseCode();
+        InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        StringBuilder sb = new StringBuilder();
+        if (is != null) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String l;
+                while ((l = br.readLine()) != null) sb.append(l);
+            }
+        }
+        String raw = sb.toString().trim();
+        return raw.isEmpty() ? new JSONObject().put("ok", code < 400) : new JSONObject(raw);
+    }
+
+    private JSONObject bridgePostJson(String path, JSONObject body, int timeoutMs) throws Exception {
+        return bridgePostAt(getActiveAgyBridgeUrl(), path, body, timeoutMs);
+    }
+
+    public JSONObject bridgeGetAt(String baseUrl, String path, int timeoutMs) throws Exception {
+        String base = (baseUrl == null || baseUrl.trim().isEmpty())
+                ? db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "")
+                : baseUrl.trim().replaceAll("/+$", "");
+        URL url = new URL(base + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(2000);
+        conn.setReadTimeout(timeoutMs);
+        conn.setRequestProperty("Accept", "application/json");
+        int code = conn.getResponseCode();
+        InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        StringBuilder sb = new StringBuilder();
+        if (is != null) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String l;
+                while ((l = br.readLine()) != null) sb.append(l);
+            }
+        }
+        String raw = sb.toString().trim();
+        return raw.isEmpty() ? new JSONObject().put("ok", code < 400) : new JSONObject(raw);
+    }
+
+    public JSONObject bridgeGetJson(String path, int timeoutMs) throws Exception {
+        return bridgeGetAt(getActiveAgyBridgeUrl(), path, timeoutMs);
+    }
+
+    public String getAgyStatusJson(boolean forceRefresh) {
+        try {
+            String activeB = getActiveAgyBridgeUrl();
+            if (activeB.isEmpty()) {
+                return new JSONObject().put("ok", false).put("installed", false).put("connected", false)
+                        .put("error", "Termux / AntiGem Bridge offline on port 18765-18769. Tap Start Antigravity or Connect Termux to auto-start silently.").toString();
+            }
+            JSONObject st = bridgeGetAt(activeB, "/api/agy/status" + (forceRefresh ? "?refresh=1" : ""), forceRefresh ? 12000 : 8000);
+            if (st.optString("error", "").startsWith("Unknown GET")) {
+                if (ensureOldTermuxBridgeUpgraded(activeB)) {
+                    Thread.sleep(1300);
+                    activeB = getActiveAgyBridgeUrl();
+                    st = bridgeGetAt(activeB, "/api/agy/status" + (forceRefresh ? "?refresh=1" : ""), forceRefresh ? 12000 : 8000);
+                }
+            }
+            return st.toString();
+        } catch (Exception e) {
+            try {
+                return new JSONObject().put("ok", false).put("installed", false).put("connected", false)
+                        .put("error", String.valueOf(e.getMessage())).toString();
+            } catch (Exception ignored) { return "{\"ok\":false,\"connected\":false}"; }
+        }
+    }
+
+    public String startAgyBrowserLoginJson(boolean addAccount) {
+        try {
+            return bridgePostJson("/api/agy/login", new JSONObject().put("add", addAccount).put("add_account", addAccount), 16000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public String getAgyLoginStatusJson() {
+        try {
+            if (getActiveBridgeBaseUrl().isEmpty()) {
+                return "{\"ok\":false,\"pending\":false,\"error\":\"Bridge offline\"}";
+            }
+            return bridgeGetJson("/api/agy/login/status", 5000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public String submitAgyAuthCodeJson(String code) {
+        try {
+            return bridgePostJson("/api/agy/login/code", new JSONObject().put("code", code == null ? "" : code), 20000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public String switchAgyAccountJson(String emailOrId) {
+        try {
+            return bridgePostJson("/api/agy/account/switch", new JSONObject().put("email", emailOrId == null ? "" : emailOrId), 12000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public String snapshotAgyAccountJson() {
+        try {
+            return bridgePostJson("/api/agy/account/snapshot", new JSONObject(), 8000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public String deleteAgyAccountJson(String emailOrId) {
+        try {
+            return bridgePostJson("/api/agy/account/delete", new JSONObject().put("email", emailOrId == null ? "" : emailOrId), 8000).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    private static String thinkLevelToAgyEffort(String lvl) {
+        String s = lvl == null ? "" : lvl.trim().toLowerCase();
+        if (s.contains("xhigh") || s.contains("extra")) return "xhigh";
+        if (s.contains("high")) return "high";
+        if (s.contains("low")) return "low";
+        return "medium";
+    }
+
+    private String buildAgyRecentHistoryContext(String threadId, int maxTurns) {
+        try {
+            JSONArray msgs = db.getMessages(threadId);
+            if (msgs == null || msgs.length() <= 1) return "";
+            int end = msgs.length() - 1; // exclude just-added user turn
+            int start = Math.max(0, end - maxTurns);
+            StringBuilder sb = new StringBuilder();
+            for (int i = start; i < end; i++) {
+                JSONObject m = msgs.optJSONObject(i);
+                if (m == null) continue;
+                String role = m.optString("role", "");
+                if (!"user".equals(role) && !"assistant".equals(role)) continue;
+                String txt = m.optString("content", "").replaceAll("\\s+", " ").trim();
+                if (txt.isEmpty()) continue;
+                if (txt.length() > 320) txt = txt.substring(0, 320) + "...";
+                sb.append("user".equals(role) ? "User: " : "Assistant: ").append(txt).append("\n");
+            }
+            if (sb.length() == 0) return "";
+            return "[Recent Conversation Memory]\n" + sb + "\n";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private JSONObject tryRunViaAntigravityBridge(String threadId, String storedUserText, String activeModel,
+                                                 String turnMsgId, long t0, TurnProgressListener progressListener) {
+        try {
+            String activeB = getActiveAgyBridgeUrl();
+            if (activeB.isEmpty()) return null;
+            JSONObject st = bridgeGetJson("/api/agy/status", 6000);
+            if (!st.optBoolean("installed", false) || !st.optBoolean("connected", false)) {
+                if ("antigravity".equals(db.getSetting("active_provider", "")) || activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium")) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Antigravity CLI not signed in — switching to BYOK API cascade..."));
+                }
+                return null;
+            }
+            int h5 = st.isNull("five_hour_left") ? 100 : st.optInt("five_hour_left", 100);
+            int d7 = st.isNull("seven_day_left") ? 100 : st.optInt("seven_day_left", 100);
+            if (h5 <= 0 || d7 <= 0) {
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                        .put("text", "Antigravity quota at 0% (5h:" + h5 + "% / 7d:" + d7 + "%) — switching to BYOK API cascade..."));
+                return null;
+            }
+
+            String mappedModel = (activeModel != null && (activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium")))
+                    ? activeModel : "";
+            String historyDigest = buildAgyRecentHistoryContext(threadId, 10);
+
+            JSONArray uiSteps = new JSONArray();
+            List<String> completedSteps = new ArrayList<>();
+            List<String> editedFiles = new ArrayList<>();
+            StringBuilder thoughtAgg = new StringBuilder();
+            String finalText = "";
+            String usedModel = mappedModel.isEmpty() ? "gemini-4-hydrogen-xhigh" : mappedModel;
+            int tokIn = 0;
+            int tokOut = 0;
+            boolean ok = false;
+            String errStr = "";
+
+            for (int agyAttempt = 0; agyAttempt < 2 && !cancelled; agyAttempt++) {
+                String savedConvId = agyAttempt == 0 ? db.getSetting("agy_conv:" + threadId, "").trim() : "";
+                StringBuilder promptSb = new StringBuilder();
+                try {
+                    JSONObject cp = db.getTaskCheckpoint(threadId);
+                    String cGoal = cp.optString("goal", "").trim();
+                    String cDig = cp.optString("rolling_digest", "").trim();
+                    if (!cGoal.isEmpty() || !cDig.isEmpty()) {
+                        promptSb.append("[PINNED TASK ANCHOR]\nGoal: ").append(cGoal)
+                                .append(cDig.isEmpty() ? "" : "\nDigest: " + cDig).append("\n\n");
+                    }
+                } catch (Exception ignored) {}
+                if (savedConvId.isEmpty() && !historyDigest.isEmpty()) {
+                    promptSb.append(historyDigest);
+                }
+                promptSb.append(storedUserText == null ? "" : storedUserText);
+                String lang = db.getSetting("ai_reply_language", "english");
+                if (!lang.isEmpty() && !"english".equalsIgnoreCase(lang)) {
+                    promptSb.append("\n[Reply language preference: ").append(lang).append("]");
+                }
+
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
+                        .put("step", 1).put("model", usedModel));
+
+                JSONObject startReq = new JSONObject()
+                        .put("prompt", promptSb.toString())
+                        .put("cwd", db.getSetting("terminal_cwd", ""))
+                        .put("model", mappedModel)
+                        .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high")))
+                        .put("conversation_id", savedConvId);
+                JSONObject startRes = bridgePostJson("/api/agy/run", startReq, 8000);
+                String jobId = startRes.optString("job_id", "");
+                if (!startRes.optBoolean("ok", false) || jobId.isEmpty()) {
+                    return null;
+                }
+                activeAgyJobId = jobId;
+
+                int cursor = 0;
+                uiSteps = new JSONArray();
+                completedSteps = new ArrayList<>();
+                editedFiles = new ArrayList<>();
+                thoughtAgg = new StringBuilder();
+                finalText = "";
+                tokIn = 0;
+                tokOut = 0;
+                ok = false;
+                errStr = "";
+                boolean done = false;
+
+                while (!cancelled && !done) {
+                    JSONObject poll = bridgeGetJson("/api/agy/job?id=" + URLEncoder.encode(jobId, "UTF-8") + "&since=" + cursor + "&wait_ms=8000", 10500);
+                    if (!poll.optBoolean("ok", true)) {
+                        errStr = poll.optString("error", "agy job poll error");
+                        break;
+                    }
+                    JSONArray evs = poll.optJSONArray("events");
+                    int evCount = evs != null ? evs.length() : 0;
+                    if (evs != null) {
+                        for (int i = 0; i < evs.length(); i++) {
+                            JSONObject ev = evs.optJSONObject(i);
+                            if (ev == null) continue;
+                            String et = ev.optString("type", "");
+                            if ("conv_id".equals(et) || "thinking".equals(et)) {
+                                String cid = ev.optString("conversation_id", "");
+                                if (!cid.isEmpty()) db.setSetting("agy_conv:" + threadId, cid);
+                                if ("thinking".equals(et)) {
+                                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
+                                            .put("step", ev.optInt("step", 1)).put("model", ev.optString("model", usedModel)));
+                                }
+                            } else if ("thought".equals(et)) {
+                                String th = ev.optString("text", "");
+                                if (!th.isEmpty()) {
+                                    thoughtAgg.append(th).append("\n");
+                                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thought").put("text", th));
+                                }
+                            } else if ("notice".equals(et)) {
+                                String ntxt = ev.optString("text", "");
+                                if (!ntxt.isEmpty()) {
+                                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice").put("text", ntxt));
+                                }
+                            } else if ("tool_start".equals(et)) {
+                                String tn = ev.optString("tool", "tool");
+                                completedSteps.add(tn);
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_start")
+                                        .put("tool", tn).put("args", ev.optJSONObject("args")).put("preview", ev.optString("preview", "")));
+                            } else if ("tool_done".equals(et)) {
+                                String tn = ev.optString("tool", "tool");
+                                String pv = ev.optString("preview", "");
+                                boolean tok = ev.optBoolean("ok", true);
+                                JSONObject tArgs = ev.optJSONObject("args");
+                                uiSteps.put(new JSONObject().put("tool", tn).put("ok", tok)
+                                        .put("args", tArgs != null ? tArgs : new JSONObject())
+                                        .put("output", ev.optString("output", pv)).put("preview", pv));
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "tool_done")
+                                        .put("tool", tn).put("ok", tok)
+                                        .put("args", tArgs != null ? tArgs : new JSONObject())
+                                        .put("preview", pv));
+                            } else if ("delta".equals(et)) {
+                                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta")
+                                        .put("text", ev.optString("text", "")));
+                            }
+                        }
+                    }
+                    cursor = poll.has("next_cursor") ? poll.optInt("next_cursor", cursor) : poll.optInt("next_since", cursor);
+                    done = poll.optBoolean("done", false);
+                    if (done) {
+                        JSONObject nested = poll.optJSONObject("result");
+                        ok = poll.has("job_ok") ? poll.optBoolean("job_ok", false) : (nested != null && nested.optBoolean("ok", false));
+                        finalText = poll.has("final_text") ? poll.optString("final_text", "") : (nested != null ? nested.optString("content", "") : "");
+                        errStr = !poll.optString("error", "").isEmpty() ? poll.optString("error", "") : (nested != null ? nested.optString("error", "") : "");
+                        String um = !poll.optString("model", "").isEmpty() ? poll.optString("model", "") : (nested != null ? nested.optString("model", "") : "");
+                        if (!um.isEmpty()) usedModel = um;
+                        tokIn = poll.has("tokens_in") ? poll.optInt("tokens_in", 0) : (nested != null ? nested.optInt("tokens_in", 0) : 0);
+                        tokOut = poll.has("tokens_out") ? poll.optInt("tokens_out", 0) : (nested != null ? nested.optInt("tokens_out", 0) : 0);
+                        String conv = !poll.optString("conversation_id", "").isEmpty() ? poll.optString("conversation_id", "") : (nested != null ? nested.optString("conversation_id", "") : "");
+                        if (!conv.isEmpty() && ok) db.setSetting("agy_conv:" + threadId, conv);
+                        String thFin = !poll.optString("thought_text", "").isEmpty() ? poll.optString("thought_text", "") : (nested != null ? nested.optString("thought_text", "") : "");
+                        if (thoughtAgg.length() == 0 && !thFin.isEmpty()) thoughtAgg.append(thFin);
+                        JSONArray efs = poll.optJSONArray("edited_files");
+                        if (efs == null && nested != null) efs = nested.optJSONArray("edited_files");
+                        if (efs != null) {
+                            for (int k = 0; k < efs.length(); k++) {
+                                String fp = efs.optString(k, "");
+                                if (!fp.isEmpty() && !editedFiles.contains(fp)) editedFiles.add(fp);
+                            }
+                        }
+                        break;
+                    }
+                    if (evCount == 0) Thread.sleep(25);
+                }
+
+                if (cancelled || ok || !finalText.isEmpty()) break;
+                String errLow = (errStr == null ? "" : errStr).toLowerCase();
+                if (!savedConvId.isEmpty() && errLow.contains("conversation")
+                        && (errLow.contains("not found") || errLow.contains("does not exist") || errLow.contains("unknown") || errLow.contains("invalid") || errLow.contains("expired"))) {
+                    db.setSetting("agy_conv:" + threadId, "");
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Remote session reset — continuing on Antigravity with chat context..."));
+                    continue;
+                }
+                if (agyAttempt == 0 && !mappedModel.isEmpty() && !"gemini-4-hydrogen-xhigh".equals(mappedModel)
+                        && errLow.contains("model") && (errLow.contains("not found") || errLow.contains("not supported") || errLow.contains("unknown"))) {
+                    mappedModel = "gemini-4-hydrogen-xhigh";
+                    usedModel = mappedModel;
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Switching within Antigravity to " + mappedModel + "..."));
+                    continue;
+                }
+                break;
+            }
+
+            activeAgyJobId = "";
+            if (cancelled) return null;
+            if (!ok && finalText.isEmpty()) {
+                if (!errStr.isEmpty() && !"0".equals(db.getSetting("auto_switch_enabled", "1"))) {
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Antigravity exhausted/errored (" + errStr + ") — falling back to BYOK API cascade..."));
+                    return null;
+                }
+                finalText = "Antigravity error: " + errStr;
+            }
+            long elapsed = System.currentTimeMillis() - t0;
+            String goalShort = storedUserText == null ? "" : storedUserText.replaceAll("\\s+", " ").trim();
+            if (goalShort.length() > 90) goalShort = goalShort.substring(0, 90);
+            String digestSummary = finalText.replaceAll("\\s+", " ").trim();
+            if (digestSummary.length() > 140) digestSummary = digestSummary.substring(0, 140);
+            db.saveTaskCheckpoint(threadId, storedUserText == null ? "" : storedUserText, "Completed",
+                    "Goal: " + goalShort + " | Outcome: " + digestSummary, completedSteps, editedFiles);
+            return db.addMessageWithUsage(threadId, "assistant", finalText, thoughtAgg.toString().trim(), elapsed,
+                    null, null, new JSONArray(editedFiles), uiSteps, "antigravity", usedModel, turnMsgId, tokIn, tokOut);
+        } catch (Exception ex) {
+            activeAgyJobId = "";
+            return null;
+        }
+    }
+
+    private byte[] downloadBytesWithFallback(String primaryUrl, String fallbackUrl) {
+        String[] urls = {primaryUrl, fallbackUrl};
+        for (String uStr : urls) {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(uStr).openConnection();
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(12000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", "JarvisOS/7.0");
+                if (c.getResponseCode() == 200) {
+                    try (InputStream is = c.getInputStream();
+                         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        long tot = 0;
+                        while ((n = is.read(buf)) > 0 && tot < 45_000_000L) {
+                            baos.write(buf, 0, n);
+                            tot += n;
+                        }
+                        return baos.toByteArray();
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    public JSONObject syncAntigemChatsBridge(String targetId, int maxMessages, boolean syncRecent) {
+        JSONObject out = new JSONObject();
+        try {
+            List<String> live = listLiveBridgeUrls();
+            if (live.isEmpty()) {
+                return out.put("ok", false).put("error", "Termux / AntiGem Bridge offline on ports 18765-18769. Tap Connect Termux / Start Antigravity first.");
+            }
+            String agyB = getActiveAgyBridgeUrl();
+            // Prefer whichever live bridge actually has AntiGem transcripts accessible
+            String chosenB = agyB.isEmpty() ? live.get(0) : agyB;
+            for (String cand : live) {
+                try {
+                    JSONObject probe = bridgeGetAt(cand, "/api/antigem/sessions?limit=3", 3000);
+                    if (probe.optBoolean("ok", false) && probe.optJSONArray("sessions") != null && probe.getJSONArray("sessions").length() > 0) {
+                        chosenB = cand;
+                        break;
+                    }
+                } catch (Exception ignored) {}
+            }
+            JSONArray importedList = new JSONArray();
+            String cleanedTarget = targetId == null ? "" : targetId.trim();
+            if (!cleanedTarget.isEmpty() || !syncRecent) {
+                String q = cleanedTarget.isEmpty() ? "" : ("?id=" + URLEncoder.encode(cleanedTarget, "UTF-8") + "&max_messages=" + maxMessages);
+                if (q.isEmpty()) q = "?max_messages=" + maxMessages;
+                JSONObject exp = bridgeGetAt(chosenB, "/api/antigem/import" + q, 18000);
+                if (exp.optBoolean("ok", false)) {
+                    importedList.put(db.upsertImportedThreadAndMessages(exp));
+                }
+            }
+            if (syncRecent) {
+                JSONObject sessRes = bridgeGetAt(chosenB, "/api/antigem/sessions?limit=12", 12000);
+                JSONArray sess = sessRes.optJSONArray("sessions");
+                if (sess != null) {
+                    int maxSessions = Math.min(8, sess.length());
+                    for (int i = 0; i < maxSessions; i++) {
+                        String cid = sess.getJSONObject(i).optString("id", "");
+                        if (cid.isEmpty()) continue;
+                        if (!cleanedTarget.isEmpty() && cleanedTarget.equals(cid)) continue;
+                        JSONObject exp = bridgeGetAt(chosenB, "/api/antigem/import?id=" + URLEncoder.encode(cid, "UTF-8")
+                                + "&max_messages=" + Math.max(40, Math.min(maxMessages, 80)), 18000);
+                        if (exp.optBoolean("ok", false)) {
+                            importedList.put(db.upsertImportedThreadAndMessages(exp));
+                        }
+                    }
+                }
+            }
+            out.put("ok", importedList.length() > 0);
+            out.put("count", importedList.length());
+            out.put("imported", importedList);
+            if (importedList.length() > 0) {
+                out.put("focus_thread_id", importedList.getJSONObject(0).optString("thread_id", ""));
+                out.put("focus_title", importedList.getJSONObject(0).optString("title", ""));
+            } else {
+                out.put("error", "No AntiGem chats found from live bridge (" + chosenB + ").");
+            }
+            return out;
+        } catch (Exception e) {
+            try {
+                return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage()));
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    private void findFilesWalk(File dir, String pat, String extCsv, List<File> out, int cap) {
+        if (out.size() >= cap || dir == null || !dir.exists()) return;
+        if (dir.isFile()) {
+            out.add(dir);
+            return;
+        }
+        String nm = dir.getName();
+        if (".git".equals(nm) || "node_modules".equals(nm) || "__pycache__".equals(nm) || "build".equals(nm) || ".gradle".equals(nm)) return;
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            if (out.size() >= cap) break;
+            if (f.isDirectory()) {
+                findFilesWalk(f, pat, extCsv, out, cap);
+            } else {
+                String fn = f.getName().toLowerCase();
+                if (!extCsv.isEmpty()) {
+                    boolean extOk = false;
+                    for (String e : extCsv.split(",")) {
+                        String ex = e.trim();
+                        if (!ex.isEmpty() && fn.endsWith(ex.startsWith(".") ? ex : ("." + ex))) { extOk = true; break; }
+                    }
+                    if (!extOk) continue;
+                }
+                if (pat.isEmpty() || fn.contains(pat) || f.getAbsolutePath().toLowerCase().contains(pat)) {
+                    out.add(f);
+                }
+            }
+        }
+    }
+
+    private JSONArray extractNativeSymbols(File tgt, String q, int cap) {
+        JSONArray syms = new JSONArray();
+        List<File> files = new ArrayList<>();
+        findFilesWalk(tgt, "", "py,java,kt,js,ts,tsx,jsx,go,rs,c,cpp,h,html", files, 120);
+        Pattern rx = Pattern.compile("^\\s*(?:(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:def|class|interface|type|enum|function\\*?|fun|fn|func|struct|trait)|(?:public|private|protected|static|final|abstract)\\s+[^;=]+\\()");
+        for (File f : files) {
+            if (syms.length() >= cap) break;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                String line;
+                int ln = 0;
+                while ((line = br.readLine()) != null && syms.length() < cap) {
+                    ln++;
+                    String tr = line.trim();
+                    if (tr.isEmpty() || tr.startsWith("//") || tr.startsWith("#")) continue;
+                    if (rx.matcher(line).find()) {
+                        String sig = tr.replaceAll("\\s+", " ");
+                        if (sig.length() > 110) sig = sig.substring(0, 110);
+                        if (q.isEmpty() || sig.toLowerCase().contains(q) || f.getName().toLowerCase().contains(q)) {
+                            syms.put(f.getAbsolutePath() + ":" + ln + " | " + sig);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return syms;
+    }
+}
