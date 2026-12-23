@@ -936,7 +936,8 @@ class AgyBridgeHandler:
         if mod in ("auto", "default"):
             mod = "gemini-4-hydrogen-xhigh"
         cmd = [agy, "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", mod]
-        if effort in ("low", "medium", "high", "xhigh", "max"):
+        has_model_tier = any(mod.lower().endswith(sfx) for sfx in ("-xhigh", "-high", "-medium", "-low", "-max"))
+        if not has_model_tier and effort in ("low", "medium", "high", "xhigh", "max"):
             cmd.extend(["--effort", effort])
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
@@ -1421,7 +1422,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.6.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
             return
         if path == "/api/cli/status":
             bins = {n: bool(_find_bin(n)) for n in ("python3", "git", "node", "bash", "curl", "pkg", "apt", "npm", "aider", "opencode", "claude", "codex", "gemini", "agy")}

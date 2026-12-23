@@ -208,6 +208,46 @@ class TestDesktopParity(unittest.TestCase):
         rt = json.loads(self.bridge.get_runtime_state_json())
         self.assertIn("generating", rt)
 
+    def test_agy_effort_omit_for_tiered_model_and_instagram_ua(self) -> None:
+        from jarvis_os_core.agy_runner import AgyManager
+        from jarvis_os_core.tools import smart_fetch_url
+
+        mgr = AgyManager()
+        captured_cmd: list[str] = []
+
+        def _fake_worker(jid: str, cmd: list[str], cwd: str) -> None:
+            captured_cmd.extend(cmd)
+
+        with patch("jarvis_os_core.agy_runner.find_agy_binary", return_value="/usr/local/bin/agy"), \
+             patch.object(mgr, "is_signed_in", return_value=True), \
+             patch.object(mgr, "_run_job_worker", side_effect=_fake_worker):
+            res = mgr.start_job("hello", model="gemini-4-hydrogen-xhigh", effort="medium")
+        self.assertTrue(res["ok"])
+        self.assertNotIn("--effort", captured_cmd)
+
+        seen_headers: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self.headers = {"Content-Type": "text/html"}
+            def read(self) -> bytes:
+                return b'<html><meta property="og:title" content="Test Reel Title"><meta property="og:description" content="Desc here"></html>'
+            def geturl(self) -> str:
+                return "https://www.instagram.com/reel/DhHqzTHN7G6/"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=10):
+            seen_headers.append(dict(req.header_items()))
+            return _FakeResp()
+
+        with patch("jarvis_os_core.tools.urllib.request.urlopen", side_effect=_fake_urlopen):
+            fetched = smart_fetch_url("https://www.instagram.com/reel/DhHqzTHN7G6/")
+        self.assertEqual(fetched["title"], "Test Reel Title")
+        self.assertTrue(any("facebookexternalhit" in str(v).lower() for h in seen_headers for v in h.values()))
+
 
 if __name__ == "__main__":
     unittest.main()

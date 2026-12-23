@@ -2570,7 +2570,7 @@ public class AgentNativeEngine {
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version"))) {
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version"))) {
                     if (ensureOldTermuxBridgeUpgraded(b)) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
@@ -2780,7 +2780,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.6.0".equals(bVer)) {
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.0".equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3315,12 +3315,18 @@ public class AgentNativeEngine {
         }
     }
 
-    private static String thinkLevelToAgyEffort(String lvl) {
+    private static String thinkLevelToAgyEffort(String lvl, String agyModel) {
+        String m = agyModel == null ? "" : agyModel.trim().toLowerCase();
+        // Agy CLI rejects --effort when the model ID already specifies its tier suffix (-xhigh/-high/-medium/-low).
+        if (m.endsWith("-xhigh") || m.endsWith("-high") || m.endsWith("-medium") || m.endsWith("-low") || m.endsWith("-max")) {
+            return "";
+        }
         String s = lvl == null ? "" : lvl.trim().toLowerCase();
         if (s.contains("xhigh") || s.contains("extra")) return "xhigh";
         if (s.contains("high")) return "high";
         if (s.contains("low")) return "low";
-        return "medium";
+        if (s.contains("med")) return "medium";
+        return "";
     }
 
     private String buildAgyRecentHistoryContext(String threadId, int maxTurns) {
@@ -3407,11 +3413,12 @@ public class AgentNativeEngine {
                 emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
                         .put("step", 1).put("model", usedModel));
 
+                String effectiveModelForEffort = mappedModel.isEmpty() ? usedModel : mappedModel;
                 JSONObject startReq = new JSONObject()
                         .put("prompt", promptSb.toString())
                         .put("cwd", db.getSetting("terminal_cwd", ""))
                         .put("model", mappedModel)
-                        .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high")))
+                        .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high"), effectiveModelForEffort))
                         .put("conversation_id", savedConvId);
                 JSONObject startRes = bridgePostJson("/api/agy/run", startReq, 8000);
                 String jobId = startRes.optString("job_id", "");

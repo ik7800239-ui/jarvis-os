@@ -262,7 +262,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -614,7 +614,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -1501,7 +1501,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -1555,7 +1555,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.6.0".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}

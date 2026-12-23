@@ -710,10 +710,14 @@ def _extract_site_blueprint(raw_html: str, final_url: str) -> dict[str, Any]:
         if len(fonts) >= 4:
             break
 
+    og_title = _meta("property", "og:title") or _meta("name", "twitter:title")
+    if og_title and (not t_m or title == final_url or title.strip().lower() in ("instagram", "facebook", "")):
+        title = og_title
     return {
         "title": title,
         "meta_description": _meta("name", "description") or _meta("property", "og:description"),
-        "og_title": _meta("property", "og:title"),
+        "og_title": og_title,
+        "og_image": _meta("property", "og:image"),
         "theme_color": _meta("name", "theme-color"),
         "nav_links": nav_links,
         "headings": headings,
@@ -804,6 +808,12 @@ def smart_fetch_url(target_url: str, raw: bool = False, timeout: int = 16) -> di
             "content": "\n\n".join(summary_parts)[:12000],
         }
 
+    low_target = (target_url or "").lower()
+    if any(h in low_target for h in ("instagram.com", "instagr.am", "facebook.com", "fb.watch")):
+        hdrs = {
+            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        }
     req = urllib.request.Request(target_url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw_body = resp.read().decode("utf-8", errors="replace")

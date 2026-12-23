@@ -197,7 +197,13 @@ public class MediaLinkAnalyzer {
         JSONObject out = new JSONObject();
         try {
             Map<String, String> wh = new HashMap<>();
-            wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+            String lowUrl = targetUrl == null ? "" : targetUrl.toLowerCase(Locale.US);
+            if (lowUrl.contains("instagram.com") || lowUrl.contains("instagr.am")
+                    || lowUrl.contains("facebook.com") || lowUrl.contains("fb.watch")) {
+                wh.put("User-Agent", "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)");
+            } else {
+                wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+            }
             wh.put("Accept-Language", "en-US,en;q=0.9,hi;q=0.8");
 
             String vid = extractYoutubeVideoId(targetUrl);

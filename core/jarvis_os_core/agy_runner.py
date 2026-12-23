@@ -844,7 +844,8 @@ class AgyManager:
         if clean_mod in ("auto", "default"):
             clean_mod = "gemini-4-hydrogen-xhigh"
         cmd = [agy_bin, "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", clean_mod]
-        if effort and effort.strip() in ("low", "medium", "high", "xhigh", "max"):
+        has_model_tier = any(clean_mod.lower().endswith(sfx) for sfx in ("-xhigh", "-high", "-medium", "-low", "-max"))
+        if not has_model_tier and effort and effort.strip() in ("low", "medium", "high", "xhigh", "max"):
             cmd.extend(["--effort", effort.strip()])
         if conversation_id and conversation_id.strip():
             cmd.extend(["--conversation", conversation_id.strip()])
