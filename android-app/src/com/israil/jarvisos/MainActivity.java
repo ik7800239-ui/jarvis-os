@@ -2053,6 +2053,24 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
 
         @JavascriptInterface
+        public void triggerAdPlacement(String placement) {
+            if (adsManager != null) {
+                String p = (placement == null || placement.trim().isEmpty()) ? "coder_turn_complete" : placement.trim();
+                mainHandler.post(() -> adsManager.showInterstitialWithPlacement(p, true));
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openSponsorAd(String sourceTag) {
+            if (adsManager == null) {
+                Toast.makeText(MainActivity.this, "Ads engine initializing...", Toast.LENGTH_SHORT).show();
+                return false;
+            }
+            mainHandler.post(() -> adsManager.openSponsorAd(sourceTag == null ? "jarvisos_card" : sourceTag));
+            return true;
+        }
+
+        @JavascriptInterface
         public void launchAdInspector() {
             if (adsManager != null) {
                 boolean was = adsManager.isTestSuiteEnabled();

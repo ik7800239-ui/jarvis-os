@@ -730,6 +730,19 @@
 
   <div id="threadsList" style="flex:1;overflow-y:auto"></div>
 
+  <div id="drawerSponsorCard" style="margin:6px 0 8px;padding:10px 12px;border-radius:14px;background:rgba(16,26,52,0.88);border:1px solid rgba(56,189,248,0.24)">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+      <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.7px;color:#38BDF8;font-weight:800">Sponsored • Family-Safe</span>
+      <span id="drawerAdCredits" style="font-size:10.5px;color:#34D399;font-weight:700">0 Boosts</span>
+    </div>
+    <div id="drawerSponsorTitle" style="font-size:12.5px;font-weight:700;color:#F8FAFC">Support Free JarvisOS IDE</div>
+    <div id="drawerSponsorSub" style="font-size:11px;color:#94A3B8;margin-bottom:8px">LevelPlay Native + Monetag Direct Partner</div>
+    <div style="display:flex;gap:6px">
+      <button class="btn-ind" style="flex:1;min-height:34px;padding:5px 8px;font-size:11.5px" id="btnDrawerSponsorCta" onclick="callBridge('openSponsorAd','drawer_card')">Open Offer ↗</button>
+      <button class="btn-ghost" style="min-height:34px;padding:5px 10px;font-size:11.5px;border-color:rgba(16,185,129,0.4);color:#34D399" onclick="callBridge('watchRewardedAd')">+1 Boost</button>
+    </div>
+  </div>
+
   <div class="drawer-dock">
     <button class="hdr-icon" id="dockSet" onclick="toggleDrawer(false);switchView('settings')"></button>
     <button class="hdr-icon" id="dockTheme" onclick="toggleDrawer(false);openDetail('themes','Themes')"></button>
@@ -993,6 +1006,8 @@ function boot() {
   else selectThread(state.threads[0].id);
   renderNotes();
   renderSettingsHome();
+  try { const rawAd = callBridge("getAdsStatusJson"); if (rawAd) window._adsStatus = JSON.parse(rawAd); } catch(e) {}
+  renderDrawerSponsorCard();
   callBridge("probeTerminalCapsAsync");
   callBridge("getAgyStatusAsync", false);
   if (!state.threads.length) {
@@ -2725,29 +2740,32 @@ function openDetail(id, title) {
     window._adsStatus = ad;
     const gaid = ad.gaid || "";
     const sponsorVal = ad.sponsorAdUrl || state.settings.sponsor_ad_url || "";
+    const directCnt = ad.directLinksCount || 0;
     html += `<div class="sub-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-        <b>Unity LevelPlay Mediation (SDK ${esc(ad.sdkVersion || "9.8.0")})</b>
-        <span class="${ad.bannerLoaded || ad.sponsorFallbackActive ? 'badge-ok' : 'badge-err'}">${ad.bannerLoaded ? 'Live Ads Active' : (ad.sponsorFallbackActive ? 'Sponsor Fallback Active' : (ad.initialized ? 'Initialized' : 'Starting...'))}</span>
+        <b>Hybrid LevelPlay (${esc(ad.sdkVersion || "9.8.0")}) + Monetag</b>
+        <span class="${ad.bannerLoaded || ad.sponsorFallbackActive ? 'badge-ok' : 'badge-err'}">${ad.bannerLoaded ? 'Live Fill' : (ad.sponsorFallbackActive ? 'Monetag Hybrid' : (ad.initialized ? 'Initialized' : 'Starting...'))}</span>
       </div>
       <div style="font-size:12px;color:var(--muted);line-height:1.55;margin-bottom:8px">
-        App Key: <code>${esc(ad.appKey || "2ad0f404d")}</code><br/>
-        Banner: <b>${ad.bannerLoaded ? 'Loaded' : ('Waiting (code ' + (ad.bannerErrCode || 0) + ')')}</b> • Interstitial: <b>${ad.interstitialReady ? 'Ready' : ('Waiting (' + (ad.interstitialErrCode || 0) + ')')}</b> • Rewarded: <b>${ad.rewardedReady ? 'Ready' : ('Waiting (' + (ad.rewardedErrCode || 0) + ')')}</b><br/>
+        App Key: <code>${esc(ad.appKey || "2ad0f404d")}</code> • Direct Links Pool: <b>${directCnt}</b><br/>
+        Banner: <b>${ad.bannerLoaded ? 'Loaded' : (ad.sponsorFallbackActive ? 'Monetag Bar' : ('Err ' + (ad.bannerErrCode || 0)))}</b> • Native: <b>${ad.nativeReady ? 'Loaded' : (directCnt ? 'Hybrid Card' : ('Err ' + (ad.nativeErrCode || 0)))}</b><br/>
+        Interstitial: <b>${ad.interstitialReady ? 'Ready' : (directCnt ? 'Hybrid Ready' : ('Err ' + (ad.interstitialErrCode || 0)))}</b> • Rewarded: <b>${ad.rewardedReady ? 'Ready' : (directCnt ? 'Hybrid Ready' : ('Err ' + (ad.rewardedErrCode || 0)))}</b><br/>
         Pro Boost Credits: <b>${ad.bonusCredits || 0}</b>
       </div>
-      <div id="osAdsStatusMsg" style="font-size:11.5px;color:#93C5FD;padding:8px 10px;border-radius:10px;background:rgba(4,8,20,0.72);border:1px solid var(--border);margin-bottom:10px">${esc(ad.status || "Initializing LevelPlay...")}</div>
+      <div id="osAdsStatusMsg" style="font-size:11.5px;color:#93C5FD;padding:8px 10px;border-radius:10px;background:rgba(4,8,20,0.72);border:1px solid var(--border);margin-bottom:10px">${esc(ad.status || "Initializing LevelPlay + Hybrid...")}</div>
       ${gaid ? `<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px"><input class="field" style="margin:0;flex:1;font-family:monospace;font-size:11.5px" readonly value="${esc(gaid)}" /><button class="btn-ghost" onclick="callBridge('copyAdsGaid')">Copy GAID</button></div>` : ""}
       <div class="s-row" style="padding:8px 0;margin-bottom:8px">
         <span class="s-name">Test Suite / Inspector Mode</span>
         <label class="switch"><input type="checkbox" ${ad.testSuiteEnabled ? 'checked' : ''} onchange="callBridge('toggleAdsTestSuite')"><span class="slider"></span></label>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">
-        <button class="btn-ind" onclick="callBridge('watchRewardedAd')">Watch Rewarded</button>
+        <button class="btn-ind" onclick="callBridge('watchRewardedAd')">Watch Hybrid Reward</button>
         <button class="btn-ghost" onclick="callBridge('showInterstitialAd')">Preview Interstitial</button>
+        <button class="btn-ghost" onclick="callBridge('openSponsorAd','settings_btn')">Open Sponsor Offer ↗</button>
         <button class="btn-ghost" onclick="callBridge('reloadAds')">Reload Ad Units</button>
-        <button class="btn-ghost" onclick="callBridge('launchAdInspector')">Open Inspector</button>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Direct-Link / Monetag Sponsor Fallback URL (shows on 509 No Fill; auto-syncs from site config if left blank):</div>
+      <button class="btn-ghost" style="width:100%;margin-bottom:10px" onclick="callBridge('launchAdInspector')">Open LevelPlay Inspector</button>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Custom Monetag Direct Link Override (leave blank to auto-rotate from portal config):</div>
       <div style="display:flex;gap:8px">
         <input id="inOsSponsorUrl" class="field" style="margin:0;flex:1;font-size:12px" type="url" placeholder="https://..." value="${esc(sponsorVal)}" />
         <button class="btn-ind" onclick="callBridge('saveSponsorAdUrl',document.getElementById('inOsSponsorUrl').value)">Save</button>
@@ -3424,7 +3442,10 @@ function runIdeTool(kind) {
   if (kind === "git_status") callBridge("runTerminalAsync", "git status -sb", dir, false);
   else if (kind === "git_diff") callBridge("runTerminalAsync", "git diff --stat && git diff", dir, false);
   else if (kind === "symbols") callBridge("runTerminalAsync", "grep -nE '^\\s*(def |class |async def |function |public |private |protected |interface |struct |fn )' " + JSON.stringify(pathVal || "."), dir, false);
-  else callBridge("runTerminalAsync", "if [ -d core/tests ]; then PYTHONPATH=core python3 -m unittest discover -s core/tests -v; elif [ -f package.json ]; then (pnpm test || npm test); else python3 -m compileall -q .; fi", dir, false);
+  else {
+    callBridge("runTerminalAsync", "if [ -d core/tests ]; then PYTHONPATH=core python3 -m unittest discover -s core/tests -v; elif [ -f package.json ]; then (pnpm test || npm test); else python3 -m compileall -q .; fi", dir, false);
+    callBridge("triggerAdPlacement", "ide_check_complete");
+  }
 }
 let activePtySid = "";
 let termHistory = [];
@@ -3850,10 +3871,25 @@ function applyPetPrompt() {
   tickPet();
 })();
 
+function renderDrawerSponsorCard() {
+  const ad = window._adsStatus || {};
+  const cr = document.getElementById("drawerAdCredits");
+  if (cr) cr.textContent = (ad.bonusCredits || 0) + " Boosts";
+  const tEl = document.getElementById("drawerSponsorTitle");
+  const sEl = document.getElementById("drawerSponsorSub");
+  const ctaEl = document.getElementById("btnDrawerSponsorCta");
+  if (tEl && ad.nativeReady && ad.nativeTitle) {
+    tEl.textContent = ad.nativeTitle;
+    if (sEl) sEl.textContent = ad.nativeBody || ad.nativeAdvertiser || "LevelPlay Sponsored Partner";
+    if (ctaEl) ctaEl.textContent = (ad.nativeCta || "Open Offer") + " ↗";
+  }
+}
+
 window.onAdsStatusUpdated = function(ad) {
   window._adsStatus = ad || {};
   const msgEl = document.getElementById("osAdsStatusMsg");
   if (msgEl && ad && ad.status) msgEl.textContent = ad.status;
+  renderDrawerSponsorCard();
   renderSettingsHome();
   if (document.getElementById("view-setting-detail").classList.contains("active") && window._lastDetail && window._lastDetail.id === "ads_monetization") {
     openDetail("ads_monetization", "Ads & Monetization");
@@ -3861,6 +3897,8 @@ window.onAdsStatusUpdated = function(ad) {
 };
 window.onRewardedAdEarned = function(ok, credits) {
   if (ok) {
+    if (window._adsStatus) window._adsStatus.bonusCredits = credits;
+    renderDrawerSponsorCard();
     renderSettingsHome();
     if (document.getElementById("view-setting-detail").classList.contains("active") && window._lastDetail && window._lastDetail.id === "ads_monetization") {
       openDetail("ads_monetization", "Ads & Monetization");
