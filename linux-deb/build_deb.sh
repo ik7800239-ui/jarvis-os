@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PKG_NAME="jarvis-os"
-VERSION="1.1.1"
+VERSION="1.2.0"
 STAGE="$SCRIPT_DIR/build/deb-root"
 DIST_DIR="$SCRIPT_DIR/dist"
 OUT_DEB="$DIST_DIR/${PKG_NAME}_${VERSION}_all.deb"
@@ -21,6 +21,8 @@ mkdir -p \
 # Copy Shared Core & PyQt5 Desktop GUI cleanly (no pycache)
 cp -r "$ROOT_DIR/core/jarvis_os_core" "$STAGE/usr/lib/jarvis-os/"
 cp -r "$SCRIPT_DIR/jarvis_os_gui" "$STAGE/usr/lib/jarvis-os/"
+mkdir -p "$STAGE/usr/lib/jarvis-os/ui"
+cp "$ROOT_DIR/android-app/assets/ui/index.html" "$STAGE/usr/lib/jarvis-os/ui/index.html"
 find "$STAGE" -type d -name "__pycache__" -exec rm -rf {} +
 
 # Launcher /usr/bin/jarvis-os (defaults to GUI if DISPLAY/WAYLAND_DISPLAY is present and no args given, else CLI)
@@ -70,7 +72,7 @@ Priority: optional
 Architecture: all
 Maintainer: Israil <ik7800239@users.noreply.github.com>
 Depends: python3 (>= 3.8), python3-pyqt5, git, curl
-Recommends: espeak-ng, python3-pip
+Recommends: gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0 | python3-pyqt5.qtwebengine, espeak-ng, python3-pip, xdg-utils
 Description: JarvisOS (israil-ai) — AI IDE, Terminal & Multi-Provider Agent
  Clean-room AntiGem-parity AI coding workspace optimized for low-RAM Linux PCs
  (Core 2 Duo / 2GB RAM safe using native PyQt5 and PTY shell). Includes Google/GitHub

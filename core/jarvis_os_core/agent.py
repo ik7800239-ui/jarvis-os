@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .agy_runner import AgyManager
 from .db import JarvisDatabase
@@ -27,6 +28,14 @@ class JarvisAgent:
         self.router = FailoverRouter(self.db, self.vault, self.client)
         self.tools = ToolExecutor(self.db, self.vault)
         self.agy = AgyManager()
+        self._stop_event = threading.Event()
+
+    def request_stop(self) -> None:
+        """Signal any active agent loop to stop cleanly after the current step."""
+        self._stop_event.set()
+
+    def clear_stop(self) -> None:
+        self._stop_event.clear()
 
     def _extract_auto_memories(self, user_text: str) -> None:
         t = " ".join((user_text or "").split()).strip()
@@ -156,7 +165,16 @@ class JarvisAgent:
         working_dir: str = "",
         provider_override: str | None = None,
         model_override: str | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        self.clear_stop()
+
+        def emit(ev: dict[str, Any]) -> None:
+            if on_event:
+                try:
+                    on_event(ev)
+                except Exception:
+                    pass
         thread = self.db.get_thread(thread_id)
         if not thread:
             raise ValueError(f"Unknown thread_id: {thread_id}")
@@ -265,6 +283,10 @@ class JarvisAgent:
             auto_switched = True
 
         for _step in range(max_steps):
+            if self._stop_event.is_set():
+                final_text = final_text or "Generation stopped by user."
+                break
+            emit({"type": "thinking", "step": _step + 1, "model": active_model or active_provider or "Auto"})
             history = self.db.get_messages(thread_id)
             cp = self.db.get_task_checkpoint(thread_id)
             res = self.router.invoke_with_failover(
@@ -281,11 +303,13 @@ class JarvisAgent:
             active_model = res["model_id"]
             if res.get("auto_switched"):
                 auto_switched = True
+                emit({"type": "auto_switch", "provider": active_provider, "model": active_model})
             failover_log.extend(res.get("failover_log", []))
             total_in += res.get("tokens_in", 0)
             total_out += res.get("tokens_out", 0)
             if res.get("thought"):
                 thoughts.append(res["thought"])
+                emit({"type": "thought", "text": str(res["thought"])})
 
             tcs = res.get("tool_calls") or []
             if not tcs:
@@ -303,6 +327,8 @@ class JarvisAgent:
                 model_id=active_model,
             )
             for tc in tcs:
+                if self._stop_event.is_set():
+                    break
                 out = self.tools.execute(
                     name=tc["name"],
                     args=tc.get("arguments", {}),
@@ -314,13 +340,15 @@ class JarvisAgent:
                 out_str = json.dumps(out, ensure_ascii=False)
                 tr = {"id": tc.get("id", ""), "name": tc["name"], "output": out_str}
                 step_results.append(tr)
-                ui_steps.append({
+                step_obj = {
                     "tool": tc["name"],
                     "args": tc.get("arguments", {}),
                     "ok": bool(out.get("ok", True)) if isinstance(out, dict) else True,
                     "output": out,
                     "preview": out_str[:1200],
-                })
+                }
+                ui_steps.append(step_obj)
+                emit({"type": "tool", **step_obj})
                 completed_steps.append(f"{tc['name']}({', '.join(list(tc.get('arguments', {}).keys())[:3])})")
 
             self.db.add_message(

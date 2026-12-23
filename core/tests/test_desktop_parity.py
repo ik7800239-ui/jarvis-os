@@ -1,0 +1,186 @@
+"""100% Parity & Loopback Integration Tests for JarvisOS Linux Desktop (.deb) Host."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+CORE_ROOT = ROOT_DIR / "core"
+GUI_ROOT = ROOT_DIR / "linux-deb"
+sys.path.insert(0, str(CORE_ROOT))
+sys.path.insert(0, str(GUI_ROOT))
+
+from jarvis_os_core.agent import JarvisAgent
+from jarvis_os_core.db import JarvisDatabase
+from jarvis_os_core.vault import SecretVault
+from jarvis_os_gui.desktop_bridge import JarvisDesktopBridge, find_ui_html_path, start_desktop_bridge_server
+
+
+class TestDesktopParity(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp_path = Path(self._tmp.name)
+        self.db = JarvisDatabase(tmp_path / "jarvis_test.db")
+        self.vault = SecretVault(tmp_path / "vault_test.json")
+        self.agent = JarvisAgent(db=self.db, vault=self.vault)
+        self.bridge = JarvisDesktopBridge(agent=self.agent)
+
+    def tearDown(self) -> None:
+        self.bridge.shutdown()
+        self._tmp.cleanup()
+
+    def _call(self, port: int, method: str, args: list | None = None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/bridge",
+            data=json.dumps({"method": method, "args": args or []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def test_every_ui_callbridge_method_exists(self) -> None:
+        ui_html = (ROOT_DIR / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        ui_methods = sorted(set(re.findall(r'callBridge\(\s*["\']([a-zA-Z0-9_]+)["\']', ui_html)))
+        self.assertGreaterEqual(len(ui_methods), 95)
+        missing = [m for m in ui_methods if not self.bridge.has_method(m)]
+        self.assertEqual(missing, [], f"Missing bridge methods in JarvisDesktopBridge: {missing}")
+
+        shim_js = (GUI_ROOT / "jarvis_os_gui" / "desktop_bridge.js").read_text(encoding="utf-8")
+        shim_names = set(re.findall(r'"([a-zA-Z0-9_]+)"', shim_js))
+        missing_in_shim = [m for m in ui_methods if m not in shim_names]
+        self.assertEqual(missing_in_shim, [], f"Missing methods in desktop_bridge.js: {missing_in_shim}")
+
+    def test_external_auth_always_uses_external_browser(self) -> None:
+        opened: list[str] = []
+        with patch("jarvis_os_gui.desktop_bridge.open_url_in_external_browser", side_effect=lambda u: opened.append(u) or True):
+            self.bridge.dispatch("openExternalAuthUrl", ["https://accounts.google.com/o/oauth2/v2/auth", "google_oauth"])
+            self.bridge.dispatch("openOAuthUrl", ["https://github.com/login/device"])
+            self.bridge.dispatch("openInExternalBrowser", ["https://vercel.com"])
+            res = json.loads(self.bridge.dispatch("startGooglePkceExternalAuth", ["test-client-id.apps.googleusercontent.com"]))
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(opened), 4)
+        self.assertTrue(any("accounts.google.com" in u for u in opened))
+
+    def test_loopback_http_sse_pty_and_full_bridge_roundtrip(self) -> None:
+        server, port = start_desktop_bridge_server(self.bridge, host="127.0.0.1", port=0)
+        try:
+            # 1. Exact UI + injected bridge shim
+            html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            self.assertIn('<script src="/desktop-bridge.js"></script>', html)
+            self.assertIn('id="starBg"', html)
+            js_shim = urllib.request.urlopen(f"http://127.0.0.1:{port}/desktop-bridge.js", timeout=5).read().decode("utf-8")
+            self.assertIn("window.JarvisBridge", js_shim)
+            self.assertEqual(find_ui_html_path().resolve(), (ROOT_DIR / "android-app" / "assets" / "ui" / "index.html").resolve())
+
+            # 2. SSE live listener thread (for onRewardedAdEarned, onTerminalStream, etc.)
+            sse_events: list[dict] = []
+            sse_stop = threading.Event()
+
+            def _sse_reader() -> None:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/desktop/events", timeout=8) as stream:
+                        while not sse_stop.is_set():
+                            line = stream.readline().decode("utf-8", errors="replace")
+                            if not line:
+                                break
+                            if line.startswith("data: "):
+                                sse_events.append(json.loads(line[6:].strip()))
+                except Exception:
+                    pass
+
+            t_sse = threading.Thread(target=_sse_reader, daemon=True)
+            t_sse.start()
+
+            # 3. Bootstrap parity
+            boot = json.loads(self._call(port, "bootstrap")["result"])
+            self.assertTrue(boot["ok"])
+            self.assertGreaterEqual(boot["catalog_stats"]["providers"], 300)
+            self.assertGreaterEqual(boot["catalog_stats"]["models"], 10000)
+            self.assertTrue(boot["all_files_granted"])
+            self.assertTrue(boot["permissions"]["overlay_granted"])
+            self.assertGreaterEqual(len(boot["agents"]), 6)
+
+            # 4. Threads, Fork & Persistent Queue (enqueue, promote, pop, clear)
+            th = json.loads(self._call(port, "createThread", ["Parity Test", "jarvis-os"])["result"])
+            tid = th["id"]
+            self._call(port, "enqueueMessage", [tid, "first job", "[]"])
+            q2 = json.loads(self._call(port, "enqueueMessage", [tid, "urgent job", "[]"])["result"])
+            promoted = json.loads(self._call(port, "promoteQueued", [tid, q2["id"]])["result"])
+            self.assertEqual(promoted[0]["prompt"], "urgent job")
+            popped = json.loads(self._call(port, "popNextQueued", [tid])["result"])
+            self.assertEqual(popped["prompt"], "urgent job")
+            forked = json.loads(self._call(port, "forkThread", [tid])["result"])
+            self.assertIn("(Fork)", forked["title"])
+
+            # 5. Catalog search, Provider models, Skills, Slash Commands, Memory, Notes, MCP
+            cat = json.loads(self._call(port, "searchCatalog", ["groq", 20])["result"])
+            self.assertTrue(any(p["id"] == "groq" for p in cat["providers"]))
+            self._call(port, "saveProviderKeys", ["groq", "gsk_test_key_123456"])
+            pmod = json.loads(self._call(port, "getProviderModels", ["groq"])["result"])
+            self.assertTrue(pmod["provider"]["connected"])
+
+            self._call(port, "saveSkill", ["TestSkill", "Desc", "Run clean"])
+            self._call(port, "saveSlashCommand", ["/fast", "Fast Mode", "Do quickly: "])
+            self._call(port, "saveSlashCommand", ["/tempcmd", "Temp", "Del"])
+            sc_after = json.loads(self._call(port, "deleteSlashCommand", ["/tempcmd"])["result"])
+            self.assertFalse(any(x["cmd"] == "/tempcmd" for x in sc_after))
+
+            mems = json.loads(self._call(port, "saveMemory", ["Rule 1", "Always respond concisely"])["result"])
+            self.assertEqual(len(mems), 1)
+            self._call(port, "saveNote", ["Idea", "Linux Starry Night works cleanly"])
+
+            # 6. Files, Terminal command & real interactive PTY via SSE
+            tmp_file = Path(self._tmp.name) / "hello.txt"
+            self._call(port, "saveFileText", [str(tmp_file), "hello linux deb"])
+            rf = json.loads(self._call(port, "readFileText", [str(tmp_file)])["result"])
+            self.assertIn("hello linux deb", rf.get("content", ""))
+
+            cmd_out = json.loads(self._call(port, "runTerminalCmd", ["echo LINUX_DEB_OK"])["result"])
+            self.assertIn("LINUX_DEB_OK", cmd_out.get("stdout", ""))
+
+            self._call(port, "startPtySessionAsync", ["auto", 24, 80])
+            pty_sid = ""
+            for _ in range(40):
+                started = [e for e in sse_events if e.get("fn") == "onTerminalSessionStarted"]
+                if started:
+                    pty_sid = started[-1]["args"][0].get("session_id", "")
+                    break
+                threading.Event().wait(0.05)
+            self.assertTrue(pty_sid)
+            self._call(port, "sendPtyInput", [pty_sid, "echo PTY_ECHO_99\n"])
+            streamed = ""
+            for _ in range(40):
+                streamed = "".join(e["args"][1] for e in sse_events if e.get("fn") == "onTerminalStream")
+                if "PTY_ECHO_99" in streamed:
+                    break
+                threading.Event().wait(0.05)
+            self.assertIn("PTY_ECHO_99", streamed)
+            self._call(port, "closePtySession", [pty_sid])
+
+            # 7. Hybrid Monetag Sponsor + Rewarded Boost Credits via SSE
+            with patch("jarvis_os_gui.desktop_bridge.open_url_in_external_browser", return_value=True):
+                self._call(port, "watchRewardedAd")
+            for _ in range(20):
+                if any(e.get("fn") == "onRewardedAdEarned" for e in sse_events):
+                    break
+                threading.Event().wait(0.05)
+            earned = [e for e in sse_events if e.get("fn") == "onRewardedAdEarned"]
+            self.assertTrue(earned and earned[-1]["args"] == [True, 1])
+
+            sse_stop.set()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

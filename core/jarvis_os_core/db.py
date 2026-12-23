@@ -333,6 +333,65 @@ class JarvisDatabase:
             row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             return dict(row) if row else None
 
+    def fork_thread(self, src_thread_id: str, title_suffix: str = " (Fork)") -> dict[str, Any]:
+        """Duplicate a thread and its canonical message timeline for branching exploration."""
+        src = self.get_thread(src_thread_id)
+        if not src:
+            return self.create_thread("Forked Chat")
+        new_tid = uuid.uuid4().hex[:16]
+        now = time.time()
+        new_title = f"{src.get('title', 'Chat')}{title_suffix}"[:80]
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO threads (id, title, project_name, backend_source, active_provider, active_model, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_tid,
+                    new_title,
+                    src.get("project_name", "default"),
+                    src.get("backend_source", "jarvis_os"),
+                    src.get("active_provider", "auto"),
+                    src.get("active_model", "auto"),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute("INSERT OR IGNORE INTO task_checkpoints (thread_id, updated_at) VALUES (?, ?)", (new_tid, now))
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at ASC",
+                (src_thread_id,),
+            ).fetchall()
+            for idx, r in enumerate(rows):
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, thread_id, role, content, thought_text, thought_ms,
+                        tool_calls_json, tool_results_json, edited_files_json, steps_json,
+                        provider_id, model_id, tokens_in, tokens_out, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex[:16],
+                        new_tid,
+                        r["role"],
+                        r["content"],
+                        r["thought_text"],
+                        r["thought_ms"],
+                        r["tool_calls_json"],
+                        r["tool_results_json"],
+                        r["edited_files_json"],
+                        r["steps_json"],
+                        r["provider_id"],
+                        r["model_id"],
+                        r["tokens_in"],
+                        r["tokens_out"],
+                        float(r["created_at"] or now) + idx * 1e-6,
+                    ),
+                )
+        return self.get_thread(new_tid) or {}
+
     def list_threads(self, query: str = "", project: str = "") -> list[dict[str, Any]]:
         sql = "SELECT * FROM threads WHERE 1=1"
         params: list[Any] = []
@@ -543,6 +602,15 @@ class JarvisDatabase:
                 target.unlink()
             restored.append(str(target))
         return restored
+
+    def list_recent_checkpoints(self, limit: int = 25) -> list[dict[str, Any]]:
+        """List recent pre-edit file checkpoints across threads."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, thread_id, message_id, file_path, existed, created_at FROM file_checkpoints ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit or 25)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # --- Memories & Notes ---
     def save_memory(
@@ -889,6 +957,17 @@ class JarvisDatabase:
         d["attachments"] = json.loads(d.pop("attachments_json", "[]") or "[]")
         return d
 
+    def promote_queued(self, thread_id: str, queue_id: str) -> list[dict[str, Any]]:
+        """Move a queued message to the very front of the queue."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MIN(position), 1) AS mp FROM message_queue WHERE thread_id = ?", (thread_id,)).fetchone()
+            top_pos = int(row["mp"] or 1) - 1
+            conn.execute(
+                "UPDATE message_queue SET position = ? WHERE id = ? AND thread_id = ?",
+                (top_pos, queue_id, thread_id),
+            )
+        return self.list_queue(thread_id)
+
     def remove_queued(self, queue_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM message_queue WHERE id = ?", (queue_id,))
@@ -1005,3 +1084,11 @@ class JarvisDatabase:
             )
             row = conn.execute("SELECT * FROM slash_commands WHERE cmd = ?", (clean,)).fetchone()
         return dict(row)
+
+    def delete_slash_command(self, cmd: str) -> list[dict[str, Any]]:
+        clean = cmd.strip()
+        if clean and not clean.startswith("/"):
+            clean = "/" + clean
+        with self._connect() as conn:
+            conn.execute("DELETE FROM slash_commands WHERE cmd = ? OR cmd = ?", (cmd.strip(), clean))
+        return self.list_slash_commands()

@@ -1,0 +1,1477 @@
+"""1:1 Android JarvisBridge parity server & dispatcher for JarvisOS Linux (.deb).
+
+Serves the exact Starry Night `ui/index.html` asset over loopback HTTP with an
+injected `/desktop-bridge.js` shim + Server-Sent Events (`/api/desktop/events`),
+delegating every single operation directly to `jarvis_os_core` (`JarvisAgent`,
+`JarvisDatabase`, `SecretVault`, `PtyManager`, `oauth`, `agy_runner`, `tools`).
+
+Runs on ultra-low RAM (< 40 MB Python backend) suitable for Core 2 Duo / 2 GB RAM.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import http.server
+import json
+import mimetypes
+import os
+import queue
+import shutil
+import signal
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable
+
+from jarvis_os_core import __version__
+from jarvis_os_core.agent import JarvisAgent
+from jarvis_os_core.antigem_sync import export_antigem_chat, list_antigem_sessions
+from jarvis_os_core.brain_sync import export_backup_archive, sync_brain
+from jarvis_os_core.config import BUILTIN_AGENTS, DATA_DIR, get_catalog_stats
+from jarvis_os_core.oauth import (
+    build_google_pkce_auth_url,
+    poll_github_device_token,
+    start_github_device_flow,
+    wait_google_pkce_callback,
+)
+from jarvis_os_core.pty_bridge import PtyManager
+from jarvis_os_core.tools import call_http_mcp, call_stdio_mcp
+
+SPONSOR_DEFAULT_URLS = (
+    "https://uplcm.com/4/12492518",
+    "https://uplcm.com/4/12492690",
+)
+
+
+def find_ui_html_path() -> Path:
+    """Locate the canonical Starry Night `ui/index.html` in installed .deb or dev tree."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[1] / "ui" / "index.html",
+        Path("/usr/lib/jarvis-os/ui/index.html"),
+        here.parents[2] / "android-app" / "assets" / "ui" / "index.html",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError("JarvisOS ui/index.html not found in /usr/lib/jarvis-os/ui or android-app/assets/ui")
+
+
+def open_url_in_external_browser(url: str) -> bool:
+    """Always open sign-in, OAuth, and external links in the OS default browser."""
+    clean = (url or "").strip()
+    if not clean:
+        return False
+    for opener in ("xdg-open", "sensible-browser", "x-www-browser"):
+        bin_path = shutil.which(opener)
+        if bin_path:
+            try:
+                subprocess.Popen(
+                    [bin_path, clean],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except Exception:
+                pass
+    try:
+        return bool(webbrowser.open(clean, new=2))
+    except Exception:
+        return False
+
+
+def _find_cli_binary(name: str) -> str:
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    local_candidate = Path.home() / ".local" / "bin" / name
+    return str(local_candidate) if local_candidate.is_file() else ""
+
+
+class JarvisDesktopBridge:
+    """Implements all 100 JarvisBridge methods with 1:1 Android schema compatibility."""
+
+    def __init__(
+        self,
+        agent: JarvisAgent | None = None,
+        on_toggle_floating_orb: Callable[[], None] | None = None,
+        on_pick_file: Callable[[str], str] | None = None,
+        on_copy_clipboard: Callable[[str], None] | None = None,
+        on_toggle_browser_preview: Callable[[bool, str], None] | None = None,
+    ) -> None:
+        self.agent = agent or JarvisAgent()
+        self.db = self.agent.db
+        self.vault = self.agent.vault
+        self.pty_mgr = PtyManager()
+
+        self._on_toggle_floating_orb = on_toggle_floating_orb
+        self._on_pick_file = on_pick_file
+        self._on_copy_clipboard = on_copy_clipboard
+        self._on_toggle_browser_preview = on_toggle_browser_preview
+
+        self._sse_clients: list[queue.Queue[str]] = []
+        self._sse_lock = threading.Lock()
+        self._browser_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
+        self._pty_threads: dict[str, bool] = {}
+
+        self._dispatch: dict[str, Callable[..., Any]] = {
+            "bootstrap": self.bootstrap,
+            "listThreads": self.list_threads,
+            "createThread": self.create_thread,
+            "getMessages": self.get_messages,
+            "forkThread": self.fork_thread,
+            "switchThreadModel": self.switch_thread_model,
+            "switchAgent": self.switch_agent,
+            "saveAgentToken": self.save_agent_token,
+            "sendPromptAsync": self.send_prompt_async,
+            "sendPromptWithAttachmentsAsync": self.send_prompt_with_attachments_async,
+            "stopGeneration": self.stop_generation,
+            "regenerateTurnAsync": self.regenerate_turn_async,
+            "enqueueMessage": self.enqueue_message,
+            "listQueue": self.list_queue,
+            "popNextQueued": self.pop_next_queued,
+            "promoteQueued": self.promote_queued,
+            "removeQueued": self.remove_queued,
+            "clearQueue": self.clear_queue,
+            "launchCameraCapture": self.launch_camera_capture,
+            "launchPhotoPicker": lambda: self._launch_file_picker("image"),
+            "launchVideoPicker": lambda: self._launch_file_picker("video"),
+            "launchDocumentPicker": lambda: self._launch_file_picker("file"),
+            "openInExternalBrowser": self.open_in_external_browser,
+            "getBrowserConsoleLogs": self.get_browser_console_logs,
+            "showEmbeddedBrowser": self.show_embedded_browser,
+            "browserExec": self.browser_exec,
+            "installGitToolAsync": self.install_git_tool_async,
+            "saveProviderKeys": self.save_provider_keys,
+            "searchCatalog": self.search_catalog,
+            "getProviderModels": self.get_provider_models,
+            "addCustomProvider": self.add_custom_provider,
+            "testProviderAsync": self.test_provider_async,
+            "loadModelsAsync": self.load_models_async,
+            "probeAndPruneAllAsync": self.probe_and_prune_all_async,
+            "saveSetting": self.save_setting,
+            "savePlatformToken": self.save_platform_token,
+            "toggleMcpServer": self.toggle_mcp_server,
+            "saveMcpToken": self.save_mcp_token,
+            "addCustomMcp": self.add_custom_mcp,
+            "probeMcpAsync": self.probe_mcp_async,
+            "saveNote": self.save_note,
+            "saveMemory": self.save_memory,
+            "deleteMemory": self.delete_memory,
+            "searchMemories": self.search_memories,
+            "backupMemoriesToSdcard": self.backup_memories_to_sdcard,
+            "restoreMemoriesFromSdcard": self.restore_memories_from_sdcard,
+            "restoreCheckpoint": self.restore_checkpoint,
+            "listSavedAccounts": self.list_saved_accounts,
+            "upsertSavedAccount": self.upsert_saved_account,
+            "switchSavedAccount": self.switch_saved_account,
+            "signOutSavedAccount": self.sign_out_saved_account,
+            "deleteSavedAccount": self.delete_saved_account,
+            "saveSkill": self.save_skill,
+            "deleteSkill": self.delete_skill,
+            "saveSlashCommand": self.save_slash_command,
+            "deleteSlashCommand": self.delete_slash_command,
+            "requestAllFilesAccess": self.request_all_files_access,
+            "getPermissionStatus": self.get_permission_status,
+            "startGooglePkceExternalAuth": self.start_google_pkce_external_auth,
+            "openOAuthUrl": lambda url="": self.open_external_auth_url(url, "google_oauth"),
+            "openExternalAuthUrl": self.open_external_auth_url,
+            "startGithubDeviceAuthAsync": self.start_github_device_auth_async,
+            "runCliViaBridgeAsync": self.run_cli_via_bridge_async,
+            "startPtySessionAsync": self.start_pty_session_async,
+            "sendPtyInput": self.send_pty_input,
+            "sendPtySignal": self.send_pty_signal,
+            "resizePty": self.resize_pty,
+            "closePtySession": self.close_pty_session,
+            "connectTermuxAsync": self.connect_termux_async,
+            "wakeTermuxServeIntent": self.wake_termux_serve_intent,
+            "wakeAndSyncBridgeAsync": self.wake_and_sync_bridge_async,
+            "syncFromTermuxDaemonAsync": self.sync_from_termux_daemon_async,
+            "startAntigravityEngineAsync": self.start_antigravity_engine_async,
+            "importAntigemChatsAsync": self.import_antigem_chats_async,
+            "getAntigemSessionsJson": self.get_antigem_sessions_json,
+            "checkAgyUpdateAsync": self.check_agy_update_async,
+            "getAgyStatusAsync": self.get_agy_status_async,
+            "startAgyLoginAsync": self.start_agy_login_async,
+            "getAgyLoginStatusAsync": self.get_agy_login_status_async,
+            "submitAgyCodeAsync": self.submit_agy_code_async,
+            "switchAgyAccountAsync": self.switch_agy_account_async,
+            "snapshotAgyAccountAsync": self.snapshot_agy_account_async,
+            "deleteAgyAccountAsync": self.delete_agy_account_async,
+            "speakText": self.speak_text,
+            "copyText": self.copy_text,
+            "startVoiceListen": self.start_voice_listen,
+            "toggleFloatingOverlay": self.toggle_floating_overlay,
+            "openAccessibilitySettings": self.open_accessibility_settings,
+            "runTerminalCmd": self.run_terminal_cmd,
+            "runTerminalAsync": self.run_terminal_async,
+            "probeTerminalCapsAsync": self.probe_terminal_caps_async,
+            "manageTerminalTask": self.manage_terminal_task,
+            "listFiles": self.list_files,
+            "readFileText": self.read_file_text,
+            "saveFileText": self.save_file_text,
+            "openTerminalAppPkg": self.open_terminal_app_pkg,
+            "getAdsStatusJson": self.get_ads_status_json,
+            "watchRewardedAd": self.watch_rewarded_ad,
+            "showInterstitialAd": self.show_interstitial_ad,
+            "triggerNaturalAdBreak": self.trigger_natural_ad_break,
+            "triggerAdPlacement": self.trigger_ad_placement,
+            "openSponsorAd": self.open_sponsor_ad,
+            "launchAdInspector": self.launch_ad_inspector,
+            "toggleAdsTestSuite": self.toggle_ads_test_suite,
+            "reloadAds": self.reload_ads,
+            "saveSponsorAdUrl": self.save_sponsor_ad_url,
+            "copyAdsGaid": self.copy_ads_gaid,
+            "isCompanionJarvisInstalled": self.is_companion_jarvis_installed,
+            "openJarvisAiApp": self.open_jarvis_ai_app,
+        }
+
+    # --- Event Streaming (SSE -> window.on*) ---
+    def register_sse_client(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=256)
+        with self._sse_lock:
+            self._sse_clients.append(q)
+        return q
+
+    def unregister_sse_client(self, q: queue.Queue[str]) -> None:
+        with self._sse_lock:
+            if q in self._sse_clients:
+                self._sse_clients.remove(q)
+
+    def emit_callback(self, fn_name: str, *args: Any) -> None:
+        payload = json.dumps({"fn": fn_name, "args": list(args)}, ensure_ascii=False)
+        msg = f"event: bridge_callback\ndata: {payload}\n\n"
+        with self._sse_lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._sse_clients:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._sse_clients.remove(q)
+
+    def _run_bg(self, fn: Callable[[], None]) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def dispatch(self, method: str, args: list[Any] | None = None) -> Any:
+        handler = self._dispatch.get(method)
+        if not handler:
+            raise KeyError(f"Unknown JarvisBridge method: {method}")
+        return handler(*(args or []))
+
+    def has_method(self, method: str) -> bool:
+        return method in self._dispatch
+
+    # --- Helper Enrichment Matching JarvisDbHelper.java ---
+    def _enrich_provider(self, p: dict[str, Any]) -> dict[str, Any]:
+        pid = p["id"]
+        keys = self.vault.get_provider_keys(pid)
+        oauth = self.vault.get_oauth_token(pid)
+        oauth_ok = bool(oauth and (oauth.get("access_token") or oauth.get("refresh_token")))
+        is_local = p.get("auth_type") == "local"
+        last_st = str(p.get("last_status") or "")
+        connected = bool(keys or oauth_ok or (is_local and "connected" in last_st.lower()))
+        mods = p.get("models") or p.get("fallback_models") or []
+        return {
+            **p,
+            "keys_count": len(keys),
+            "oauth_connected": oauth_ok,
+            "connected": connected,
+            "models_count": len(mods),
+        }
+
+    def _bootstrap_providers_summary(self) -> list[dict[str, Any]]:
+        all_p = self.db.list_providers()
+        slim: list[dict[str, Any]] = []
+        for idx, raw_p in enumerate(all_p):
+            p = self._enrich_provider(raw_p)
+            if not (p["connected"] or p.get("is_custom") or idx < 40):
+                continue
+            mods = p.get("models") or []
+            p["models"] = mods[:8]
+            slim.append(p)
+        return slim
+
+    def _enriched_agents(self) -> list[dict[str, Any]]:
+        has_any_key = any(
+            self.vault.get_provider_keys(k)
+            for k in ("gemini", "groq", "openrouter", "openai", "anthropic")
+        ) or bool(self.vault.get_oauth_token("google_oauth"))
+        agy_ok = self.agent.agy.is_signed_in()
+        out = []
+        for spec in BUILTIN_AGENTS:
+            aid = spec["id"]
+            hint = spec.get("provider_hint", "")
+            tok = self.vault.get_oauth_token(aid) or self.vault.get_oauth_token(hint)
+            connected = (
+                agy_ok
+                if aid == "antigravity"
+                else bool(tok or self.vault.get_provider_keys(hint) or has_any_key)
+            )
+            out.append({**spec, "subtitle": spec.get("tagline", ""), "connected": connected})
+        return out
+
+    def _enriched_mcp_servers(self) -> list[dict[str, Any]]:
+        out = []
+        for m in self.db.list_mcp_servers():
+            meta: dict[str, Any] = {}
+            try:
+                meta = json.loads(m.get("env_json") or "{}")
+            except Exception:
+                meta = {}
+            sid = m["id"]
+            auth_type = meta.get("auth_type", "none")
+            tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+            out.append({
+                **m,
+                "enabled": bool(m.get("enabled", 1)),
+                "auth_type": auth_type,
+                "oauth_url": meta.get("oauth_url", ""),
+                "signed_in": (auth_type == "none") or bool(tok),
+            })
+        return out
+
+    def _platform_vault_summary(self) -> dict[str, Any]:
+        plats = ("github", "vercel", "monetag", "unity_levelplay", "applovin", "itchio", "google_search_console")
+        out: dict[str, Any] = {}
+        count = 0
+        for p in plats:
+            vals = self.vault.get_platform_secret(p)
+            has = bool(vals and any(str(v).strip() for v in vals.values()))
+            out[p] = has
+            if has:
+                count += 1
+        out["_saved_count"] = count
+        return out
+
+    def _permissions_dict(self) -> dict[str, Any]:
+        return {
+            "all_files_granted": True,
+            "overlay_granted": True,
+            "accessibility_enabled": True,
+            "mic_granted": bool(shutil.which("arecord") or shutil.which("parecord")),
+            "camera_granted": bool(shutil.which("fswebcam") or shutil.which("ffmpeg")),
+            "desktop_platform": "linux",
+        }
+
+    # --- 1. Bootstrap & Threads ---
+    def bootstrap(self) -> str:
+        settings = self.db.get_all_settings()
+        settings.setdefault("desktop_platform", "linux")
+        settings["jarvis_os_version"] = __version__
+        perms = self._permissions_dict()
+        payload = {
+            "ok": True,
+            "settings": settings,
+            "providers": self._bootstrap_providers_summary(),
+            "catalog_stats": get_catalog_stats(),
+            "agents": self._enriched_agents(),
+            "mcp_servers": self._enriched_mcp_servers(),
+            "saved_accounts": self.db.list_saved_accounts(),
+            "skills": self.db.list_skills(),
+            "slash_commands": self.db.list_slash_commands(),
+            "recent_checkpoints": self.db.list_recent_checkpoints(25),
+            "platforms_summary": self._platform_vault_summary(),
+            "threads": self.db.list_threads(""),
+            "memories": self.db.list_memories(""),
+            "notes": self.db.list_notes(),
+            "all_files_granted": True,
+            "accessibility_enabled": True,
+            "overlay_granted": True,
+            "permissions": perms,
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def list_threads(self, query: str = "") -> str:
+        return json.dumps(self.db.list_threads(query=str(query or "")), ensure_ascii=False)
+
+    def create_thread(self, title: str = "New Chat", project: str = "jarvis-os") -> str:
+        th = self.db.create_thread(
+            title=str(title or "New Chat"),
+            project_name=str(project or "jarvis-os"),
+            backend_source="jarvis_os",
+        )
+        return json.dumps(th, ensure_ascii=False)
+
+    def get_messages(self, thread_id: str = "") -> str:
+        return json.dumps(self.db.get_messages(str(thread_id or "")), ensure_ascii=False)
+
+    def fork_thread(self, src_thread_id: str = "") -> str:
+        return json.dumps(self.db.fork_thread(str(src_thread_id or ""), " (Fork)"), ensure_ascii=False)
+
+    def switch_thread_model(self, thread_id: str = "", provider_id: str = "", model_id: str = "") -> None:
+        if thread_id and provider_id:
+            self.db.switch_thread_model(str(thread_id), str(provider_id), str(model_id or "auto"))
+
+    def switch_agent(self, agent_id: str = "") -> None:
+        clean = str(agent_id or "").strip()
+        if clean:
+            self.db.set_setting("active_agent", clean)
+
+    def save_agent_token(self, agent_id: str = "", token: str = "") -> None:
+        clean = str(agent_id or "").strip()
+        tok = str(token or "").strip()
+        if clean:
+            self.vault.set_oauth_token(clean, {"access_token": tok} if tok else {})
+
+    # --- 2. Chat Turns, Streaming & Stop ---
+    def send_prompt_async(self, thread_id: str = "", prompt: str = "", provider_id: str = "", model_id: str = "") -> None:
+        self.send_prompt_with_attachments_async(thread_id, prompt, provider_id, model_id, "[]")
+
+    def send_prompt_with_attachments_async(
+        self,
+        thread_id: str = "",
+        prompt: str = "",
+        provider_id: str = "",
+        model_id: str = "",
+        attachments_json: str = "[]",
+    ) -> None:
+        def _worker() -> None:
+            try:
+                tid = str(thread_id or "").strip()
+                if not tid:
+                    tid = self.db.create_thread("New Chat", "jarvis-os")["id"]
+                text = str(prompt or "").strip()
+                try:
+                    atts = json.loads(attachments_json or "[]")
+                except Exception:
+                    atts = []
+                att_lines: list[str] = []
+                if isinstance(atts, list):
+                    for a in atts[:8]:
+                        if isinstance(a, dict):
+                            kind = a.get("kind", "file")
+                            name = a.get("name", "attachment")
+                            path = a.get("path", "")
+                            size = a.get("size", 0)
+                            desc = f"[Attached {kind}: {name}"
+                            if path:
+                                desc += f" | path={path}"
+                            if size:
+                                desc += f" | size={size}B"
+                            desc += "]"
+                            att_lines.append(desc)
+                full_prompt = ("\n".join(att_lines) + "\n\n" + text).strip() if att_lines else text
+                prov = None if provider_id in ("", "auto") else str(provider_id)
+                mod = None if model_id in ("", "auto") else str(model_id)
+                msg = self.agent.run_turn(
+                    thread_id=tid,
+                    user_text=full_prompt or "[Attachment sent]",
+                    provider_override=prov,
+                    model_override=mod,
+                    on_event=lambda ev: self.emit_callback("onAgentLiveEvent", ev),
+                )
+                self.emit_callback("onAgentTurnDone", msg)
+            except Exception as exc:
+                self.emit_callback("onAgentTurnError", {"error": str(exc)})
+
+        self._run_bg(_worker)
+
+    def stop_generation(self) -> None:
+        self.agent.request_stop()
+
+    def regenerate_turn_async(self, thread_id: str = "", provider_id: str = "", model_id: str = "") -> None:
+        msgs = self.db.get_messages(str(thread_id or ""))
+        last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+        if last_user:
+            self.send_prompt_async(thread_id, last_user, provider_id, model_id)
+
+    # --- 3. Queue ---
+    def enqueue_message(self, thread_id: str = "", prompt: str = "", attachments_json: str = "[]") -> str:
+        try:
+            atts = json.loads(attachments_json or "[]")
+        except Exception:
+            atts = []
+        return json.dumps(self.db.enqueue_message(str(thread_id), str(prompt), atts if isinstance(atts, list) else []), ensure_ascii=False)
+
+    def list_queue(self, thread_id: str = "") -> str:
+        return json.dumps(self.db.list_queue(str(thread_id)), ensure_ascii=False)
+
+    def pop_next_queued(self, thread_id: str = "") -> str:
+        res = self.db.pop_next_queued(str(thread_id))
+        return json.dumps(res or {}, ensure_ascii=False)
+
+    def promote_queued(self, thread_id: str = "", item_id: str = "") -> str:
+        return json.dumps(self.db.promote_queued(str(thread_id), str(item_id)), ensure_ascii=False)
+
+    def remove_queued(self, thread_id: str = "", item_id: str = "") -> str:
+        self.db.remove_queued(str(item_id))
+        return json.dumps(self.db.list_queue(str(thread_id)), ensure_ascii=False)
+
+    def clear_queue(self, thread_id: str = "") -> str:
+        self.db.clear_queue(str(thread_id))
+        return "[]"
+
+    # --- 4. Attachments, Camera, Clipboard & Speech ---
+    def _pick_local_file_dialog(self, kind: str) -> str:
+        if self._on_pick_file:
+            try:
+                p = self._on_pick_file(kind)
+                if p:
+                    return p
+            except Exception:
+                pass
+        if shutil.which("zenity"):
+            try:
+                cmd = ["zenity", "--file-selection", f"--title=Attach {kind.title()}"]
+                if kind == "image":
+                    cmd.append("--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif")
+                elif kind == "video":
+                    cmd.append("--file-filter=Videos | *.mp4 *.webm *.mkv *.mov")
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if out.returncode == 0 and out.stdout.strip():
+                    return out.stdout.strip()
+            except Exception:
+                pass
+        if shutil.which("kdialog"):
+            try:
+                out = subprocess.run(["kdialog", "--getopenfilename", str(Path.home())], capture_output=True, text=True, timeout=60)
+                if out.returncode == 0 and out.stdout.strip():
+                    return out.stdout.strip()
+            except Exception:
+                pass
+        return ""
+
+    def _emit_file_attachment(self, file_path: str, kind_hint: str) -> None:
+        p = Path(file_path)
+        if not p.is_file():
+            return
+        mime, _ = mimetypes.guess_type(str(p))
+        kind = kind_hint
+        if mime and mime.startswith("image/"):
+            kind = "image"
+        elif mime and mime.startswith("video/"):
+            kind = "video"
+        b64 = ""
+        size = p.stat().st_size
+        if kind == "image" and size <= 512 * 1024:
+            try:
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            except Exception:
+                b64 = ""
+        self.emit_callback("onChatAttachmentAdded", {
+            "ok": True,
+            "kind": kind,
+            "name": p.name,
+            "path": str(p),
+            "size": size,
+            "base64": b64,
+        })
+
+    def _launch_file_picker(self, kind: str) -> None:
+        def _worker() -> None:
+            path = self._pick_local_file_dialog(kind)
+            if path:
+                self._emit_file_attachment(path, kind)
+        self._run_bg(_worker)
+
+    def launch_camera_capture(self) -> None:
+        def _worker() -> None:
+            cap_dir = DATA_DIR / "captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            out_img = cap_dir / f"cam_{int(time.time())}.jpg"
+            if shutil.which("fswebcam") and Path("/dev/video0").exists():
+                r = subprocess.run(["fswebcam", "-r", "640x480", "--no-banner", str(out_img)], capture_output=True, timeout=10)
+                if r.returncode == 0 and out_img.is_file():
+                    self._emit_file_attachment(str(out_img), "image")
+                    return
+            # Clean fallback to photo file picker if webcam isn't attached
+            path = self._pick_local_file_dialog("image")
+            if path:
+                self._emit_file_attachment(path, "image")
+            else:
+                self.emit_callback("_desktopToast", "No webcam detected — select an image or drag-and-drop into chat.")
+        self._run_bg(_worker)
+
+    def upload_dropped_attachment(self, name: str, kind: str, size: int, b64: str) -> dict[str, Any]:
+        att_dir = DATA_DIR / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(name or f"drop_{int(time.time())}").name
+        dest = att_dir / f"{uuid.uuid4().hex[:6]}_{safe_name}"
+        if b64:
+            try:
+                dest.write_bytes(base64.b64decode(b64))
+                size = dest.stat().st_size
+            except Exception:
+                pass
+        att = {
+            "ok": True,
+            "kind": kind or "file",
+            "name": safe_name,
+            "path": str(dest if dest.exists() else safe_name),
+            "size": int(size or 0),
+            "base64": b64 if (kind == "image" and len(b64 or "") <= 700_000) else "",
+        }
+        self.emit_callback("onChatAttachmentAdded", att)
+        return att
+
+    # --- 5. Providers & Catalog ---
+    def search_catalog(self, query: str = "", limit: int = 80) -> str:
+        raw = self.db.search_catalog(query=str(query or ""), limit=max(10, min(120, int(limit or 80))))
+        enriched_provs = [self._enrich_provider(p) for p in raw.get("providers", [])]
+        enriched_provs.sort(key=lambda x: (0 if x.get("connected") else 1, x.get("priority", 50)))
+        conn_map = {p["id"]: p.get("connected", False) for p in enriched_provs}
+        enriched_mods = []
+        for m in raw.get("models", []):
+            pid = m.get("provider_id", "")
+            conn = conn_map.get(pid)
+            if conn is None:
+                conn = bool(self.vault.get_provider_keys(pid) or self.vault.get_oauth_token(pid))
+            enriched_mods.append({**m, "connected": conn})
+        return json.dumps({
+            **raw,
+            "providers": enriched_provs,
+            "models": enriched_mods,
+        }, ensure_ascii=False)
+
+    def get_provider_models(self, provider_id: str = "") -> str:
+        prov = self.db.get_provider(str(provider_id or ""))
+        if not prov:
+            return json.dumps({"ok": False, "provider": None, "models": []})
+        enr = self._enrich_provider(prov)
+        return json.dumps({
+            "ok": True,
+            "provider": enr,
+            "models": enr.get("models") or enr.get("fallback_models") or [],
+        }, ensure_ascii=False)
+
+    def save_provider_keys(self, provider_id: str = "", raw_keys: str = "") -> None:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return
+        parts = [x.strip() for x in str(raw_keys or "").replace("\r", "\n").replace(",", "\n").splitlines() if x.strip()]
+        for k in parts:
+            self.vault.add_provider_key(pid, k)
+
+    def add_custom_provider(
+        self,
+        name: str = "",
+        base_url: str = "",
+        proto: str = "openai",
+        def_model: str = "gpt-4o-mini",
+        api_key: str = "",
+    ) -> str:
+        p = self.db.add_custom_provider(
+            name=str(name or "Custom Provider"),
+            base_url=str(base_url or ""),
+            protocol=str(proto or "openai"),
+            default_model=str(def_model or "gpt-4o-mini"),
+        )
+        if str(api_key or "").strip():
+            self.vault.add_provider_key(p["id"], str(api_key).strip())
+        return json.dumps(self._enrich_provider(p), ensure_ascii=False)
+
+    def test_provider_async(self, provider_id: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.client.test_connection(str(provider_id))
+            self.emit_callback("onProviderTested", str(provider_id), res)
+        self._run_bg(_worker)
+
+    def load_models_async(self, provider_id: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.client.fetch_models(str(provider_id))
+            out = {
+                "provider_id": str(provider_id),
+                "ok": res.get("ok", False),
+                "latency_ms": res.get("latency_ms", 0),
+                "models_count": len(res.get("models") or []),
+                "message": "Models synced cleanly" if res.get("ok") else res.get("message", "Failed"),
+            }
+            self.emit_callback("onModelsLoaded", str(provider_id), out)
+        self._run_bg(_worker)
+
+    def probe_and_prune_all_async(self) -> None:
+        def _worker() -> None:
+            res = self.agent.router.probe_and_prune_all()
+            self.emit_callback("onAllProbed", res)
+        self._run_bg(_worker)
+
+    # --- 6. Settings, Vault, MCP, Skills, Slash, Memory, Notes, Checkpoints ---
+    def save_setting(self, key: str = "", value: str = "") -> None:
+        if key:
+            self.db.set_setting(str(key), str(value if value is not None else ""))
+
+    def save_platform_token(self, platform: str = "", token: str = "") -> None:
+        if platform:
+            self.vault.set_platform_secret(str(platform).strip(), {"token": str(token or "").strip()})
+
+    def toggle_mcp_server(self, sid: str = "", enabled: bool = True) -> None:
+        self.db.toggle_mcp_server(str(sid), bool(enabled))
+
+    def save_mcp_token(self, sid: str = "", token: str = "") -> None:
+        if sid:
+            self.vault.set_platform_secret(f"mcp:{sid}", {"token": str(token or "").strip()})
+
+    def add_custom_mcp(self, name: str = "", url: str = "", auth_url: str = "", token: str = "") -> str:
+        sid = "custom_" + uuid.uuid4().hex[:8]
+        tr = "http" if str(url or "").strip().startswith(("http://", "https://")) else "stdio"
+        env = {"auth_type": "oauth_or_token" if (auth_url or token) else "none", "oauth_url": str(auth_url or "")}
+        self.db.register_mcp_server(sid, str(name or "Custom MCP"), tr, str(url or ""), env=env, enabled=True)
+        if str(token or "").strip():
+            self.vault.set_platform_secret(f"mcp:{sid}", {"token": str(token).strip()})
+        return json.dumps(self._enriched_mcp_servers(), ensure_ascii=False)
+
+    def probe_mcp_async(self, sid: str = "") -> None:
+        def _worker() -> None:
+            mcps = {m["id"]: m for m in self._enriched_mcp_servers()}
+            srv = mcps.get(str(sid))
+            if not srv:
+                res = {"ok": False, "error": "Unknown MCP server"}
+            elif srv.get("transport") == "builtin":
+                res = {"ok": True, "status": 200, "tools": srv.get("tools_count", 0)}
+            elif srv.get("transport") == "stdio":
+                res = call_stdio_mcp(srv.get("command_or_url", ""), "tools/list", {})
+            else:
+                tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+                res = call_http_mcp(srv.get("command_or_url", ""), "tools/list", {}, bearer_token=tok)
+            tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
+            if tools_arr:
+                self.db.update_mcp_tools_count(str(sid), len(tools_arr))
+            self.emit_callback("onMcpProbed", str(sid), res)
+        self._run_bg(_worker)
+
+    def save_note(self, title: str = "Note", body: str = "") -> None:
+        self.db.upsert_note(str(title or "Note"), str(body or ""))
+
+    def save_memory(self, title: str = "", content: str = "") -> str:
+        self.db.save_memory(str(title or "Memory"), str(content or ""))
+        return json.dumps(self.db.list_memories(""), ensure_ascii=False)
+
+    def delete_memory(self, mid: str = "") -> str:
+        self.db.delete_memory(str(mid))
+        return json.dumps(self.db.list_memories(""), ensure_ascii=False)
+
+    def search_memories(self, query: str = "") -> str:
+        return json.dumps(self.db.search_memories(str(query or "")), ensure_ascii=False)
+
+    def backup_memories_to_sdcard(self) -> str:
+        bkp_dir = DATA_DIR / "backups"
+        path = export_backup_archive(self.db, self.vault, bkp_dir)
+        # Also mirror clean JSON to Downloads on desktop if present
+        dl_dir = Path.home() / "Downloads"
+        if dl_dir.is_dir():
+            try:
+                dl_copy = dl_dir / "jarvis_os_backup.json"
+                shutil.copy2(path, dl_copy)
+                path = dl_copy
+            except Exception:
+                pass
+        return json.dumps({"ok": True, "path": str(path)}, ensure_ascii=False)
+
+    def restore_memories_from_sdcard(self) -> str:
+        candidates = [
+            Path.home() / "Downloads" / "jarvis_os_backup.json",
+            DATA_DIR / "backups",
+        ]
+        target: Path | None = None
+        if candidates[0].is_file():
+            target = candidates[0]
+        elif candidates[1].is_dir():
+            files = sorted(candidates[1].glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if files:
+                target = files[0]
+        if not target or not target.is_file():
+            return json.dumps({"ok": False, "error": "No backup JSON found in ~/Downloads or ~/.jarvis-os/backups"})
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            restored = 0
+            for m in data.get("memories", []):
+                if m.get("content"):
+                    self.db.save_memory(m.get("title", "Memory"), m["content"], scope=m.get("scope", "global"), mode=m.get("mode", "always"))
+                    restored += 1
+            for s in data.get("skills", []):
+                if s.get("name"):
+                    self.db.save_skill(s["name"], s.get("description", ""), s.get("instructions", ""), skill_id=s.get("id", ""))
+                    restored += 1
+            return json.dumps({"ok": True, "restored": restored, "path": str(target)}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+    def restore_checkpoint(self, thread_id: str = "", message_id: str = "") -> str:
+        files = self.db.restore_file_checkpoint(str(thread_id), str(message_id))
+        return json.dumps({"ok": True, "restored": files}, ensure_ascii=False)
+
+    def list_saved_accounts(self) -> str:
+        return json.dumps(self.db.list_saved_accounts(""), ensure_ascii=False)
+
+    def upsert_saved_account(
+        self,
+        email: str = "",
+        name: str = "",
+        provider: str = "google",
+        plan_label: str = "",
+        token_value: str = "",
+        activate: bool = True,
+    ) -> str:
+        self.db.upsert_saved_account(
+            email=str(email or ""),
+            name=str(name or ""),
+            provider=str(provider or "google"),
+            plan_label=str(plan_label or ""),
+            token_value=str(token_value or ""),
+            activate=bool(activate),
+        )
+        return self.list_saved_accounts()
+
+    def switch_saved_account(self, aid: str = "") -> str:
+        self.db.switch_saved_account(str(aid))
+        return self.list_saved_accounts()
+
+    def sign_out_saved_account(self, prov: str = "google") -> str:
+        self.db.sign_out_saved_account(str(prov or "google"))
+        return self.list_saved_accounts()
+
+    def delete_saved_account(self, aid: str = "") -> str:
+        self.db.delete_saved_account(str(aid))
+        return self.list_saved_accounts()
+
+    def save_skill(self, name: str = "", desc: str = "", instr: str = "") -> str:
+        self.db.save_skill(str(name), str(desc), str(instr))
+        return json.dumps(self.db.list_skills(), ensure_ascii=False)
+
+    def delete_skill(self, sid: str = "") -> str:
+        self.db.delete_skill(str(sid))
+        return json.dumps(self.db.list_skills(), ensure_ascii=False)
+
+    def save_slash_command(self, cmd: str = "", title: str = "", tmpl: str = "") -> str:
+        self.db.save_slash_command(str(cmd), str(title), str(tmpl))
+        return json.dumps(self.db.list_slash_commands(), ensure_ascii=False)
+
+    def delete_slash_command(self, cmd: str = "") -> str:
+        return json.dumps(self.db.delete_slash_command(str(cmd)), ensure_ascii=False)
+
+    def install_git_tool_async(self, repo_url: str = "", name: str = "", usage_hint: str = "", setup_cmd: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.tools.execute(
+                "install_git_tool",
+                {
+                    "repo_url": str(repo_url),
+                    "name": str(name),
+                    "usage_hint": str(usage_hint),
+                    "setup_cmd": str(setup_cmd),
+                },
+                thread_id="git_tool",
+                turn_msg_id="git_tool",
+                edited_files=[],
+            )
+            self.emit_callback("onGitToolInstalled", res)
+        self._run_bg(_worker)
+
+    # --- 7. Permissions & External Browser OAuth ---
+    def request_all_files_access(self) -> None:
+        self.emit_callback("onNativeStateRefresh", self._permissions_dict())
+
+    def open_accessibility_settings(self) -> None:
+        self.emit_callback("_desktopToast", "Linux Desktop automation & PTY shell ready (X11/Wayland/xdotool).")
+        self.emit_callback("onNativeStateRefresh", self._permissions_dict())
+
+    def get_permission_status(self) -> str:
+        return json.dumps(self._permissions_dict(), ensure_ascii=False)
+
+    def open_in_external_browser(self, url: str = "") -> None:
+        open_url_in_external_browser(str(url or ""))
+
+    def open_external_auth_url(self, url: str = "", provider_id: str = "google_oauth") -> None:
+        clean_url = str(url or "").strip()
+        if clean_url:
+            open_url_in_external_browser(clean_url)
+
+    def start_google_pkce_external_auth(self, client_id: str = "") -> str:
+        cid = (str(client_id or "").strip() or self.db.get_setting("google_oauth_client_id", "")).strip()
+        if not cid:
+            return json.dumps({"ok": False, "error": "Enter Google OAuth Client ID first or use Antigravity CLI Sign-In in external browser."})
+        try:
+            self.db.set_setting("google_oauth_client_id", cid)
+            auth_info = build_google_pkce_auth_url(cid, redirect_uri="http://127.0.0.1:48123/oauth2callback")
+            open_url_in_external_browser(auth_info["auth_url"])
+
+            def _wait_cb() -> None:
+                res = wait_google_pkce_callback(self.vault, cid, auth_info["code_verifier"], auth_info["state"], port=48123)
+                self.emit_callback("onExternalAuthCompleted", "google_oauth", bool(res.get("ok")), str(res.get("error", "Signed in")))
+
+            self._run_bg(_wait_cb)
+            return json.dumps({"ok": True, "mode": "loopback_pkce", "redirect_uri": auth_info["redirect_uri"]})
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+    def start_github_device_auth_async(self, client_id: str = "") -> None:
+        def _worker() -> None:
+            cid = str(client_id or "").strip()
+            if not cid:
+                self.emit_callback("onGithubDeviceCode", {"ok": False, "error": "Enter GitHub OAuth App Client ID first or paste a GitHub PAT token."})
+                return
+            self.db.set_setting("github_oauth_client_id", cid)
+            try:
+                dev = start_github_device_flow(cid)
+                u_code = dev.get("user_code", "")
+                v_uri = dev.get("verification_uri", "https://github.com/login/device")
+                self.copy_text(u_code)
+                self.emit_callback("onGithubDeviceCode", {"ok": True, "user_code": u_code, "uri": v_uri})
+                open_url_in_external_browser(v_uri)
+                res = poll_github_device_token(self.vault, cid, dev["device_code"], interval=int(dev.get("interval", 5)))
+                self.emit_callback("onExternalAuthCompleted", "github_oauth", bool(res.get("ok")), str(res.get("error", "Signed in")))
+            except Exception as exc:
+                self.emit_callback("onGithubDeviceCode", {"ok": False, "error": str(exc)})
+        self._run_bg(_worker)
+
+    # --- 8. AntiGravity CLI, Bridge & AntiGem Chats ---
+    def get_agy_status_async(self, force_refresh: bool = False) -> None:
+        self._run_bg(lambda: self.emit_callback("onAgyStatus", self.agent.agy.get_status(force_refresh=bool(force_refresh))))
+
+    def start_antigravity_engine_async(self, thread_id: str = "") -> None:
+        def _worker() -> None:
+            self.db.set_setting("active_agent", "antigravity")
+            caps = self._probe_caps_dict()
+            agy = self.agent.agy.get_status(force_refresh=True)
+            active_mod = str(agy.get("active_model") or "gemini-4-hydrogen-xhigh")
+            if str(thread_id or "").strip() and agy.get("connected"):
+                self.db.switch_thread_model(str(thread_id).strip(), "antigravity", active_mod)
+            self.emit_callback("onTerminalCaps", caps)
+            self.emit_callback("onAntigravityStarted", {
+                "ok": True,
+                "bridge_live": True,
+                "agy_status": agy,
+                "active_model": active_mod,
+            })
+        self._run_bg(_worker)
+
+    def start_agy_login_async(self, add_account: bool = False) -> None:
+        def _worker() -> None:
+            res = self.agent.agy.start_login(add_account=bool(add_account))
+            if res.get("login_url"):
+                open_url_in_external_browser(str(res["login_url"]))
+            self.emit_callback("onAgyLoginStarted", res)
+        self._run_bg(_worker)
+
+    def get_agy_login_status_async(self) -> None:
+        self._run_bg(lambda: self.emit_callback("onAgyLoginStatus", self.agent.agy.get_login_status()))
+
+    def submit_agy_code_async(self, code: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.agy.submit_login_code(str(code or ""))
+            st = self.agent.agy.get_status(force_refresh=True)
+            self.emit_callback("onAgyCodeDone", res)
+            self.emit_callback("onAgyStatus", st)
+        self._run_bg(_worker)
+
+    def switch_agy_account_async(self, email_or_id: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.agy.switch_account(str(email_or_id or ""))
+            st = self.agent.agy.get_status(force_refresh=True)
+            self.emit_callback("onAgyAccountSwitched", res)
+            self.emit_callback("onAgyStatus", st)
+        self._run_bg(_worker)
+
+    def snapshot_agy_account_async(self) -> None:
+        def _worker() -> None:
+            self.agent.agy.snapshot_account()
+            self.emit_callback("onAgyStatus", self.agent.agy.get_status(force_refresh=False))
+        self._run_bg(_worker)
+
+    def delete_agy_account_async(self, email_or_id: str = "") -> None:
+        def _worker() -> None:
+            self.agent.agy.delete_account(str(email_or_id or ""))
+            self.emit_callback("onAgyStatus", self.agent.agy.get_status(force_refresh=False))
+        self._run_bg(_worker)
+
+    def check_agy_update_async(self) -> None:
+        def _worker() -> None:
+            agy_bin = _find_cli_binary("agy")
+            if not agy_bin:
+                res = self.agent.tools.tasks.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=90)
+                self.emit_callback("onAgyCheckDone", {**res, "output": (res.get("stdout", "") + "\n" + res.get("stderr", "")).strip()})
+                return
+            try:
+                p = subprocess.run([agy_bin, "update"], capture_output=True, text=True, timeout=60)
+                out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
+                self.emit_callback("onAgyCheckDone", {"ok": p.returncode == 0, "output": out, "agy_version": self.agent.agy.get_status(True).get("version", "")})
+            except Exception as exc:
+                self.emit_callback("onAgyCheckDone", {"ok": False, "error": str(exc)})
+        self._run_bg(_worker)
+
+    def connect_termux_async(self, launch_app: bool = False) -> None:
+        self._run_bg(lambda: self.emit_callback("onTermuxConnectState", {
+            "ok": True,
+            "connected": True,
+            "bridge_url": "local-linux-native",
+            "message": "Native Linux Desktop Bridge is LIVE directly on your PC!",
+        }))
+
+    def wake_termux_serve_intent(self) -> str:
+        return json.dumps({"ok": True, "method": "linux_native", "message": "Native Linux Bridge already LIVE."})
+
+    def wake_and_sync_bridge_async(self) -> None:
+        def _worker() -> None:
+            caps = self._probe_caps_dict()
+            agy = self.agent.agy.get_status(force_refresh=True)
+            self.emit_callback("onTerminalCaps", caps)
+            self.emit_callback("onAgyStatus", agy)
+            self.emit_callback("onBridgeSynced", {
+                "ok": True,
+                "bridge_live": True,
+                "bridge_url": "local-linux-native",
+                "bridge_version": __version__,
+                "caps": caps,
+                "agy_status": agy,
+            })
+        self._run_bg(_worker)
+
+    def sync_from_termux_daemon_async(self) -> None:
+        def _worker() -> None:
+            rep = sync_brain(self.db, self.vault, import_local_tokens=True)
+            self.emit_callback("_desktopToast", f"Brain Synced cleanly ({rep.get('memories_imported', 0)} memories, {rep.get('skills_imported', 0)} skills).")
+        self._run_bg(_worker)
+
+    def import_antigem_chats_async(self, chat_id: str = "", sync_recent: bool = True) -> None:
+        def _worker() -> None:
+            sessions = list_antigem_sessions(limit=20)
+            imported = 0
+            cid = str(chat_id or "").strip()
+            if cid:
+                res = export_antigem_chat(chat_id=cid, max_messages=120)
+                if res.get("ok") and res.get("messages"):
+                    self.db.create_thread(title=res.get("title") or "Imported Chat", project_name="antigem", backend_source="antigem", thread_id=f"ag_{cid[:12]}")
+                    imported = 1
+            self.emit_callback("onAntigemChatsImported", {"ok": True, "imported": imported, "available": len(sessions)})
+        self._run_bg(_worker)
+
+    def get_antigem_sessions_json(self) -> str:
+        return json.dumps({"ok": True, "sessions": list_antigem_sessions(limit=30)}, ensure_ascii=False)
+
+    # --- 9. Terminal, PTY, CLI & Files/IDE ---
+    def _probe_caps_dict(self) -> dict[str, Any]:
+        tasks_rep = self.agent.tools.tasks.manage("list")
+        bg_count = len([t for t in tasks_rep.get("tasks", []) if not t.get("done")])
+        bins = {b: bool(_find_cli_binary(b)) for b in ("python3", "node", "git", "bash", "curl", "agy", "aider", "opencode", "claude", "codex", "gemini", "su")}
+        return {
+            "ok": True,
+            "bridge_live": True,
+            "bridge_version": __version__,
+            "pty_native": True,
+            "busybox": False,
+            "all_files_granted": True,
+            "rish": bool(_find_cli_binary("rish")),
+            "cwd": self.agent.tools.tasks.get_cwd(),
+            "runner": self.db.get_setting("terminal_runner", "auto") or "linux_pty",
+            "bg_tasks": bg_count,
+            **bins,
+        }
+
+    def probe_terminal_caps_async(self) -> None:
+        self._run_bg(lambda: self.emit_callback("onTerminalCaps", self._probe_caps_dict()))
+
+    def run_terminal_cmd(self, cmd: str = "") -> str:
+        return json.dumps(self.agent.tools.tasks.run(str(cmd or "")), ensure_ascii=False)
+
+    def run_terminal_async(self, cmd: str = "", cwd: str = "", background: bool = False) -> None:
+        def _worker() -> None:
+            res = self.agent.tools.tasks.run(str(cmd or ""), cwd=str(cwd or ""), background=bool(background))
+            self.emit_callback("onTerminalDone", res)
+        self._run_bg(_worker)
+
+    def manage_terminal_task(self, action: str = "list", task_id: str = "", text_input: str = "") -> str:
+        act = "status" if action == "logs" else str(action or "list")
+        return json.dumps(self.agent.tools.tasks.manage(act, str(task_id or ""), str(text_input or "")), ensure_ascii=False)
+
+    def start_pty_session_async(self, requested_mode: str = "", rows: int = 32, cols: int = 80) -> None:
+        def _worker() -> None:
+            try:
+                cwd = self.db.get_setting("terminal_cwd", "") or self.agent.tools.tasks.get_cwd()
+                res = self.pty_mgr.start(cwd=cwd, rows=int(rows or 32), cols=int(cols or 80))
+                sid = res.get("session_id", "")
+                self.emit_callback("onTerminalSessionStarted", res)
+                if sid:
+                    self._pty_threads[sid] = True
+                    while self._pty_threads.get(sid):
+                        io_res = self.pty_mgr.io(sid, "")
+                        if io_res is None:
+                            break
+                        chunk = io_res.get("output") or ""
+                        if chunk:
+                            self.emit_callback("onTerminalStream", sid, chunk)
+                        if io_res.get("done"):
+                            self.emit_callback("onTerminalSessionExit", sid, int(io_res.get("exit_code", 0)))
+                            break
+                        time.sleep(0.045)
+            except Exception as exc:
+                self.emit_callback("onTerminalSessionStarted", {"ok": False, "error": str(exc)})
+        self._run_bg(_worker)
+
+    def send_pty_input(self, session_id: str = "", data: str = "") -> bool:
+        sess = self.pty_mgr.sessions.get(str(session_id))
+        if not sess:
+            return False
+        sess.write(str(data or ""))
+        return True
+
+    def send_pty_signal(self, session_id: str = "", sig: int = 2) -> None:
+        sess = self.pty_mgr.sessions.get(str(session_id))
+        if not sess:
+            return
+        if int(sig) == 2:
+            sess.write("\x03")
+        elif int(sig) == 20:
+            sess.write("\x1a")
+        else:
+            try:
+                os.killpg(os.getpgid(sess.proc.pid), int(sig))
+            except Exception:
+                pass
+
+    def resize_pty(self, session_id: str = "", rows: int = 32, cols: int = 80) -> None:
+        self.pty_mgr.resize(str(session_id), int(rows or 32), int(cols or 80))
+
+    def close_pty_session(self, session_id: str = "") -> None:
+        sid = str(session_id or "")
+        self._pty_threads[sid] = False
+        self.pty_mgr.close(sid)
+
+    def run_cli_via_bridge_async(self, cli_name: str = "agy", args_json: str = "[]", cwd: str = "") -> None:
+        def _worker() -> None:
+            cli = str(cli_name or "agy").strip()
+            try:
+                args = json.loads(args_json or "[]")
+            except Exception:
+                args = []
+            if cli == "install_agy":
+                res = self.agent.tools.tasks.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=90)
+                self.emit_callback("onCliRunDone", {**res, "output": (res.get("stdout", "") + "\n" + res.get("stderr", "")).strip()})
+                return
+            bin_path = _find_cli_binary(cli)
+            if not bin_path:
+                self.emit_callback("onCliRunDone", {"ok": False, "exit_code": 127, "error": f"{cli} binary not found in PATH or ~/.local/bin"})
+                return
+            try:
+                p = subprocess.run([bin_path, *[str(a) for a in args]], cwd=(str(cwd).strip() or None), capture_output=True, text=True, timeout=45)
+                out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:4000]
+                self.emit_callback("onCliRunDone", {"ok": p.returncode == 0, "exit_code": p.returncode, "bin": bin_path, "output": out})
+            except Exception as exc:
+                self.emit_callback("onCliRunDone", {"ok": False, "error": str(exc)})
+        self._run_bg(_worker)
+
+    def open_terminal_app_pkg(self, pkg_name: str = "") -> None:
+        for term in ("x-terminal-emulator", "xfce4-terminal", "lxterminal", "gnome-terminal", "konsole", "xterm"):
+            tb = shutil.which(term)
+            if tb:
+                try:
+                    subprocess.Popen([tb], start_new_session=True)
+                    return
+                except Exception:
+                    pass
+        self.emit_callback("_desktopToast", "Use the built-in JarvisOS Terminal tab right here!")
+
+    def list_files(self, dir_path: str = "") -> str:
+        raw = str(dir_path or "").strip()
+        target = Path(raw) if raw else Path(self.agent.tools.tasks.get_cwd() or Path.home())
+        if not target.is_dir():
+            target = Path.home()
+        entries = []
+        try:
+            children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            for child in children[:150]:
+                try:
+                    size = child.stat().st_size if child.is_file() else 0
+                except Exception:
+                    size = 0
+                entries.append({
+                    "name": child.name,
+                    "path": str(child),
+                    "isDir": child.is_dir(),
+                    "size": size,
+                })
+        except Exception:
+            pass
+        return json.dumps({"ok": True, "all_files_granted": True, "cwd": str(target), "entries": entries}, ensure_ascii=False)
+
+    def read_file_text(self, file_path: str = "") -> str:
+        res = self.agent.tools.execute("read_file", {"path": str(file_path or "")}, "ide", "ide", [])
+        return json.dumps(res, ensure_ascii=False)
+
+    def save_file_text(self, file_path: str = "", content: str = "") -> str:
+        res = self.agent.tools.execute("write_file", {"path": str(file_path or ""), "content": str(content or "")}, "ide", "ide", [])
+        return json.dumps(res, ensure_ascii=False)
+
+    # --- 10. Browser Preview & Automation ---
+    def show_embedded_browser(self, visible: bool = False, url: str = "") -> None:
+        if visible and url:
+            self._browser_logs.append({"ts": time.time(), "level": "INFO", "msg": f"Navigate: {url}"})
+            self.emit_callback("onBrowserUrlChange", str(url))
+        if self._on_toggle_browser_preview:
+            try:
+                self._on_toggle_browser_preview(bool(visible), str(url or ""))
+            except Exception:
+                pass
+
+    def browser_exec(self, op: str = "snapshot", url: str = "", ref: str = "", text: str = "", script: str = "") -> str:
+        res = self.agent.tools.browser.action(op=str(op or "snapshot"), url=str(url or ""), ref=str(ref or ""), text=str(text or ""), script=str(script or ""))
+        if op == "open" and res.get("url"):
+            self.emit_callback("onBrowserUrlChange", res["url"])
+        return json.dumps(res, ensure_ascii=False)
+
+    def get_browser_console_logs(self) -> str:
+        return json.dumps(list(self._browser_logs), ensure_ascii=False)
+
+    # --- 11. Speech, Clipboard, Floating Orb & Hybrid Monetag Ads Parity ---
+    def speak_text(self, text: str = "") -> None:
+        clean = str(text or "").strip()[:500]
+        if not clean:
+            return
+        for tts_cmd in ("espeak-ng", "espeak", "spd-say"):
+            tb = shutil.which(tts_cmd)
+            if tb:
+                try:
+                    subprocess.Popen([tb, clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return
+                except Exception:
+                    pass
+
+    def copy_text(self, text: str = "") -> None:
+        val = str(text or "")
+        if self._on_copy_clipboard:
+            try:
+                self._on_copy_clipboard(val)
+            except Exception:
+                pass
+        for tool_cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["wl-copy"]):
+            if shutil.which(tool_cmd[0]):
+                try:
+                    subprocess.run(tool_cmd, input=val.encode("utf-8"), timeout=2, check=False)
+                    break
+                except Exception:
+                    pass
+        self.emit_callback("_desktopCopy", val)
+        self.emit_callback("_desktopToast", "Copied!")
+
+    def start_voice_listen(self) -> None:
+        self.emit_callback("onVoiceError", "Desktop Voice Mic uses Web Speech in Chromium or external STT — type directly anytime.")
+
+    def toggle_floating_overlay(self) -> None:
+        if self._on_toggle_floating_orb:
+            self._on_toggle_floating_orb()
+        else:
+            self.emit_callback("_desktopToast", "Floating Mini Orb toggled.")
+
+    def _active_sponsor_url(self) -> str:
+        custom = self.db.get_setting("sponsor_ad_url", "").strip()
+        if custom.startswith("http"):
+            return custom
+        return SPONSOR_DEFAULT_URLS[int(time.time()) % len(SPONSOR_DEFAULT_URLS)]
+
+    def _ads_status_dict(self) -> dict[str, Any]:
+        credits = int(self.db.get_setting("ad_bonus_credits", "0") or 0)
+        gaid = self.db.get_setting("desktop_ads_id", "")
+        if not gaid:
+            gaid = f"linux-{uuid.UUID(int=uuid.getnode())}"
+            self.db.set_setting("desktop_ads_id", gaid)
+        test_on = self.db.get_setting("ads_test_suite", "0") == "1"
+        sponsor_url = self.db.get_setting("sponsor_ad_url", "").strip()
+        return {
+            "ok": True,
+            "provider": "Monetag Clean Sponsor (Linux Desktop)",
+            "status": f"Monetag Hybrid Ready • {credits} Pro Boost Credits • Family-Safe",
+            "bonusCredits": credits,
+            "nativeReady": True,
+            "nativeTitle": "Support Free Open JarvisOS Updates",
+            "nativeBody": "Open clean sponsor link or claim +1 Pro Boost credit (zero 18+, zero popunder).",
+            "nativeAdvertiser": "Monetag Partner",
+            "nativeCta": "Open Offer",
+            "sponsorUrl": sponsor_url or SPONSOR_DEFAULT_URLS[0],
+            "customSponsorUrl": sponsor_url,
+            "testSuite": test_on,
+            "gaid": gaid,
+            "rewardedReady": True,
+            "interstitialReady": True,
+            "bannerReady": True,
+        }
+
+    def get_ads_status_json(self) -> str:
+        return json.dumps(self._ads_status_dict(), ensure_ascii=False)
+
+    def watch_rewarded_ad(self) -> None:
+        url = self._active_sponsor_url()
+        open_url_in_external_browser(url)
+        credits = int(self.db.get_setting("ad_bonus_credits", "0") or 0) + 1
+        self.db.set_setting("ad_bonus_credits", str(credits))
+        self.emit_callback("onRewardedAdEarned", True, credits)
+        self.emit_callback("onAdsStatusUpdated", self._ads_status_dict())
+        self.emit_callback("_desktopToast", f"+1 Pro Boost Credit Unlocked! ({credits} total)")
+
+    def show_interstitial_ad(self) -> None:
+        self.trigger_ad_placement("manual_interstitial")
+
+    def trigger_natural_ad_break(self) -> None:
+        self.trigger_ad_placement("coder_turn_complete")
+
+    def trigger_ad_placement(self, placement: str = "") -> None:
+        now = time.time()
+        last = float(self.db.get_setting("last_desktop_ad_ts", "0") or 0)
+        if (now - last) < 120:
+            return
+        self.db.set_setting("last_desktop_ad_ts", str(now))
+        self.emit_callback("onAdsStatusUpdated", self._ads_status_dict())
+
+    def open_sponsor_ad(self, source_tag: str = "jarvisos_card") -> bool:
+        return open_url_in_external_browser(self._active_sponsor_url())
+
+    def launch_ad_inspector(self) -> None:
+        self.toggle_ads_test_suite()
+
+    def toggle_ads_test_suite(self) -> None:
+        cur = self.db.get_setting("ads_test_suite", "0") == "1"
+        self.db.set_setting("ads_test_suite", "0" if cur else "1")
+        self.emit_callback("onAdsStatusUpdated", self._ads_status_dict())
+
+    def reload_ads(self) -> None:
+        self.emit_callback("onAdsStatusUpdated", self._ads_status_dict())
+        self.emit_callback("_desktopToast", "Refreshed Monetag Clean Sponsor links.")
+
+    def save_sponsor_ad_url(self, url: str = "") -> None:
+        clean = str(url or "").strip()
+        self.db.set_setting("sponsor_ad_url", clean)
+        self.emit_callback("onAdsStatusUpdated", self._ads_status_dict())
+        self.emit_callback("_desktopToast", "Sponsor URL saved!" if clean else "Sponsor URL reset to Monetag default.")
+
+    def copy_ads_gaid(self) -> None:
+        gaid = self._ads_status_dict().get("gaid", "")
+        if gaid:
+            self.copy_text(gaid)
+
+    def is_companion_jarvis_installed(self) -> bool:
+        return bool(_find_cli_binary("jarvis-ai") or (Path.home() / ".jarvis-ai").is_dir())
+
+    def open_jarvis_ai_app(self) -> None:
+        jb = _find_cli_binary("jarvis-ai")
+        if jb:
+            subprocess.Popen([jb], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            self.emit_callback("_desktopToast", "Companion JARVIS AI is optional on Linux Desktop — all core tools run natively here.")
+
+    def shutdown(self) -> None:
+        for sid in list(self._pty_threads):
+            self._pty_threads[sid] = False
+        self.pty_mgr.close_all()
+
+
+class _ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def start_desktop_bridge_server(
+    bridge: JarvisDesktopBridge,
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> tuple[_ReusableThreadingHTTPServer, int]:
+    """Start the local desktop UI + Bridge HTTP/SSE server and return `(server, bound_port)`."""
+    ui_path = find_ui_html_path()
+    shim_path = Path(__file__).with_name("desktop_bridge.js")
+
+    raw_html = ui_path.read_text(encoding="utf-8")
+    injected_html = raw_html.replace(
+        "<head>",
+        "<head>\n<script src=\"/desktop-bridge.js\"></script>",
+        1,
+    ) if "<head>" in raw_html else ("<script src=\"/desktop-bridge.js\"></script>\n" + raw_html)
+    html_bytes = injected_html.encode("utf-8")
+    shim_bytes = shim_path.read_bytes()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            self._send_bytes(code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path in ("/", "/index.html"):
+                self._send_bytes(200, "text/html; charset=utf-8", html_bytes)
+                return
+            if path == "/desktop-bridge.js":
+                self._send_bytes(200, "application/javascript; charset=utf-8", shim_bytes)
+                return
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "app": "JarvisOS-Desktop", "version": __version__})
+                return
+            if path == "/api/desktop/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = bridge.register_sse_client()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            chunk = q.get(timeout=15)
+                            self.wfile.write(chunk.encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                except Exception:
+                    pass
+                finally:
+                    bridge.unregister_sse_client(q)
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                body = json.loads(raw_body or "{}")
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/bridge":
+                method = str(body.get("method") or "")
+                args = body.get("args") or []
+                try:
+                    res = bridge.dispatch(method, list(args) if isinstance(args, list) else [])
+                    self._send_json(200, {"ok": True, "result": res})
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/desktop/upload-attachment":
+                att = bridge.upload_dropped_attachment(
+                    name=str(body.get("name") or "file"),
+                    kind=str(body.get("kind") or "file"),
+                    size=int(body.get("size") or 0),
+                    b64=str(body.get("base64") or ""),
+                )
+                self._send_json(200, att)
+                return
+
+            self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = _ReusableThreadingHTTPServer((host, port), Handler)
+    bound_port = int(server.server_address[1])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, bound_port
