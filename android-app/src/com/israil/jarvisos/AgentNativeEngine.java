@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Environment;
 import android.text.Html;
+import android.util.Base64;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -432,10 +433,34 @@ public class AgentNativeEngine {
                 attNote.append("\n[Attached ").append(kind).append(" | name=").append(name)
                         .append(" | mime=").append(mime).append(" | size=").append(sz)
                         .append("B | path=").append(path).append("]");
+                if (!"image".equals(kind) && !"video".equals(kind) && !mime.startsWith("audio/") && sz > 0 && sz <= 49152) {
+                    String decodedText = "";
+                    try {
+                        if (!b64.isEmpty()) {
+                            byte[] rawB = Base64.decode(b64, Base64.DEFAULT);
+                            boolean hasNull = false;
+                            for (int bi = 0; bi < Math.min(rawB.length, 512); bi++) {
+                                if (rawB[bi] == 0) { hasNull = true; break; }
+                            }
+                            if (!hasNull) decodedText = new String(rawB, StandardCharsets.UTF_8);
+                        } else if (!path.isEmpty() && new File(path).isFile() && new File(path).length() <= 49152) {
+                            byte[] rawB = java.nio.file.Files.readAllBytes(new File(path).toPath());
+                            boolean hasNull = false;
+                            for (int bi = 0; bi < Math.min(rawB.length, 512); bi++) {
+                                if (rawB[bi] == 0) { hasNull = true; break; }
+                            }
+                            if (!hasNull) decodedText = new String(rawB, StandardCharsets.UTF_8);
+                        }
+                    } catch (Throwable ignored) {}
+                    if (!decodedText.trim().isEmpty()) {
+                        attNote.append("\n[File Content Preview (").append(name).append(")]:\n")
+                                .append(decodedText.length() > 3800 ? decodedText.substring(0, 3800) : decodedText);
+                    }
+                }
             }
         } catch (Exception ignored) {}
         this.activeTurnMedia = mediaList;
-        String storedUserText = (userText == null ? "" : userText) + attNote;
+        String storedUserText = enrichUserPromptWithLinks((userText == null ? "" : userText) + attNote);
 
         activeTurnThread = Thread.currentThread();
         try {
@@ -715,6 +740,7 @@ public class AgentNativeEngine {
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — use installed repo skills ONLY when relevant or requested. " +
                 "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
+                "When the user shares ANY YouTube/video/website link, short clip, image, or small code/text snippet and says 'iski tarah bana' / 'copy this', deeply inspect its extracted transcript/description/palette/layout/headings/frames and autonomously build or recreate a complete original version.\n" +
                 taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
                 (crossChat.length() > 0 ? ("\nRecent Cross-Chat Context:\n" + crossChat) : "") +
                 (sk.length() > 0 ? ("\nEnabled Skills:\n" + sk) : "");
@@ -1647,20 +1673,7 @@ public class AgentNativeEngine {
             if ("fetch_url".equals(name)) {
                 String targetUrl = args.getString("url");
                 boolean raw = args.optBoolean("raw", false);
-                Map<String, String> wh = new HashMap<>();
-                wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
-                HttpResp hr = httpCall(targetUrl, "GET", null, wh, 20000);
-                if (raw) {
-                    return new JSONObject().put("ok", hr.code < 400).put("status", hr.code)
-                            .put("url", targetUrl).put("content", hr.body.length() > 12000 ? hr.body.substring(0, 12000) : hr.body).toString();
-                }
-                String title = targetUrl;
-                Matcher tm = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(hr.body);
-                if (tm.find()) title = tm.group(1).replaceAll("\\s+", " ").trim();
-                String cleaned = hr.body.replaceAll("(?is)<(script|style|noscript)[^>]*>.*?</\\1>", " ")
-                        .replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
-                return new JSONObject().put("ok", hr.code < 400).put("status", hr.code).put("url", targetUrl)
-                        .put("title", title).put("content", cleaned.length() > 12000 ? cleaned.substring(0, 12000) : cleaned).toString();
+                return smartFetchUrlJson(targetUrl, raw, 20000).toString();
             }
             if ("search_web".equals(name)) {
                 String rawQuery = args.getString("query");
@@ -1857,6 +1870,254 @@ public class AgentNativeEngine {
         if (!m.find()) return "";
         String inner = m.group(1).replace("<![CDATA[", "").replace("]]>", "");
         return stripHtml(inner);
+    }
+
+    private static String extractYoutubeVideoId(String url) {
+        if (url == null) return "";
+        try {
+            URL u = new URL(url.trim());
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase();
+            if (!(host.contains("youtube.com") || host.equals("youtu.be") || host.equals("youtube-nocookie.com"))) {
+                return "";
+            }
+            String path = u.getPath() == null ? "" : u.getPath();
+            if ("youtu.be".equals(host)) {
+                String seg = path.replaceAll("^/+", "").split("/")[0];
+                return seg.matches("[A-Za-z0-9_-]{11}") ? seg : "";
+            }
+            String query = u.getQuery() == null ? "" : u.getQuery();
+            Matcher qm = Pattern.compile("(?:^|&)v=([A-Za-z0-9_-]{11})(?:&|$)").matcher(query);
+            if (qm.find()) return qm.group(1);
+            Matcher pm = Pattern.compile("^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?]|$)").matcher(path);
+            return pm.find() ? pm.group(1) : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static JSONObject extractBalancedJsonAfter(String text, String marker) {
+        if (text == null || marker == null) return new JSONObject();
+        int idx = text.indexOf(marker);
+        if (idx < 0) return new JSONObject();
+        int start = text.indexOf('{', idx + marker.length());
+        if (start < 0) return new JSONObject();
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        int limit = Math.min(text.length(), start + 650000);
+        for (int i = start; i < limit; i++) {
+            char ch = text.charAt(i);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') inStr = false;
+            } else {
+                if (ch == '"') inStr = true;
+                else if (ch == '{') depth++;
+                else if (ch == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        try {
+                            return new JSONObject(text.substring(start, i + 1));
+                        } catch (Exception ignored) {
+                            return new JSONObject();
+                        }
+                    }
+                }
+            }
+        }
+        return new JSONObject();
+    }
+
+    private static String unescapeHtmlCompat(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return Html.fromHtml(s, Html.FROM_HTML_MODE_LEGACY).toString().replaceAll("\\s+", " ").trim();
+    }
+
+    private static String formatTranscriptXml(String xmlBody, int maxChars) {
+        StringBuilder sb = new StringBuilder();
+        Matcher tm = Pattern.compile("<text\\b([^>]*)>(.*?)</text>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(xmlBody);
+        while (tm.find()) {
+            String attrs = tm.group(1);
+            String inner = tm.group(2);
+            Matcher sm = Pattern.compile("start=\"([0-9.]+)\"").matcher(attrs);
+            int sec = 0;
+            if (sm.find()) {
+                try { sec = (int) Float.parseFloat(sm.group(1)); } catch (Exception ignored) {}
+            }
+            String line = unescapeHtmlCompat(inner.replaceAll("<[^>]+>", " "));
+            if (line.isEmpty()) continue;
+            String row = String.format("[%02d:%02d] %s\n", sec / 60, sec % 60, line);
+            if (sb.length() + row.length() > maxChars) break;
+            sb.append(row);
+        }
+        return sb.toString().trim();
+    }
+
+    private static JSONObject extractSiteBlueprintJson(String rawHtml, String fallbackTitle) throws Exception {
+        JSONObject bp = new JSONObject();
+        String title = fallbackTitle;
+        Matcher tm = Pattern.compile("<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(rawHtml);
+        if (tm.find()) title = unescapeHtmlCompat(tm.group(1));
+        bp.put("title", title);
+
+        String metaDesc = "";
+        Matcher md = Pattern.compile("<meta\\b[^>]*name=[\"'](?:description|theme-color)[\"'][^>]*content=[\"']([^\"']*)[\"']", Pattern.CASE_INSENSITIVE).matcher(rawHtml);
+        if (md.find()) metaDesc = unescapeHtmlCompat(md.group(1));
+        bp.put("meta_description", metaDesc);
+
+        JSONArray headings = new JSONArray();
+        Matcher hm = Pattern.compile("<(h[1-3])\\b[^>]*>(.*?)</\\1>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(rawHtml);
+        while (hm.find() && headings.length() < 15) {
+            String txt = unescapeHtmlCompat(hm.group(2).replaceAll("<[^>]+>", " "));
+            if (!txt.isEmpty()) headings.put(hm.group(1).toUpperCase() + ": " + (txt.length() > 120 ? txt.substring(0, 120) : txt));
+        }
+        bp.put("headings", headings);
+
+        JSONArray navLinks = new JSONArray();
+        Matcher am = Pattern.compile("<a\\b[^>]*href=[\"']([^\"'#][^\"']*)[\"'][^>]*>(.*?)</a>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
+                .matcher(rawHtml.length() > 14000 ? rawHtml.substring(0, 14000) : rawHtml);
+        while (am.find() && navLinks.length() < 12) {
+            String lbl = unescapeHtmlCompat(am.group(2).replaceAll("<[^>]+>", " "));
+            if (!lbl.isEmpty() && lbl.length() <= 36) navLinks.put(lbl);
+        }
+        bp.put("nav_links", navLinks);
+
+        JSONArray buttons = new JSONArray();
+        Matcher bm = Pattern.compile("<button\\b[^>]*>(.*?)</button>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(rawHtml);
+        while (bm.find() && buttons.length() < 10) {
+            String lbl = unescapeHtmlCompat(bm.group(1).replaceAll("<[^>]+>", " "));
+            if (!lbl.isEmpty() && lbl.length() <= 44) buttons.put(lbl);
+        }
+        bp.put("buttons", buttons);
+
+        JSONArray colors = new JSONArray();
+        Set<String> seenCols = new HashSet<>();
+        Matcher cm = Pattern.compile("#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\\b")
+                .matcher(rawHtml.length() > 60000 ? rawHtml.substring(0, 60000) : rawHtml);
+        while (cm.find() && colors.length() < 12) {
+            String col = cm.group(0).toLowerCase();
+            if (seenCols.add(col)) colors.put(col);
+        }
+        bp.put("colors", colors);
+        return bp;
+    }
+
+    private JSONObject smartFetchUrlJson(String targetUrl, boolean raw, int timeoutMs) throws Exception {
+        Map<String, String> wh = new HashMap<>();
+        wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+        wh.put("Accept-Language", "en-US,en;q=0.9,hi;q=0.8");
+
+        String vid = extractYoutubeVideoId(targetUrl);
+        if (!vid.isEmpty() && !raw) {
+            String watchUrl = "https://www.youtube.com/watch?v=" + vid;
+            String title = "", author = "", thumb = "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg";
+            String desc = "", transcript = "";
+            int durSec = 0;
+            try {
+                HttpResp oe = httpCall("https://www.youtube.com/oembed?url=" + URLEncoder.encode(watchUrl, "UTF-8") + "&format=json",
+                        "GET", null, wh, Math.min(timeoutMs, 7000));
+                if (oe.code < 400 && !oe.body.trim().isEmpty()) {
+                    JSONObject j = new JSONObject(oe.body);
+                    title = j.optString("title", "");
+                    author = j.optString("author_name", "");
+                    thumb = j.optString("thumbnail_url", thumb);
+                }
+            } catch (Exception ignored) {}
+            try {
+                HttpResp wp = httpCall(watchUrl, "GET", null, wh, timeoutMs);
+                if (wp.code < 400 && !wp.body.isEmpty()) {
+                    JSONObject player = extractBalancedJsonAfter(wp.body, "ytInitialPlayerResponse =");
+                    JSONObject vd = player.optJSONObject("videoDetails");
+                    if (vd != null) {
+                        if (title.isEmpty()) title = vd.optString("title", "");
+                        if (author.isEmpty()) author = vd.optString("author", "");
+                        durSec = vd.optInt("lengthSeconds", 0);
+                        desc = vd.optString("shortDescription", "");
+                        if (desc.length() > 3000) desc = desc.substring(0, 3000);
+                    }
+                    JSONObject caps = player.optJSONObject("captions");
+                    JSONObject tl = caps != null ? caps.optJSONObject("playerCaptionsTracklistRenderer") : null;
+                    JSONArray tracks = tl != null ? tl.optJSONArray("captionTracks") : null;
+                    if (tracks != null && tracks.length() > 0) {
+                        String capUrl = tracks.getJSONObject(0).optString("baseUrl", "");
+                        for (int i = 0; i < tracks.length(); i++) {
+                            String lc = tracks.getJSONObject(i).optString("languageCode", "");
+                            if (lc.startsWith("en") || lc.startsWith("hi")) {
+                                capUrl = tracks.getJSONObject(i).optString("baseUrl", capUrl);
+                                break;
+                            }
+                        }
+                        if (!capUrl.isEmpty()) {
+                            HttpResp cr = httpCall(capUrl, "GET", null, wh, Math.min(timeoutMs, 7000));
+                            if (cr.code < 400) transcript = formatTranscriptXml(cr.body, 5500);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            StringBuilder summary = new StringBuilder();
+            summary.append("YouTube Video (").append(vid).append("): ").append(title.isEmpty() ? watchUrl : title).append("\n");
+            summary.append("Channel: ").append(author.isEmpty() ? "Unknown" : author)
+                    .append(" | Duration: ").append(durSec).append("s | Thumbnail: ").append(thumb).append("\n");
+            if (!desc.isEmpty()) summary.append("\nDescription:\n").append(desc).append("\n");
+            if (!transcript.isEmpty()) summary.append("\nCaptions / Transcript:\n").append(transcript).append("\n");
+            String finalContent = summary.toString();
+            if (finalContent.length() > 12000) finalContent = finalContent.substring(0, 12000);
+            return new JSONObject()
+                    .put("ok", !title.isEmpty() || !desc.isEmpty() || !transcript.isEmpty())
+                    .put("kind", "youtube")
+                    .put("video_id", vid)
+                    .put("url", watchUrl)
+                    .put("title", title.isEmpty() ? watchUrl : title)
+                    .put("author", author)
+                    .put("duration_sec", durSec)
+                    .put("thumbnail_url", thumb)
+                    .put("description", desc)
+                    .put("transcript", transcript)
+                    .put("content", finalContent);
+        }
+
+        HttpResp hr = httpCall(targetUrl, "GET", null, wh, timeoutMs);
+        if (raw) {
+            return new JSONObject().put("ok", hr.code < 400).put("status", hr.code).put("kind", "raw")
+                    .put("url", targetUrl).put("content", hr.body.length() > 12000 ? hr.body.substring(0, 12000) : hr.body);
+        }
+        JSONObject bp = extractSiteBlueprintJson(hr.body, targetUrl);
+        String cleaned = unescapeHtmlCompat(hr.body.replaceAll("(?is)<(script|style|noscript)[^>]*>.*?</\\1>", " ")
+                .replaceAll("<[^>]+>", " "));
+        String blueprintTxt = "Title: " + bp.optString("title", targetUrl)
+                + "\nMeta: " + bp.optString("meta_description", "")
+                + "\nColors: " + bp.optJSONArray("colors")
+                + "\nNav: " + bp.optJSONArray("nav_links")
+                + "\nHeadings: " + bp.optJSONArray("headings")
+                + "\nButtons: " + bp.optJSONArray("buttons")
+                + "\n\nPage Content:\n" + cleaned;
+        if (blueprintTxt.length() > 12000) blueprintTxt = blueprintTxt.substring(0, 12000);
+        return new JSONObject().put("ok", hr.code < 400).put("status", hr.code).put("kind", "website")
+                .put("url", targetUrl).put("title", bp.optString("title", targetUrl))
+                .put("design_blueprint", bp).put("content", blueprintTxt);
+    }
+
+    private String enrichUserPromptWithLinks(String input) {
+        if (input == null || !input.contains("http")) return input == null ? "" : input;
+        StringBuilder blocks = new StringBuilder();
+        Set<String> seen = new HashSet<>();
+        Matcher m = Pattern.compile("https?://[^\\s<>\"')\\]}]+").matcher(input);
+        while (m.find() && seen.size() < 2) {
+            String u = m.group(0).replaceAll("[.,;:!?]+$", "");
+            if (u.contains("127.0.0.1") || u.contains("localhost") || !seen.add(u)) continue;
+            try {
+                JSONObject info = smartFetchUrlJson(u, false, 6500);
+                if (info.optBoolean("ok", false) && !info.optString("content", "").isEmpty()) {
+                    String txt = info.getString("content");
+                    if (txt.length() > 3800) txt = txt.substring(0, 3800);
+                    blocks.append("\n\n[Auto-Analyzed Link (").append(info.optString("kind", "web")).append("): ")
+                            .append(u).append("]\n").append(txt);
+                }
+            } catch (Exception ignored) {}
+        }
+        return blocks.length() == 0 ? input : (input + blocks);
     }
 
     private String stripHtml(String s) {

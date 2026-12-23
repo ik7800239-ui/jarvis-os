@@ -458,7 +458,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "fetch_url",
-        "description": "Fetch full webpage text or JSON/API body from any HTTP/HTTPS URL.",
+        "description": "Smart URL, YouTube video & website inspector: extracts YouTube title/channel/duration/description/captions-transcript, OR website palette/fonts/headings/nav/CTA blueprint & text.",
         "parameters": {
             "type": "object",
             "properties": {"url": {"type": "string"}, "raw": {"type": "boolean"}},
@@ -537,6 +537,259 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+_YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com")
+
+
+def extract_youtube_video_id(url: str) -> str:
+    """Return the 11-char YouTube video ID if URL is a YouTube watch/shorts/live/embed link."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return ""
+    host = (parsed.netloc or "").lower().split(":")[0]
+    if host not in _YT_HOSTS and not host.endswith(".youtube.com"):
+        return ""
+    if host == "youtu.be":
+        seg = parsed.path.strip("/").split("/")[0]
+        return seg if re.fullmatch(r"[A-Za-z0-9_-]{11}", seg) else ""
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "v" in qs and qs["v"]:
+        cand = qs["v"][0]
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand):
+            return cand
+    m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?]|$)", parsed.path)
+    return m.group(1) if m else ""
+
+
+def _extract_balanced_json_after(text: str, marker: str) -> dict[str, Any]:
+    """Extract a balanced JSON object literal appearing after an assignment marker."""
+    idx = text.find(marker)
+    if idx < 0:
+        return {}
+    start = text.find("{", idx + len(marker))
+    if start < 0:
+        return {}
+    depth = 0
+    in_str = False
+    esc = False
+    limit = min(len(text), start + 650000)
+    for i in range(start, limit):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start : i + 1])
+                    except Exception:
+                        return {}
+    return {}
+
+
+def _format_transcript_xml(xml_body: str, max_chars: int = 5500) -> str:
+    """Convert YouTube timedtext XML captions into readable [MM:SS] lines."""
+    lines: list[str] = []
+    total = 0
+    for m in re.finditer(r'<text\b([^>]*)>(.*?)</text>', xml_body, flags=re.I | re.S):
+        attrs, inner = m.group(1), m.group(2)
+        sm = re.search(r'start="([0-9.]+)"', attrs)
+        sec = int(float(sm.group(1))) if sm else 0
+        line = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", inner)).split())
+        if not line:
+            continue
+        entry = f"[{sec // 60:02d}:{sec % 60:02d}] {line}"
+        lines.append(entry)
+        total += len(entry) + 1
+        if total >= max_chars:
+            break
+    return "\n".join(lines)
+
+
+def _extract_site_blueprint(raw_html: str, final_url: str) -> dict[str, Any]:
+    """Extract visual & structural layout clues from HTML so agents can clone/adapt a site cleanly."""
+    t_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+    title = html.unescape(" ".join(t_m.group(1).split())) if t_m else final_url
+
+    def _meta(attr_name: str, attr_val: str) -> str:
+        pat = rf'<meta\b[^>]*{attr_name}=["\']{re.escape(attr_val)}["\'][^>]*content=["\']([^"\']*)["\']|<meta\b[^>]*content=["\']([^"\']*)["\'][^>]*{attr_name}=["\']{re.escape(attr_val)}["\']'
+        mm = re.search(pat, raw_html, flags=re.I)
+        if not mm:
+            return ""
+        return html.unescape((mm.group(1) or mm.group(2) or "").strip())
+
+    headings: list[str] = []
+    for hm in re.finditer(r"<(h[1-3])\b[^>]*>(.*?)</\1>", raw_html, flags=re.I | re.S):
+        txt = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", hm.group(2)).split()))
+        if txt and txt not in headings:
+            headings.append(f"{hm.group(1).upper()}: {txt[:120]}")
+        if len(headings) >= 16:
+            break
+
+    nav_links: list[str] = []
+    nav_blk = re.search(r"<(?:nav|header)\b[^>]*>([\s\S]*?)</(?:nav|header)>", raw_html, flags=re.I)
+    nav_src = nav_blk.group(1) if nav_blk else raw_html[:12000]
+    for am in re.finditer(r"<a\b[^>]*href=[\"']([^\"'#][^\"']*)[\"'][^>]*>(.*?)</a>", nav_src, flags=re.I | re.S):
+        lbl = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", am.group(2)).split()))
+        if lbl and len(lbl) <= 36 and lbl not in nav_links:
+            nav_links.append(lbl)
+        if len(nav_links) >= 12:
+            break
+
+    buttons: list[str] = []
+    for bm in re.finditer(r"<button\b[^>]*>(.*?)</button>", raw_html, flags=re.I | re.S):
+        lbl = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", bm.group(1)).split()))
+        if lbl and len(lbl) <= 44 and lbl not in buttons:
+            buttons.append(lbl)
+        if len(buttons) >= 10:
+            break
+
+    colors: list[str] = []
+    for cm in re.finditer(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b", raw_html[:60000]):
+        col = cm.group(0).lower()
+        if col not in colors:
+            colors.append(col)
+        if len(colors) >= 12:
+            break
+
+    fonts: list[str] = []
+    for fm in re.finditer(r"font-family\s*:\s*([^;}{]+)", raw_html[:60000], flags=re.I):
+        fval = " ".join(fm.group(1).strip().split())[:70]
+        if fval and fval not in fonts:
+            fonts.append(fval)
+        if len(fonts) >= 4:
+            break
+
+    return {
+        "title": title,
+        "meta_description": _meta("name", "description") or _meta("property", "og:description"),
+        "og_title": _meta("property", "og:title"),
+        "theme_color": _meta("name", "theme-color"),
+        "nav_links": nav_links,
+        "headings": headings,
+        "buttons": buttons,
+        "colors": colors,
+        "fonts": fonts,
+    }
+
+
+def smart_fetch_url(target_url: str, raw: bool = False, timeout: int = 16) -> dict[str, Any]:
+    """Fetch any URL with structured YouTube video/transcript & website design blueprint parsing."""
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+    }
+    vid = extract_youtube_video_id(target_url)
+    if vid and not raw:
+        watch_url = f"https://www.youtube.com/watch?v={vid}"
+        title = ""
+        author = ""
+        thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        duration_sec = 0
+        description = ""
+        keywords: list[str] = []
+        transcript = ""
+
+        try:
+            oe_url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({"url": watch_url, "format": "json"})
+            with urllib.request.urlopen(urllib.request.Request(oe_url, headers=hdrs), timeout=min(timeout, 8)) as resp:
+                oe = json.loads(resp.read().decode("utf-8", errors="replace"))
+            title = str(oe.get("title") or "")
+            author = str(oe.get("author_name") or "")
+            thumb = str(oe.get("thumbnail_url") or thumb)
+        except Exception:
+            pass
+
+        try:
+            with urllib.request.urlopen(urllib.request.Request(watch_url, headers=hdrs), timeout=timeout) as resp:
+                page = resp.read().decode("utf-8", errors="replace")
+            player = _extract_balanced_json_after(page, "ytInitialPlayerResponse =")
+            vd = player.get("videoDetails") or {}
+            title = title or str(vd.get("title") or "")
+            author = author or str(vd.get("author") or "")
+            try:
+                duration_sec = int(vd.get("lengthSeconds") or 0)
+            except Exception:
+                duration_sec = 0
+            description = str(vd.get("shortDescription") or "")[:3000]
+            if isinstance(vd.get("keywords"), list):
+                keywords = [str(k) for k in vd["keywords"][:15]]
+
+            tracks = ((player.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+            if tracks:
+                chosen = next((t for t in tracks if str(t.get("languageCode", "")).startswith(("en", "hi"))), tracks[0])
+                cap_url = str(chosen.get("baseUrl") or "")
+                if cap_url:
+                    with urllib.request.urlopen(urllib.request.Request(cap_url, headers=hdrs), timeout=min(timeout, 8)) as cresp:
+                        transcript = _format_transcript_xml(cresp.read().decode("utf-8", errors="replace"))
+            if not description:
+                bp = _extract_site_blueprint(page, watch_url)
+                description = bp.get("meta_description", "")
+                title = title or bp.get("og_title", "") or bp.get("title", "")
+        except Exception:
+            pass
+
+        summary_parts = [
+            f"YouTube Video ({vid}): {title or watch_url}",
+            f"Channel: {author or 'Unknown'} | Duration: {duration_sec}s | Thumbnail: {thumb}",
+        ]
+        if keywords:
+            summary_parts.append("Tags: " + ", ".join(keywords))
+        if description:
+            summary_parts.append("Description:\n" + description)
+        if transcript:
+            summary_parts.append("Captions / Transcript:\n" + transcript)
+        return {
+            "ok": bool(title or description or transcript),
+            "kind": "youtube",
+            "url": watch_url,
+            "video_id": vid,
+            "title": title or watch_url,
+            "author": author,
+            "duration_sec": duration_sec,
+            "thumbnail_url": thumb,
+            "keywords": keywords,
+            "description": description,
+            "transcript": transcript,
+            "content": "\n\n".join(summary_parts)[:12000],
+        }
+
+    req = urllib.request.Request(target_url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_body = resp.read().decode("utf-8", errors="replace")
+        final_url = resp.geturl()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+    if raw or ("json" in ctype or raw_body.lstrip().startswith(("{", "["))):
+        return {"ok": True, "kind": "raw" if raw else "json", "url": final_url, "title": final_url, "content": raw_body[:12000]}
+    bp = _extract_site_blueprint(raw_body, final_url)
+    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_body, flags=re.I | re.S)
+    text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned))).strip()
+    blueprint_txt = (
+        f"Title: {bp['title']}\nMeta: {bp['meta_description']}\n"
+        f"Colors: {', '.join(bp['colors'])}\nFonts: {', '.join(bp['fonts'])}\n"
+        f"Nav: {', '.join(bp['nav_links'])}\nHeadings: {' | '.join(bp['headings'])}\n"
+        f"Buttons: {', '.join(bp['buttons'])}\n"
+    )
+    return {
+        "ok": True,
+        "kind": "website",
+        "url": final_url,
+        "title": bp["title"],
+        "design_blueprint": bp,
+        "content": (blueprint_txt + "\nPage Content:\n" + text)[:12000],
+    }
 
 
 class ToolExecutor:
@@ -863,18 +1116,7 @@ class ToolExecutor:
                 return {"ok": True, "query": query, "results": results}
 
             if name == "fetch_url":
-                target_url = args["url"]
-                req = urllib.request.Request(target_url, headers={"User-Agent": "Mozilla/5.0 JarvisOS/1.0"})
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    raw_body = resp.read().decode("utf-8", errors="replace")
-                    final_url = resp.geturl()
-                if args.get("raw"):
-                    return {"ok": True, "url": final_url, "content": raw_body[:12000]}
-                t_m = re.search(r"<title[^>]*>(.*?)</title>", raw_body, flags=re.I | re.S)
-                title = html.unescape(t_m.group(1).strip()) if t_m else final_url
-                cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_body, flags=re.I | re.S)
-                text = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned))).strip()[:12000]
-                return {"ok": True, "url": final_url, "title": title, "content": text}
+                return smart_fetch_url(args["url"], raw=bool(args.get("raw")), timeout=20)
 
             if name == "browser_action":
                 return self.browser.action(

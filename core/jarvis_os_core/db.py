@@ -272,6 +272,18 @@ class JarvisDatabase:
                     "INSERT OR IGNORE INTO slash_commands (cmd, title, prompt_template, enabled) VALUES (?, ?, ?, 1)",
                     (cmd, title, tmpl),
                 )
+            _seed_now = time.time()
+            builtin_skills = [
+                ("superpowers-plan-verify", "Plan-Execute-Verify (obra/superpowers)", "Inspect before editing, execute multi-step plans end-to-end without stopping early, and verify builds/tests after final edits.", "Always read targeted file ranges first, edit cleanly without duplicating logic, and run unit tests or build commands after final changes.", _seed_now),
+                ("openmontage-video-director", "Viral Video Director (OpenMontage + remotion-skills)", "Craft high-retention 4-beat storyboards, rich scene visuals, and timed captions instead of generic placeholder clips.", "When generating videos or analyzing YouTube links, design a 4-beat narrative arc (Hook, Twist, Proof, Payoff) with specific camera and lighting prompts.", _seed_now),
+                ("droidrun-ui-operator", "Android Screen Operator (droidrun)", "Resilient step-by-step UI automation using accessibility inspection, scrolling, waiting, and goal verification.", "For multi-step phone tasks, inspect UI hierarchy before tapping, handle account switches/search bars step by step, and confirm completion.", _seed_now),
+                ("web-clone-architect", "Site & App Clone Architect (addyosmani + SkillsLLM)", "Reverse-engineer URLs, hex palettes, headings, nav flows, and interactive widgets to clone/build original web apps.", "When a user drops a URL or short snippet and says 'iski tarah bana', extract layout, colors, headings, and core interactive workflows cleanly.", _seed_now),
+            ]
+            for sid, sname, sdesc, sinst, ts in builtin_skills:
+                conn.execute(
+                    "INSERT OR IGNORE INTO skills (id, name, description, instructions, enabled, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
+                    (sid, sname, sdesc, sinst, ts),
+                )
 
     # --- Settings ---
     def get_setting(self, key: str, default: str = "") -> str:

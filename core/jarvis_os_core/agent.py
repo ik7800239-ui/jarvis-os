@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .agy_runner import AgyManager
 from .db import JarvisDatabase
 from .providers import FailoverRouter, ProviderClient
-from .tools import CORE_TOOL_SCHEMAS, ToolExecutor
+from .tools import CORE_TOOL_SCHEMAS, ToolExecutor, smart_fetch_url
 from .vault import SecretVault
 
 
@@ -102,9 +105,48 @@ class JarvisAgent:
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
+            f"When the user pastes ANY YouTube/video/website link, short clip, image, or small file/snippet and says 'iski tarah bana' / 'copy this', deeply study its extracted transcript/description/palette/layout/content and build a complete working original implementation matching their request.\n"
             f"{anchor_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
         )
+
+    def _enrich_turn_references(self, user_text: str) -> str:
+        """Auto-inspect pasted URLs (YouTube/websites) or small local files so the agent understands them immediately."""
+        blocks: list[str] = []
+        seen_urls: list[str] = []
+        for raw_u in re.findall(r"https?://[^\s<>\"')\]}]+", user_text or ""):
+            u = raw_u.rstrip(".,;:!?")
+            if "127.0.0.1" in u or "localhost" in u or u in seen_urls:
+                continue
+            seen_urls.append(u)
+            if len(seen_urls) > 2:
+                break
+            try:
+                info = smart_fetch_url(u, raw=False, timeout=6)
+                if info.get("ok") and info.get("content"):
+                    blocks.append(f"[Auto-Analyzed Link ({info.get('kind', 'web')}): {u}]\n{str(info['content'])[:3800]}")
+            except Exception:
+                pass
+
+        seen_files: set[str] = set()
+        for raw_p in re.findall(r"(?:^|[\s'\"(])(/(?:data|sdcard|storage|home|Users)[^\s'\"<>)]+)", user_text or ""):
+            cand = raw_p.strip().rstrip(".,;:!?")
+            if cand in seen_files or len(seen_files) >= 2:
+                continue
+            seen_files.add(cand)
+            try:
+                p = Path(cand)
+                if p.is_file() and p.stat().st_size <= 32768:
+                    raw_bytes = p.read_bytes()
+                    if b"\x00" not in raw_bytes:
+                        txt = raw_bytes.decode("utf-8", errors="replace")[:3500]
+                        blocks.append(f"[Attached Small File ({p.name})]:\n{txt}")
+            except Exception:
+                pass
+
+        if not blocks:
+            return user_text
+        return user_text + "\n\n" + "\n\n".join(blocks)
 
     def run_turn(
         self,
@@ -122,7 +164,8 @@ class JarvisAgent:
             self.db.switch_thread_model(thread_id, provider_override, model_override)
             thread = self.db.get_thread(thread_id)  # type: ignore[assignment]
 
-        self.db.add_message(thread_id, "user", user_text)
+        enriched_text = self._enrich_turn_references(user_text)
+        self.db.add_message(thread_id, "user", enriched_text)
         self._extract_auto_memories(user_text)
         turn_msg_id = uuid.uuid4().hex[:16]
         t_start = time.monotonic()
@@ -171,9 +214,9 @@ class JarvisAgent:
                     hist_lines = [f"{m['role'].upper()}: {str(m['content'])[:320]}" for m in prior[:-1]]
                     hist_digest = "\n[Recent Chat Memory]\n" + "\n".join(hist_lines) + "\n"
             agy_prompt = (
-                f"{sys_prompt}{hist_digest}\n[User Message]\n{user_text}"
+                f"{sys_prompt}{hist_digest}\n[User Message]\n{enriched_text}"
                 if not agy_conv_id
-                else f"[Pinned Goal: {pinned_goal}]\n{user_text}"
+                else f"[Pinned Goal: {pinned_goal}]\n{enriched_text}"
             )
             effort = self.db.get_setting("thinking_level", "extra_high").replace("extra_high", "xhigh").replace("fast", "low")
             agy_res = self.agy.run_sync(
@@ -190,7 +233,7 @@ class JarvisAgent:
                 hist_lines = [f"{m['role'].upper()}: {str(m['content'])[:320]}" for m in prior[:-1]]
                 retry_hist = ("\n[Recent Chat Memory]\n" + "\n".join(hist_lines) + "\n") if hist_lines else ""
                 agy_res = self.agy.run_sync(
-                    prompt=f"{sys_prompt}{retry_hist}\n[User Message]\n{user_text}",
+                    prompt=f"{sys_prompt}{retry_hist}\n[User Message]\n{enriched_text}",
                     cwd=working_dir or cp.get("working_dir", ""),
                     model=active_model if str(active_model).startswith("gemini-") else "gemini-4-hydrogen-xhigh",
                     effort=effort,

@@ -881,6 +881,73 @@ class JarvisCoreTests(unittest.TestCase):
                 self.assertEqual(p2.get("final_text"), "Recovered cleanly!")
                 self.assertEqual(p2.get("conversation_id"), "fresh-conv-9")
 
+    def test_smart_url_youtube_and_website_blueprint_and_small_file(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from jarvis_os_core.agent import JarvisAgent
+        from jarvis_os_core.tools import (
+            _extract_site_blueprint,
+            _format_transcript_xml,
+            extract_youtube_video_id,
+            smart_fetch_url,
+        )
+
+        self.assertEqual(extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=12"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/shorts/abc12345678"), "abc12345678")
+        self.assertEqual(extract_youtube_video_id("https://example.com/page"), "")
+
+        cap = _format_transcript_xml('<transcript><text start="5.2" dur="2">Hello Bhai</text><text start="65.0" dur="3">Step 2</text></transcript>')
+        self.assertIn("[00:05] Hello Bhai", cap)
+        self.assertIn("[01:05] Step 2", cap)
+
+        sample_html = (
+            "<html><head><title>Neon Arcade</title>"
+            "<meta name='description' content='Retro cyan portal'/>"
+            "<style>body{background:#0b1020;color:#22d3ee;font-family:Inter,sans-serif;}</style></head>"
+            "<body><nav><a href='/games'>Games</a><a href='/docs'>Docs</a></nav>"
+            "<h1>Build Faster</h1><button>Launch Now</button></body></html>"
+        )
+        bp = _extract_site_blueprint(sample_html, "https://arcade.local")
+        self.assertEqual(bp["title"], "Neon Arcade")
+        self.assertIn("#0b1020", bp["colors"])
+        self.assertIn("Games", bp["nav_links"])
+        self.assertIn("H1: Build Faster", bp["headings"])
+        self.assertIn("Launch Now", bp["buttons"])
+
+        class _MockWebHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(sample_html.encode("utf-8"))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockWebHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            res = smart_fetch_url(f"http://127.0.0.1:{port}/demo")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["kind"], "website")
+            self.assertIn("Colors: #0b1020", res["content"])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                db = JarvisDatabase(Path(tmp) / "j.db")
+                vault = SecretVault(Path(tmp) / "v.json")
+                ag = JarvisAgent(db=db, vault=vault)
+                home_tmp = Path.home() / ".jarvis-test-snippet.txt"
+                home_tmp.write_text("Pulse cyan hero orb", encoding="utf-8")
+                try:
+                    enriched2 = ag._enrich_turn_references(f"Isko samajh {home_tmp}")
+                    self.assertIn("Attached Small File (.jarvis-test-snippet.txt)", enriched2)
+                    self.assertIn("Pulse cyan hero orb", enriched2)
+                finally:
+                    home_tmp.unlink(missing_ok=True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
