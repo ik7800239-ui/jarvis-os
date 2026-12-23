@@ -1459,12 +1459,88 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": f"Unknown GET {path}"})
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/social/stage_video":
+            try:
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_name = Path((qs.get("name") or ["upload.mp4"])[0]).name
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name) or "upload.mp4"
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                stage_dir = Path.home() / ".jarvis-os" / "social" / "staged"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                dst = stage_dir / safe_name
+                data = self.rfile.read(n) if n > 0 else b""
+                dst.write_bytes(data)
+                self._send(200, {"ok": True, "path": str(dst), "bytes": len(data)})
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
+            return
         try:
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n > 0 else {}
         except Exception as exc:
             self._send(400, {"ok": False, "error": f"Bad JSON: {exc}"})
+            return
+
+        if path == "/api/social/login_ig":
+            u = str(body.get("username") or "").strip()
+            p = str(body.get("password") or "").strip()
+            s = str(body.get("sessionid") or "").strip()
+            rdir = os.path.expanduser(str(body.get("repo_dir") or "~/.jarvis-tools/Instagram-CLI-python"))
+            code_py = (
+                "import sys, os; from pathlib import Path\n"
+                f"rp = {rdir!r}\n"
+                "if os.path.isdir(rp) and rp not in sys.path: sys.path.insert(0, rp)\n"
+                "from instagrapi import Client\n"
+                "sd = Path.home() / '.jarvis-os' / 'social'; sd.mkdir(parents=True, exist_ok=True)\n"
+                "sf = sd / 'ig_session.json'; cl = Client()\n"
+                "if sf.is_file():\n"
+                "  try: cl.load_settings(str(sf))\n"
+                "  except Exception: pass\n"
+                "u, p, s = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "if s: cl.login_by_sessionid(s)\n"
+                "elif u and p: cl.login(u, p)\n"
+                "else: cl.get_timeline_feed()\n"
+                "cl.dump_settings(str(sf)); print(str(getattr(cl, 'user_id', 'ok')))\n"
+            )
+            py = _find_bin("python3") or "python3"
+            pr = subprocess.run([py, "-c", code_py, u, p, s], capture_output=True, text=True, timeout=60)
+            ok = pr.returncode == 0
+            self._send(200, {"ok": ok, "message": "Instagram session verified via Instagram-CLI-python" if ok else ((pr.stderr or pr.stdout or "Failed").strip()[:500])})
+            return
+
+        if path == "/api/social/upload_ig":
+            vp = os.path.expanduser(str(body.get("video_path") or ""))
+            cap = str(body.get("caption") or "")
+            u = str(body.get("username") or "").strip()
+            p = str(body.get("password") or "").strip()
+            s = str(body.get("sessionid") or "").strip()
+            rdir = os.path.expanduser(str(body.get("repo_dir") or "~/.jarvis-tools/Instagram-CLI-python"))
+            code_py = (
+                "import sys, os; from pathlib import Path\n"
+                f"rp = {rdir!r}\n"
+                "if os.path.isdir(rp) and rp not in sys.path: sys.path.insert(0, rp)\n"
+                "from instagrapi import Client\n"
+                "sd = Path.home() / '.jarvis-os' / 'social'; sd.mkdir(parents=True, exist_ok=True)\n"
+                "sf = sd / 'ig_session.json'; cl = Client()\n"
+                "if sf.is_file():\n"
+                "  try: cl.load_settings(str(sf))\n"
+                "  except Exception: pass\n"
+                "vp, cap, u, p, s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]\n"
+                "if s: cl.login_by_sessionid(s)\n"
+                "elif u and p: cl.login(u, p)\n"
+                "else: cl.get_timeline_feed()\n"
+                "cl.dump_settings(str(sf))\n"
+                "m = cl.clip_upload(Path(vp), caption=cap)\n"
+                "code = getattr(m, 'code', '') or ''\n"
+                "print(f'https://www.instagram.com/reel/{code}/' if code else 'Uploaded to Instagram!')\n"
+            )
+            py = _find_bin("python3") or "python3"
+            pr = subprocess.run([py, "-c", code_py, vp, cap, u, p, s], capture_output=True, text=True, timeout=120)
+            ok = pr.returncode == 0
+            out_msg = (pr.stdout or "").strip() if ok else (pr.stderr or pr.stdout or "Upload failed").strip()[:500]
+            self._send(200, {"ok": ok, "message": f"Instagram Reel uploaded: {out_msg}" if ok else out_msg})
             return
 
         if path == "/api/tools/run":
@@ -1590,6 +1666,17 @@ class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def main() -> None:
     import sys
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    except Exception:
+        pass
+    try:
+        wl_bin = _find_bin("termux-wake-lock")
+        if wl_bin:
+            subprocess.Popen([wl_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
     req_port = 18765
     for idx, a in enumerate(sys.argv[1:]):
         if a == "--port" and idx + 2 <= len(sys.argv[1:]):

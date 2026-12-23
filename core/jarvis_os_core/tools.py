@@ -536,6 +536,44 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["repo_url"],
         },
     },
+    {
+        "name": "create_video",
+        "description": "Create playable HD MP4 videos in chat or batch-schedule 1..100 videos daily onto Instagram & YouTube (optionally cloning style from reference URL).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "reference_url": {"type": "string"},
+                "count": {"type": "integer"},
+                "aspect": {"type": "integer"},
+                "duration_sec": {"type": "integer"},
+                "schedule_daily": {"type": "boolean"},
+                "schedule_time": {"type": "string"},
+                "platforms": {"type": "string"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "social_campaign",
+        "description": "Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily 100-video scheduling & uploads.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string"},
+                "ig_username": {"type": "string"},
+                "ig_password": {"type": "string"},
+                "ig_sessionid": {"type": "string"},
+                "topic": {"type": "string"},
+                "reference_url": {"type": "string"},
+                "count": {"type": "integer"},
+                "daily_time": {"type": "string"},
+                "platforms": {"type": "string"},
+                "post_id": {"type": "string"},
+            },
+            "required": ["op"],
+        },
+    },
 ]
 
 
@@ -1102,6 +1140,116 @@ class ToolExecutor:
                     "entries": entries,
                     "setup_output": (s_res.get("stdout", "") + s_res.get("stderr", ""))[:600],
                 }
+
+            if name == "create_video":
+                from .social_automation import build_batch_schedule_items
+                prompt = str(args.get("prompt") or "JarvisOS Creator Short").strip()
+                ref_url = str(args.get("reference_url") or "").strip()
+                count = max(1, min(100, int(args.get("count") or 1)))
+                sched = bool(args.get("schedule_daily", False)) or count > 1
+                dtime = str(args.get("schedule_time") or self.db.get_setting("social_schedule_time", "19:00"))
+                plats = str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube"))
+                aspect = int(args.get("aspect") or 0)
+                dur = int(args.get("duration_sec") or 16)
+                out_dir = Path(os.environ.get("JARVIS_OS_HOME", Path.home() / ".jarvis-os")) / "media_vault"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                rendered_path = ""
+                if shutil.which("ffmpeg"):
+                    fname = f"jarvis_vid_{int(time.time())}.mp4"
+                    mp4_file = out_dir / fname
+                    size_str = "720x1280" if aspect == 0 else "1280x720"
+                    ff_cmd = [
+                        "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=0x0B1020:s={size_str}:d={min(dur, 16)}",
+                        "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=mono", "-t", str(min(dur, 16)),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(mp4_file),
+                    ]
+                    subprocess.run(ff_cmd, capture_output=True, timeout=45)
+                    if mp4_file.is_file():
+                        rendered_path = str(mp4_file)
+                        edited_files.append(rendered_path)
+                if sched:
+                    items = build_batch_schedule_items(prompt, ref_url, count, dtime, plats, aspect, dur)
+                    if rendered_path and items:
+                        items[0]["video_path"] = rendered_path
+                        items[0]["video_uri"] = f"/api/media/vault/{Path(rendered_path).name}"
+                        items[0]["status"] = "RENDERED"
+                    saved = self.db.enqueue_social_batch(items)
+                    self.db.set_setting("social_schedule_time", dtime)
+                    self.db.set_setting("social_default_platforms", plats)
+                    self.db.set_setting("social_schedule_enabled", "1")
+                    return {
+                        "ok": True,
+                        "scheduled_count": len(saved),
+                        "video_path": rendered_path,
+                        "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
+                        "stats": self.db.get_social_stats(),
+                    }
+                return {
+                    "ok": bool(rendered_path),
+                    "kind": "video",
+                    "title": prompt[:80],
+                    "video_path": rendered_path,
+                    "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
+                }
+
+            if name == "social_campaign":
+                from .social_automation import (
+                    build_batch_schedule_items,
+                    install_insta_repo,
+                    login_instagram,
+                    upload_instagram_reel,
+                    upload_youtube_video,
+                )
+                op = str(args.get("op") or "list_queue")
+                if op == "setup_insta_repo":
+                    r = install_insta_repo()
+                    if r.get("ok"):
+                        self.db.set_setting("insta_repo_installed", "1")
+                        self.db.set_setting("insta_repo_dir", r.get("repo_dir", ""))
+                    return r
+                if op == "save_ig_auth":
+                    u = str(args.get("ig_username") or "").strip()
+                    p = str(args.get("ig_password") or "").strip()
+                    s = str(args.get("ig_sessionid") or "").strip()
+                    upd: dict[str, str] = {}
+                    if u:
+                        upd["username"] = u
+                        self.db.set_setting("ig_username_display", u)
+                    if p:
+                        upd["password"] = p
+                    if s:
+                        upd["sessionid"] = s
+                    if upd:
+                        self.vault.set_platform_secret("instagram", upd)
+                    ig_sec = self.vault.get_platform_secret("instagram")
+                    r = login_instagram(u or ig_sec.get("username", ""), p or ig_sec.get("password", ""), s or ig_sec.get("sessionid", ""))
+                    if r.get("ok"):
+                        self.db.set_setting("ig_connected", "1")
+                    return r
+                if op == "batch_schedule":
+                    items = build_batch_schedule_items(
+                        topic=str(args.get("topic") or "Daily AI Video"),
+                        reference_url=str(args.get("reference_url") or ""),
+                        count=int(args.get("count") or 30),
+                        daily_time=str(args.get("daily_time") or self.db.get_setting("social_schedule_time", "19:00")),
+                        platforms=str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube")),
+                    )
+                    saved = self.db.enqueue_social_batch(items)
+                    self.db.set_setting("social_schedule_enabled", "1")
+                    return {"ok": True, "scheduled_count": len(saved), "stats": self.db.get_social_stats()}
+                if op == "post_now":
+                    post = self.db.get_social_post(str(args.get("post_id") or ""))
+                    if not post:
+                        return {"ok": False, "error": "Post not found"}
+                    vp = post.get("video_path") or ""
+                    ig_sec = self.vault.get_platform_secret("instagram")
+                    yt_tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
+                    ig_r = upload_instagram_reel(vp, post.get("caption") or "", ig_sec.get("username", ""), ig_sec.get("password", ""), ig_sec.get("sessionid", ""))
+                    yt_r = upload_youtube_video(vp, post.get("title") or "", post.get("caption") or "", yt_tok)
+                    ok = bool(ig_r.get("ok") or yt_r.get("ok"))
+                    self.db.update_social_post(post["id"], {"status": "UPLOADED" if ok else "FAILED", "ig_status": ig_r.get("message") or ig_r.get("error", ""), "yt_status": yt_r.get("message") or yt_r.get("error", "")})
+                    return {"ok": ok, "instagram": ig_r, "youtube": yt_r}
+                return {"ok": True, "stats": self.db.get_social_stats(), "queue": self.db.list_social_queue("all", 60)}
 
             if name == "manage_task":
                 return self.tasks.manage(

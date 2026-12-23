@@ -66,7 +66,19 @@
     "reloadAds",
     "saveSponsorAdUrl",
     "copyAdsGaid",
-    "openJarvisAiApp"
+    "openJarvisAiApp",
+    "requestIgnoreBatteryOptimization",
+    "openMediaOrFile",
+    "shareMediaOrFile",
+    "installInstaRepoAsync",
+    "saveInstagramAuthAsync",
+    "generateVideoForChatAsync",
+    "generateSocialBatchAsync",
+    "triggerSocialUploadNowAsync",
+    "runDueSocialPostsAsync",
+    "deleteSocialPost",
+    "clearSocialQueue",
+    "saveSocialScheduleSettings"
   ]);
 
   function _postSync(fn, args) {
@@ -143,7 +155,12 @@
     "saveFileText",
     "getAdsStatusJson",
     "openSponsorAd",
-    "isCompanionJarvisInstalled"
+    "isCompanionJarvisInstalled",
+    "isBatteryOptimizationIgnored",
+    "getRuntimeStateJson",
+    "getFileContentUri",
+    "exportArtifactToDownloads",
+    "getSocialStateJson"
   ]);
 
   ALL_KNOWN_METHODS.forEach(function (name) {

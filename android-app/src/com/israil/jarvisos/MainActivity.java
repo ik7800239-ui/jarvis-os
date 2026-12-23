@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -76,7 +77,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private static final String DEFAULT_ANDROID_CLIENT_ID = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com";
     private static final String ANDROID_REDIRECT_URI = "com.example.jarvis:/oauth2redirect";
     private static final String LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth2callback";
-    private static final String GOOGLE_OAUTH_SCOPES = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+    private static final String GOOGLE_OAUTH_SCOPES = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly";
     private volatile String pendingAuthProvider = "google_oauth";
     private volatile String pendingPkceVerifier = "";
     private volatile String pendingPkceClientId = "";
@@ -93,7 +94,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         activeUiRef = new java.lang.ref.WeakReference<>(this);
-        db = new JarvisDbHelper(this);
+        JarvisRuntimeHost host = JarvisRuntimeHost.get(this);
+        db = host.db;
 
         LinearLayout rootContainer = new LinearLayout(this);
         rootContainer.setOrientation(LinearLayout.VERTICAL);
@@ -194,10 +196,14 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         us.setAllowFileAccess(true);
         us.setAllowFileAccessFromFileURLs(true);
         us.setAllowUniversalAccessFromFileURLs(true);
+        us.setAllowContentAccess(true);
+        us.setMediaPlaybackRequiresUserGesture(false);
         uiWeb.setBackgroundColor(Color.parseColor("#0B1020"));
 
-        engine = new AgentNativeEngine(this, db, this);
-        ptyManager = new JarvisPty(this);
+        JarvisRuntimeHost rHost = JarvisRuntimeHost.get(this);
+        rHost.attachBrowserBridge(this);
+        engine = rHost.engine;
+        ptyManager = rHost.ptyManager;
         uiWeb.addJavascriptInterface(new JsBridge(), "JarvisBridge");
         uiWeb.setWebViewClient(new WebViewClient());
         uiWeb.setWebChromeClient(new WebChromeClient());
@@ -232,6 +238,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         });
 
         requestRuntimePermissions();
+        JarvisRuntimeHost.get(this).ensureForegroundServiceAlive(
+                "JarvisOS Active", "Background worker & scheduler ready");
+        registerAndroidBackHandler();
+        JarvisDailyReceiver.rescheduleDailyAlarm(this, db);
         uiWeb.loadUrl("file:///android_asset/ui/index.html");
         handleAuthIntent(getIntent());
         handleCoderTaskIntent(getIntent());
@@ -308,6 +318,74 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null) return;
         act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
                 "window.onExternalCoderThreadUpdated && window.onExternalCoderThreadUpdated(" + JSONObject.quote(threadId == null ? "" : threadId) + ");", null));
+    }
+
+    public static void dispatchLiveEventToUi(final String threadId, final JSONObject ev) {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null || ev == null) return;
+        final String evStr = ev.toString();
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onAgentLiveEvent && window.onAgentLiveEvent(" + evStr + ");", null));
+    }
+
+    public static void dispatchTurnDoneToUi(final JSONObject msg) {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null || msg == null) return;
+        final String msgStr = msg.toString();
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onAgentTurnDone && window.onAgentTurnDone(" + msgStr + ");", null));
+    }
+
+    public static void dispatchTurnErrorToUi(final String err) {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null) return;
+        String errJson;
+        try { errJson = new JSONObject().put("error", err == null ? "Failed" : err).toString(); } catch (Exception ignored) { errJson = "{\"error\":\"Failed\"}"; }
+        final String finalErr = errJson;
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onAgentTurnError && window.onAgentTurnError(" + finalErr + ");", null));
+    }
+
+    public static void dispatchSocialUpdatedToUi() {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null) return;
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onSocialStateUpdated && window.onSocialStateUpdated();", null));
+    }
+
+    private void registerAndroidBackHandler() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        this::handleAndroidBackNavigation
+                );
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void handleAndroidBackNavigation() {
+        if (uiWeb == null) {
+            moveTaskToBack(true);
+            return;
+        }
+        mainHandler.post(() -> {
+            if (browserWeb != null && browserWeb.getVisibility() == View.VISIBLE && browserWeb.canGoBack()) {
+                browserWeb.goBack();
+                return;
+            }
+            uiWeb.evaluateJavascript("(function(){try{return window.handleAndroidBack ? (window.handleAndroidBack() ? 'handled' : 'root') : 'root';}catch(e){return 'root';}})()", val -> {
+                if (val == null || val.contains("root")) {
+                    moveTaskToBack(true);
+                }
+            });
+        });
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        handleAndroidBackNavigation();
     }
 
     @Override
@@ -400,8 +478,32 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             vidB64 = Base64.encodeToString(rawB, Base64.NO_WRAP);
                         } catch (Exception ignored) {}
                     }
+                    // Also capture keyframes & duration into MediaLinkAnalyzer for Video Style-Cloning
+                    try {
+                        com.israil.jarvisos.media.MediaLinkAnalyzer.PendingAttachment pa =
+                                new com.israil.jarvisos.media.MediaLinkAnalyzer.PendingAttachment();
+                        pa.name = fname;
+                        pa.kind = "video";
+                        pa.mime = mime;
+                        pa.sizeBytes = out.length();
+                        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                        try {
+                            mmr.setDataSource(out.getAbsolutePath());
+                            String dStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                            String wStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                            String hStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                            if (dStr != null) pa.durationMs = Math.max(1000L, Long.parseLong(dStr));
+                            if (wStr != null) pa.width = Integer.parseInt(wStr);
+                            if (hStr != null) pa.height = Integer.parseInt(hStr);
+                        } finally {
+                            try { mmr.release(); } catch (Exception ignored) {}
+                        }
+                        com.israil.jarvisos.media.MediaLinkAnalyzer.setPendingAttachment(pa);
+                    } catch (Exception ignored) {}
+                    String contentUri = com.israil.jarvisos.media.JarvisMediaProvider.uriForAttachment(out.getName()).toString();
                     JSONObject att = new JSONObject().put("ok", true).put("kind", "video")
                             .put("name", fname).put("path", out.getAbsolutePath())
+                            .put("content_uri", contentUri)
                             .put("size", out.length()).put("mime", mime).put("base64", vidB64);
                     mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
                 }
@@ -531,8 +633,23 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             }
         }, "jarvis-resume-bridge").start();
         if (uiWeb != null) {
-            uiWeb.post(() -> uiWeb.evaluateJavascript(
-                    "window.onNativeStateRefresh && window.onNativeStateRefresh(" + getPermissionsJsonString() + ");", null));
+            final String runtimeSnap = JarvisRuntimeHost.get(this).getRuntimeSnapshotJson().toString();
+            uiWeb.post(() -> {
+                uiWeb.evaluateJavascript(
+                        "window.onNativeStateRefresh && window.onNativeStateRefresh(" + getPermissionsJsonString() + ");", null);
+                uiWeb.evaluateJavascript(
+                        "window.onNativeResumedSync && window.onNativeResumedSync(" + runtimeSnap + ");", null);
+            });
+        }
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception e) {
+            return true;
         }
     }
 
@@ -545,6 +662,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     .put("all_files_granted", allFiles)
                     .put("overlay_granted", Settings.canDrawOverlays(this))
                     .put("accessibility_enabled", JarvisOSAccessibilityService.instance != null)
+                    .put("battery_ignored", isIgnoringBatteryOptimizations())
                     .put("mic_granted", mic)
                     .put("camera_granted", cam)
                     .toString();
@@ -818,36 +936,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void sendPromptWithAttachmentsAsync(String threadId, String prompt, String providerId, String modelId, String attachmentsJson) {
-            new Thread(() -> {
-                PowerManager.WakeLock wl = null;
-                try {
-                    try {
-                        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                        if (pm != null) {
-                            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JarvisOS:AgentTurn");
-                            wl.setReferenceCounted(false);
-                            wl.acquire(10 * 60_000L);
-                        }
-                    } catch (Exception ignored) {}
-                    updateBackgroundWorkNotification("JarvisOS Running Task", "Agent executing tools & keeping context synced...");
-                    JSONObject msg = engine.runTurnSync(threadId, prompt, providerId, modelId, attachmentsJson, (tid, ev) -> {
-                        final String evStr = ev.toString();
-                        mainHandler.post(() -> uiWeb.evaluateJavascript(
-                                "window.onAgentLiveEvent && window.onAgentLiveEvent(" + evStr + ");", null));
-                    });
-                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgentTurnDone(" + msg.toString() + ");", null));
-                } catch (Exception ex) {
-                    String errJson;
-                    try { errJson = new JSONObject().put("error", ex.getMessage()).toString(); } catch (Exception ignored) { errJson = "{\"error\":\"Failed\"}"; }
-                    final String finalErr = errJson;
-                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgentTurnError(" + finalErr + ");", null));
-                } finally {
-                    updateBackgroundWorkNotification("JarvisOS Active", "Ready • Zero-Amnesia synced");
-                    if (wl != null) {
-                        try { if (wl.isHeld()) wl.release(); } catch (Exception ignored) {}
-                    }
-                }
-            }).start();
+            JarvisRuntimeHost.get(MainActivity.this).startBackgroundTurn(threadId, prompt, providerId, modelId, attachmentsJson, false);
         }
 
         @JavascriptInterface
@@ -968,7 +1057,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void stopGeneration() {
-            engine.requestStop();
+            JarvisRuntimeHost.get(MainActivity.this).stopGeneration();
         }
 
         @JavascriptInterface
@@ -1824,10 +1913,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void regenerateTurnAsync(String threadId, String providerId, String modelId) {
-            String last = db.getLastUserPrompt(threadId);
-            if (last != null && !last.isEmpty()) {
-                sendPromptAsync(threadId, last, providerId, modelId);
-            }
+            JarvisRuntimeHost.get(MainActivity.this).startBackgroundTurn(threadId, "", providerId, modelId, "[]", true);
         }
 
         @JavascriptInterface
@@ -1884,10 +1970,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 startActivity(i);
                 return;
             }
+            boolean cur = "1".equals(db.getSetting("floating_overlay_enabled", "0"));
             Intent svc = new Intent(MainActivity.this, JarvisFloatingService.class);
+            svc.setAction(cur ? JarvisFloatingService.ACTION_HIDE_OVERLAY : JarvisFloatingService.ACTION_SHOW_OVERLAY);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
             else startService(svc);
-            moveTaskToBack(true);
+            if (!cur) moveTaskToBack(true);
         }
 
         @JavascriptInterface
@@ -2145,6 +2233,279 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 Toast.makeText(MainActivity.this, "Install JARVIS AI (com.example.jarvis) to use Companion Voice Link.", Toast.LENGTH_LONG).show();
             });
         }
+
+        @JavascriptInterface
+        public String getRuntimeStateJson() {
+            return JarvisRuntimeHost.get(MainActivity.this).getRuntimeSnapshotJson().toString();
+        }
+
+        @JavascriptInterface
+        public boolean isBatteryOptimizationIgnored() {
+            return isIgnoringBatteryOptimizations();
+        }
+
+        @JavascriptInterface
+        public void requestIgnoreBatteryOptimization() {
+            mainHandler.post(() -> {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                        return;
+                    } catch (Exception ignored) {}
+                    try {
+                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (Exception ignored) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String getFileContentUri(String absPath) {
+            if (absPath == null || absPath.trim().isEmpty()) return "";
+            String clean = absPath.trim();
+            if (clean.startsWith("content://")) return clean;
+            return com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(clean).toString();
+        }
+
+        @JavascriptInterface
+        public void openMediaOrFile(String pathOrUri) {
+            if (pathOrUri == null || pathOrUri.trim().isEmpty()) return;
+            mainHandler.post(() -> {
+                try {
+                    String s = pathOrUri.trim();
+                    Uri uri = s.startsWith("content://") ? Uri.parse(s)
+                            : com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(s);
+                    String mime = getContentResolver().getType(uri);
+                    if (mime == null || mime.isEmpty()) mime = "*/*";
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(uri, mime);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(i, "Open with"));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Cannot open file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void shareMediaOrFile(String pathOrUri) {
+            if (pathOrUri == null || pathOrUri.trim().isEmpty()) return;
+            mainHandler.post(() -> {
+                try {
+                    String s = pathOrUri.trim();
+                    Uri uri = s.startsWith("content://") ? Uri.parse(s)
+                            : com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(s);
+                    String mime = getContentResolver().getType(uri);
+                    if (mime == null || mime.isEmpty()) mime = "*/*";
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType(mime);
+                    i.putExtra(Intent.EXTRA_STREAM, uri);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(i, "Share via"));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Share failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String exportArtifactToDownloads(String srcPath) {
+            try {
+                if (srcPath == null || srcPath.trim().isEmpty()) return "{\"ok\":false,\"error\":\"Empty path\"}";
+                File src = new File(srcPath.trim());
+                if (!src.isFile()) return "{\"ok\":false,\"error\":\"File not found\"}";
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (dl != null && !dl.exists()) dl.mkdirs();
+                File dst = new File(dl, src.getName());
+                if (!dst.getAbsolutePath().equals(src.getAbsolutePath())) {
+                    try (java.io.FileInputStream fis = new java.io.FileInputStream(src);
+                         FileOutputStream fos = new FileOutputStream(dst)) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+                }
+                mainHandler.post(() -> Toast.makeText(MainActivity.this, "Saved to Downloads/" + dst.getName(), Toast.LENGTH_SHORT).show());
+                return new JSONObject().put("ok", true).put("path", dst.getAbsolutePath()).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public String getSocialStateJson() {
+            try {
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("insta_repo_installed", "1".equals(db.getSetting("insta_repo_installed", "0")));
+                out.put("insta_repo_url", JarvisSocialEngine.INSTA_GITHUB_REPO);
+                out.put("ig_connected", "1".equals(db.getSetting("ig_connected", "0"))
+                        || !db.getSecret("ig_sessionid").isEmpty()
+                        || (!db.getSecret("ig_username").isEmpty() && !db.getSecret("ig_password").isEmpty()));
+                out.put("ig_username", db.getSetting("ig_username_display", db.getSecret("ig_username")));
+                out.put("yt_connected", !db.getSecret("oauth_token:google_oauth").isEmpty());
+                out.put("schedule_enabled", "1".equals(db.getSetting("social_schedule_enabled", "0")));
+                out.put("schedule_time", db.getSetting("social_schedule_time", "19:00"));
+                out.put("default_platforms", db.getSetting("social_default_platforms", "instagram,youtube"));
+                out.put("next_alarm", db.getSetting("social_next_alarm", ""));
+                out.put("stats", db.getSocialStatsJson());
+                out.put("queue", db.listSocialQueue("all", 200));
+                return out.toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"queue\":[]}";
+            }
+        }
+
+        @JavascriptInterface
+        public void installInstaRepoAsync() {
+            new Thread(() -> {
+                JarvisRuntimeHost.get(MainActivity.this).acquireWorkLocks();
+                try {
+                    JSONObject res = JarvisSocialEngine.installInstaRepo(MainActivity.this, db, engine);
+                    final String rs = res.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onInstaRepoInstalled && window.onInstaRepoInstalled(" + rs + ");", null);
+                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                    });
+                } finally {
+                    JarvisRuntimeHost.get(MainActivity.this).releaseWorkLocks();
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void saveInstagramAuthAsync(String username, String password, String sessionId) {
+            new Thread(() -> {
+                JSONObject res = JarvisSocialEngine.saveAndVerifyIgAuth(db, engine, username, password, sessionId);
+                final String rs = res.toString();
+                mainHandler.post(() -> {
+                    uiWeb.evaluateJavascript("window.onIgAuthSaved && window.onIgAuthSaved(" + rs + ");", null);
+                    uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                });
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void generateVideoForChatAsync(String prompt, String refUrl, int aspect, int durationSec) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                host.acquireWorkLocks();
+                host.ensureForegroundServiceAlive("JarvisOS Video Studio", "Rendering HD MP4 video...");
+                try {
+                    JSONObject res = JarvisSocialEngine.renderSingleStyledVideo(
+                            MainActivity.this, db, prompt, refUrl, aspect, durationSec);
+                    final String rs = res.toString();
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onVideoGeneratedForChat && window.onVideoGeneratedForChat(" + rs + ");", null));
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onVideoGeneratedForChat && window.onVideoGeneratedForChat(" + err + ");", null));
+                } finally {
+                    host.ensureForegroundServiceAlive("JarvisOS Active", "Ready");
+                    host.releaseWorkLocks();
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void generateSocialBatchAsync(String topic, String refUrl, int count, String dailyTime,
+                                             String platforms, int aspect, int durationSec) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                host.acquireWorkLocks();
+                host.ensureForegroundServiceAlive("JarvisOS 100x Scheduler", "Creating " + count + "-day video campaign...");
+                try {
+                    JSONObject res = JarvisSocialEngine.generateAndScheduleBatch(
+                            MainActivity.this, db, engine, topic, refUrl, count, dailyTime, platforms, aspect, durationSec, true,
+                            (done, total, msg) -> {
+                                try {
+                                    String p = new JSONObject().put("done", done).put("total", total).put("message", msg).toString();
+                                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialBatchProgress && window.onSocialBatchProgress(" + p + ");", null));
+                                } catch (Exception ignored) {}
+                            });
+                    final String rs = res.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onSocialBatchReady && window.onSocialBatchReady(" + rs + ");", null);
+                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                    });
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialBatchReady && window.onSocialBatchReady(" + err + ");", null));
+                } finally {
+                    host.ensureForegroundServiceAlive("JarvisOS Active", "Daily campaign scheduled");
+                    host.releaseWorkLocks();
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void triggerSocialUploadNowAsync(String postId) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                host.acquireWorkLocks();
+                host.ensureForegroundServiceAlive("JarvisOS Social Upload", "Uploading video to Instagram & YouTube...");
+                try {
+                    JSONObject res = JarvisSocialEngine.runPostNow(MainActivity.this, db, engine, postId);
+                    final String rs = res.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + rs + ");", null);
+                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                    });
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + err + ");", null));
+                } finally {
+                    host.ensureForegroundServiceAlive("JarvisOS Active", "Ready");
+                    host.releaseWorkLocks();
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void runDueSocialPostsAsync() {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                host.acquireWorkLocks();
+                try {
+                    JSONObject res = JarvisSocialEngine.runDueTodayPosts(MainActivity.this, db, engine);
+                    final String rs = res.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + rs + ");", null);
+                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                    });
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + err + ");", null));
+                } finally {
+                    host.releaseWorkLocks();
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void deleteSocialPost(String postId) {
+            db.deleteSocialPost(postId);
+            dispatchSocialUpdatedToUi();
+        }
+
+        @JavascriptInterface
+        public void clearSocialQueue(String filterStatus) {
+            db.clearSocialQueue(filterStatus);
+            JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+            dispatchSocialUpdatedToUi();
+        }
+
+        @JavascriptInterface
+        public void saveSocialScheduleSettings(boolean enabled, String dailyTime, String platforms) {
+            db.setSetting("social_schedule_enabled", enabled ? "1" : "0");
+            if (dailyTime != null && !dailyTime.isEmpty()) db.setSetting("social_schedule_time", dailyTime.trim());
+            if (platforms != null && !platforms.isEmpty()) db.setSetting("social_default_platforms", platforms.trim());
+            JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+            dispatchSocialUpdatedToUi();
+        }
     }
 
     private void updateBackgroundWorkNotification(String title, String body) {
@@ -2283,9 +2644,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     @Override
     protected void onDestroy() {
         if (adsManager != null) adsManager.destroy();
-        if (ptyManager != null) ptyManager.closeAll();
-        try { if (activeLoopbackSocket != null) activeLoopbackSocket.close(); } catch (Exception ignored) {}
-        try { if (activeBridgeSetupSocket != null) activeBridgeSetupSocket.close(); } catch (Exception ignored) {}
+        // Keep ptyManager & runtime engine alive across Recents / Activity teardown unless explicitly finishing with zero active work
+        if (isFinishing() && !JarvisRuntimeHost.get(this).isGenerating()) {
+            try { if (activeLoopbackSocket != null) activeLoopbackSocket.close(); } catch (Exception ignored) {}
+            try { if (activeBridgeSetupSocket != null) activeBridgeSetupSocket.close(); } catch (Exception ignored) {}
+        }
         if (tts != null) tts.shutdown();
         if (sr != null) sr.destroy();
         super.onDestroy();

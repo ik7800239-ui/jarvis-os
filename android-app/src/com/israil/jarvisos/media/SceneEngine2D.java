@@ -1,0 +1,1085 @@
+package com.israil.jarvisos.media;
+
+import android.graphics.Bitmap;
+import android.graphics.Camera;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.text.TextUtils;
+
+/**
+ * Procedural 3D perspective animation, AI depth parallax, and thumbnail rendering engine for JarvisOS Media.
+ */
+public class SceneEngine2D {
+
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path = new Path();
+    private final RectF rect = new RectF();
+    private final Camera cam3d = new Camera();
+    private final Matrix camMatrix = new Matrix();
+
+    public void drawFrame(
+        Canvas c,
+        int w,
+        int h,
+        StoryScript script,
+        int sceneIdx,
+        float sceneProgress,
+        float globalTimeSec,
+        float audioEnergy
+    ) {
+        drawFrame(c, w, h, script, sceneIdx, sceneProgress, globalTimeSec, audioEnergy, null);
+    }
+
+    public void drawFrame(
+        Canvas c,
+        int w,
+        int h,
+        StoryScript script,
+        int sceneIdx,
+        float sceneProgress,
+        float globalTimeSec,
+        float audioEnergy,
+        Bitmap customBackdrop
+    ) {
+        if (script == null || script.scenes.isEmpty()) return;
+        int idx = Math.max(0, Math.min(sceneIdx, script.scenes.size() - 1));
+        StoryScript.Scene scene = script.scenes.get(idx);
+
+        float scale = Math.min(w, h) / 720f;
+        float energy = Math.max(0f, Math.min(1f, audioEnergy));
+
+        boolean hasCustomMedia = customBackdrop != null && !customBackdrop.isRecycled()
+            && customBackdrop.getWidth() > 0 && customBackdrop.getHeight() > 0;
+
+        if (hasCustomMedia) {
+            drawKenBurnsBackdrop(c, w, h, customBackdrop, sceneProgress, idx);
+        } else {
+            // 1. Draw rich procedural background per theme
+            switch (script.theme) {
+                case StoryScript.THEME_CYBER:
+                    drawCyberBackground(c, w, h, scale, globalTimeSec, idx, energy);
+                    break;
+                case StoryScript.THEME_COSMIC:
+                    drawCosmicBackground(c, w, h, scale, globalTimeSec, idx, energy);
+                    break;
+                case StoryScript.THEME_KINETIC:
+                    drawKineticBackground(c, w, h, scale, globalTimeSec, idx, energy);
+                    break;
+                case StoryScript.THEME_3D_POLY:
+                    draw3DPolyBackground(c, w, h, scale, globalTimeSec, idx, energy);
+                    break;
+                case StoryScript.THEME_3D_CITY:
+                    draw3DCityBackground(c, w, h, scale, globalTimeSec, idx, energy);
+                    break;
+                case StoryScript.THEME_CARTOON:
+                default:
+                    drawCartoonBackground(c, w, h, scale, globalTimeSec, idx, sceneProgress);
+                    break;
+            }
+
+            // 2. Draw animated hero character / centerpiece
+            float cx = w * 0.5f;
+            float cy = (h > w) ? h * 0.48f : h * 0.49f;
+            if (script.theme == StoryScript.THEME_COSMIC) {
+                drawRocketAndAstronaut(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+            } else if (script.theme == StoryScript.THEME_CYBER) {
+                drawCyberAvatar(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+            } else if (script.theme == StoryScript.THEME_KINETIC) {
+                drawKineticEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+            } else if (script.theme == StoryScript.THEME_3D_POLY) {
+                draw3DPolyCrystal(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+            } else if (script.theme == StoryScript.THEME_3D_CITY) {
+                draw3DCineEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+            } else {
+                drawCartoonHero(c, cx, cy, scale, globalTimeSec, scene.mood, energy, sceneProgress);
+            }
+        }
+
+        // 3. Draw 3D volumetric particles + depth overlay across ALL themes (Auto3D Studio look)
+        draw3DDepthParticles(c, w, h, scale, globalTimeSec, energy, script.theme);
+
+        // 4. Draw versatile content format overlay (Facts countdown, Quotes card, Tech bar chart, Podcast speakers, News ticker)
+        drawContentFormatOverlay(c, w, h, scale, script, idx, sceneProgress, globalTimeSec, energy);
+
+        // 4. Draw scene speech/highlight bubble & reactive visualizer
+        drawEqualizerBars(c, w, h, scale, globalTimeSec, energy, script.theme);
+
+        // 4. Top header badge & episode title
+        drawTopOverlay(c, w, h, scale, script.title, scene.badge, sceneProgress, idx, script.scenes.size());
+
+        // 5. Lower-third crisp subtitle card
+        drawSubtitleCard(c, w, h, scale, scene.subtitle, sceneProgress);
+
+        // 6. Scene fade-in polish
+        if (sceneProgress < 0.08f) {
+            int alpha = (int) ((1f - sceneProgress / 0.08f) * 140f);
+            c.drawColor(Color.argb(Math.max(0, Math.min(255, alpha)), 6, 9, 18));
+        }
+    }
+
+    private void drawContentFormatOverlay(
+        Canvas c, int w, int h, float scale, StoryScript script, int idx, float p, float t, float energy
+    ) {
+        int fmt = script.contentFormat;
+        if (fmt == StoryScript.FORMAT_STORY) return;
+
+        float cx = w * 0.5f;
+        float topY = h * 0.25f;
+
+        if (fmt == StoryScript.FORMAT_FACTS) {
+            int rank = Math.max(1, 4 - idx);
+            paint.reset();
+            paint.setAntiAlias(true);
+            paint.setColor(Color.argb(210, 12, 24, 48));
+            c.drawCircle(cx, topY, 44f * scale, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(5f * scale);
+            paint.setColor(Color.parseColor("#F59E0B"));
+            rect.set(cx - 44f * scale, topY - 44f * scale, cx + 44f * scale, topY + 44f * scale);
+            c.drawArc(rect, -90f, 360f * (1f - p), false, paint);
+            paint.setStyle(Paint.Style.FILL);
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(34f * scale);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            c.drawText("#" + rank, cx, topY + 12f * scale, textPaint);
+        } else if (fmt == StoryScript.FORMAT_QUOTES) {
+            paint.reset();
+            paint.setAntiAlias(true);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(3f * scale);
+            paint.setColor(Color.argb(170, 245, 158, 11));
+            float m = 42f * scale;
+            rect.set(m, h * 0.22f, w - m, h * 0.72f);
+            c.drawRoundRect(rect, 22f * scale, 22f * scale, paint);
+            paint.setStyle(Paint.Style.FILL);
+        } else if (fmt == StoryScript.FORMAT_TECH) {
+            float barW = 28f * scale;
+            float base = h * 0.68f;
+            float startX = w * 0.14f;
+            paint.reset();
+            paint.setAntiAlias(true);
+            for (int b = 0; b < 5; b++) {
+                float bh = (40f + ((idx * 25f + b * 22f + (float) Math.sin(t * 4.0 + b) * 18f + energy * 55f) % 130f)) * scale;
+                paint.setColor(b % 2 == 0 ? Color.argb(180, 34, 211, 238) : Color.argb(180, 124, 58, 237));
+                rect.set(startX + b * (barW + 14f * scale), base - bh, startX + b * (barW + 14f * scale) + barW, base);
+                c.drawRoundRect(rect, 8f * scale, 8f * scale, paint);
+            }
+        } else if (fmt == StoryScript.FORMAT_PODCAST) {
+            float lX = w * 0.26f, rX = w * 0.74f, py = h * 0.30f;
+            boolean leftActive = (idx % 2 == 0);
+            paint.reset();
+            paint.setAntiAlias(true);
+            paint.setColor(leftActive ? Color.parseColor("#22D3EE") : Color.parseColor("#334155"));
+            c.drawCircle(lX, py, (leftActive ? (34f + energy * 10f) : 28f) * scale, paint);
+            paint.setColor(!leftActive ? Color.parseColor("#EC4899") : Color.parseColor("#334155"));
+            c.drawCircle(rX, py, (!leftActive ? (34f + energy * 10f) : 28f) * scale, paint);
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(17f * scale);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            c.drawText("HOST", lX, py + 6f * scale, textPaint);
+            c.drawText("GUEST", rX, py + 6f * scale, textPaint);
+        } else if (fmt == StoryScript.FORMAT_NEWS) {
+            paint.reset();
+            paint.setAntiAlias(true);
+            paint.setColor(Color.argb(230, 220, 38, 38));
+            rect.set(28f * scale, h * 0.19f, 230f * scale, h * 0.19f + 36f * scale);
+            c.drawRoundRect(rect, 10f * scale, 10f * scale, paint);
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(18f * scale);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            textPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText("● LIVE TREND NEWS", 40f * scale, h * 0.19f + 24f * scale, textPaint);
+        }
+    }
+
+    private void drawKenBurnsBackdrop(Canvas c, int w, int h, Bitmap bmp, float progress, int sceneIdx) {
+        c.drawColor(Color.parseColor("#040814"));
+        float bw = bmp.getWidth();
+        float bh = bmp.getHeight();
+        float baseScale = Math.max(w / bw, h / bh);
+        float zoom = (sceneIdx % 2 == 0) ? (1.06f + 0.14f * progress) : (1.20f - 0.14f * progress);
+        float drawScale = baseScale * zoom;
+        float dw = bw * drawScale;
+        float dh = bh * drawScale;
+        float panBias = (sceneIdx % 2 == 0 ? 1f : -1f) * (progress - 0.5f) * 0.45f;
+        float left = (w - dw) * 0.5f + panBias * (dw - w);
+        float top = (h - dh) * 0.5f;
+
+        // Apply subtle 3D camera perspective dolly tilt so AI/stock stills move with real depth
+        c.save();
+        cam3d.save();
+        float tiltY = (sceneIdx % 2 == 0 ? 1f : -1f) * ((progress - 0.5f) * 9.5f);
+        float tiltX = (float) Math.sin(progress * Math.PI) * 3.5f;
+        cam3d.rotateY(tiltY);
+        cam3d.rotateX(tiltX);
+        cam3d.getMatrix(camMatrix);
+        cam3d.restore();
+        camMatrix.preTranslate(-w * 0.5f, -h * 0.5f);
+        camMatrix.postTranslate(w * 0.5f, h * 0.5f);
+        c.concat(camMatrix);
+
+        rect.set(left, top, left + dw, top + dh);
+        paint.reset();
+        paint.setFilterBitmap(true);
+        c.drawBitmap(bmp, null, rect, paint);
+        c.restore();
+
+        // Volumetric atmosphere glow + dark top/bottom scrim for crisp subtitles
+        paint.setShader(new RadialGradient(w * 0.5f, h * 0.42f, w * 0.65f,
+            Color.argb(48, 34, 211, 238), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(new LinearGradient(
+            0, 0, 0, h,
+            new int[]{Color.argb(155, 4, 8, 22), Color.argb(26, 4, 8, 22), Color.argb(40, 4, 8, 22), Color.argb(208, 4, 8, 22)},
+            new float[]{0f, 0.25f, 0.65f, 1f},
+            Shader.TileMode.CLAMP
+        ));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+    }
+
+    public Bitmap renderThumbnail(StoryScript script) {
+        return renderThumbnail(script, null);
+    }
+
+    public Bitmap renderThumbnail(StoryScript script, Bitmap customBackdrop) {
+        int w = script.aspectMode == 0 ? 720 : 1280;
+        int h = script.aspectMode == 0 ? 1280 : 720;
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        drawFrame(c, w, h, script, 2 % Math.max(1, script.scenes.size()), 0.55f, 2.4f, 0.72f, customBackdrop);
+
+        // Add bold center thumbnail banner stamp
+        float scale = Math.min(w, h) / 720f;
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, w, 0, Color.parseColor("#EC4899"), Color.parseColor("#7C3AED"), Shader.TileMode.CLAMP));
+        float pillW = w * 0.78f;
+        float pillH = 74f * scale;
+        float left = (w - pillW) * 0.5f;
+        float top = h * 0.16f;
+        rect.set(left, top, left + pillW, top + pillH);
+        c.drawRoundRect(rect, 36f * scale, 36f * scale, paint);
+        paint.setShader(null);
+
+        textPaint.reset();
+        textPaint.setAntiAlias(true);
+        textPaint.setColor(Color.WHITE);
+        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        textPaint.setTextSize(30f * scale);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        String fitTitle = TextUtils.ellipsize("★ " + script.title, textPaint, pillW - 36f * scale, TextUtils.TruncateAt.END).toString();
+        c.drawText(fitTitle, w * 0.5f, top + pillH * 0.65f, textPaint);
+        return bmp;
+    }
+
+    private void drawCartoonBackground(Canvas c, int w, int h, float scale, float t, int idx, float p) {
+        int[][] skies = {
+            {Color.parseColor("#1E3A8A"), Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD")},
+            {Color.parseColor("#312E81"), Color.parseColor("#EC4899"), Color.parseColor("#FDE68A")},
+            {Color.parseColor("#0F172A"), Color.parseColor("#6D28D9"), Color.parseColor("#F472B6")},
+            {Color.parseColor("#7C2D12"), Color.parseColor("#F97316"), Color.parseColor("#FEF08A")}
+        };
+        int[] pal = skies[idx % skies.length];
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, 0, h * 0.78f, pal, new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        // Glowing Sun/Moon
+        float sunX = w * (0.78f - 0.08f * idx);
+        float sunY = h * 0.22f + (float) Math.sin(t * 0.8f) * 8f * scale;
+        paint.setShader(new RadialGradient(sunX, sunY, 150f * scale,
+            Color.argb(170, 255, 240, 170), Color.argb(0, 255, 200, 100), Shader.TileMode.CLAMP));
+        c.drawCircle(sunX, sunY, 150f * scale, paint);
+        paint.setShader(null);
+        paint.setColor(Color.parseColor("#FEF9C3"));
+        c.drawCircle(sunX, sunY, 54f * scale, paint);
+
+        // Drifting stylized clouds
+        paint.setColor(Color.argb(190, 255, 255, 255));
+        for (int i = 0; i < 4; i++) {
+            float cx = ((w + 260f * scale) - ((t * (38f + i * 14f) * scale + i * 240f * scale) % (w + 340f * scale)));
+            float cy = h * (0.17f + (i % 3) * 0.075f);
+            drawCloud(c, cx, cy, (0.75f + (i % 2) * 0.35f) * scale);
+        }
+
+        // Far hills
+        paint.setColor(Color.parseColor("#1E293B"));
+        path.reset();
+        path.moveTo(0, h * 0.66f);
+        for (int x = 0; x <= w + 40; x += 40) {
+            float y = h * 0.63f + (float) Math.sin((x * 0.006f) + t * 0.6f) * 32f * scale;
+            path.lineTo(x, y);
+        }
+        path.lineTo(w, h);
+        path.lineTo(0, h);
+        path.close();
+        c.drawPath(path, paint);
+
+        // Mid hills
+        paint.setColor(Color.parseColor("#10B981"));
+        path.reset();
+        path.moveTo(0, h * 0.72f);
+        for (int x = 0; x <= w + 40; x += 32) {
+            float y = h * 0.70f + (float) Math.cos((x * 0.008f) + t * 1.1f) * 24f * scale;
+            path.lineTo(x, y);
+        }
+        path.lineTo(w, h);
+        path.lineTo(0, h);
+        path.close();
+        c.drawPath(path, paint);
+
+        // Foreground ground
+        paint.setColor(Color.parseColor("#065F46"));
+        c.drawRect(0, h * 0.76f, w, h, paint);
+
+        // Floating golden fireflies / sparkles
+        for (int i = 0; i < 16; i++) {
+            float fx = (float) ((Math.sin(i * 1.7f + t * 0.7f) * 0.45f + 0.5f) * w);
+            float fy = (float) ((Math.cos(i * 2.3f + t * 0.9f) * 0.25f + 0.45f) * h);
+            float r = (3f + (i % 4)) * scale * (0.6f + 0.4f * (float) Math.sin(t * 4f + i));
+            paint.setColor(Color.argb(190, 253, 224, 71));
+            c.drawCircle(fx, fy, r, paint);
+        }
+    }
+
+    private void drawCloud(Canvas c, float x, float y, float s) {
+        c.drawCircle(x, y, 28f * s, paint);
+        c.drawCircle(x + 28f * s, y - 10f * s, 34f * s, paint);
+        c.drawCircle(x + 58f * s, y, 26f * s, paint);
+        rect.set(x - 26f * s, y - 4f * s, x + 82f * s, y + 26f * s);
+        c.drawRoundRect(rect, 15f * s, 15f * s, paint);
+    }
+
+    private void drawCyberBackground(Canvas c, int w, int h, float scale, float t, int idx, float energy) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, 0, h,
+            Color.parseColor("#070417"), Color.parseColor("#1E0938"), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        // Retro Synthwave Sun
+        float horizonY = h * 0.66f;
+        float sunR = (135f + energy * 18f) * scale;
+        paint.setShader(new LinearGradient(0, horizonY - sunR * 1.8f, 0, horizonY,
+            Color.parseColor("#FDE047"), Color.parseColor("#EC4899"), Shader.TileMode.CLAMP));
+        c.drawCircle(w * 0.5f, horizonY - sunR * 0.55f, sunR, paint);
+        paint.setShader(null);
+
+        // Scanline cuts across synth sun
+        paint.setColor(Color.parseColor("#130626"));
+        for (int i = 0; i < 6; i++) {
+            float ly = horizonY - (i * 22f * scale);
+            c.drawRect(w * 0.5f - sunR - 4, ly, w * 0.5f + sunR + 4, ly + (4f + i * 0.7f) * scale, paint);
+        }
+
+        // Perspective neon grid floor
+        paint.setColor(Color.argb(150, 34, 211, 238));
+        paint.setStrokeWidth(2.2f * scale);
+        c.drawLine(0, horizonY, w, horizonY, paint);
+        for (int i = -8; i <= 8; i++) {
+            float topX = w * 0.5f + i * 32f * scale;
+            float botX = w * 0.5f + i * 165f * scale;
+            c.drawLine(topX, horizonY, botX, h, paint);
+        }
+        for (int j = 1; j <= 9; j++) {
+            float phase = ((j / 9f) + (t * 0.35f) % (1f / 9f));
+            float y = horizonY + (float) Math.pow(phase, 1.8) * (h - horizonY);
+            c.drawLine(0, y, w, y, paint);
+        }
+
+        // Neon floating particles
+        paint.setStyle(Paint.Style.FILL);
+        for (int i = 0; i < 18; i++) {
+            float px = ((i * 97f + t * 40f * (i % 3 + 1)) % w);
+            float py = ((i * 63f) % (horizonY * 0.85f));
+            paint.setColor((i % 2 == 0) ? Color.argb(180, 6, 182, 212) : Color.argb(180, 236, 72, 153));
+            c.drawCircle(px, py, (2.5f + (i % 3)) * scale, paint);
+        }
+    }
+
+    private void drawCosmicBackground(Canvas c, int w, int h, float scale, float t, int idx, float energy) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, w, h,
+            Color.parseColor("#030712"), Color.parseColor("#0F172A"), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        // Nebula glow clouds
+        int neb1 = (idx % 2 == 0) ? Color.argb(95, 124, 58, 237) : Color.argb(95, 6, 182, 212);
+        int neb2 = (idx % 2 == 0) ? Color.argb(80, 236, 72, 153) : Color.argb(80, 59, 130, 246);
+        paint.setShader(new RadialGradient(w * 0.25f, h * 0.32f, 280f * scale, neb1, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(w * 0.25f, h * 0.32f, 280f * scale, paint);
+        paint.setShader(new RadialGradient(w * 0.78f, h * 0.56f, 260f * scale, neb2, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(w * 0.78f, h * 0.56f, 260f * scale, paint);
+        paint.setShader(null);
+
+        // Parallax starfield
+        for (int i = 0; i < 48; i++) {
+            float speed = (i % 3 + 1) * 18f * scale;
+            float sx = ((i * 73f * scale - t * speed) % w + w) % w;
+            float sy = (i * 137f * scale) % h;
+            float alpha = 110 + (int) (130 * (0.5f + 0.5f * Math.sin(t * 3f + i)));
+            paint.setColor(Color.argb(alpha, 248, 250, 252));
+            c.drawCircle(sx, sy, (1.5f + (i % 3) * 1.1f) * scale, paint);
+        }
+
+        // Ringed Planet in corner
+        float px = w * 0.78f;
+        float py = h * 0.27f + (float) Math.sin(t * 0.9f) * 10f * scale;
+        paint.setShader(new LinearGradient(px - 60 * scale, py - 60 * scale, px + 60 * scale, py + 60 * scale,
+            Color.parseColor("#38BDF8"), Color.parseColor("#6366F1"), Shader.TileMode.CLAMP));
+        c.drawCircle(px, py, 52f * scale, paint);
+        paint.setShader(null);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(7f * scale);
+        paint.setColor(Color.argb(170, 244, 114, 182));
+        c.save();
+        c.rotate(-22f, px, py);
+        rect.set(px - 95f * scale, py - 18f * scale, px + 95f * scale, py + 18f * scale);
+        c.drawOval(rect, paint);
+        c.restore();
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    private void drawKineticBackground(Canvas c, int w, int h, float scale, float t, int idx, float energy) {
+        int[][] grads = {
+            {Color.parseColor("#0F172A"), Color.parseColor("#1E1B4B")},
+            {Color.parseColor("#18181B"), Color.parseColor("#3B0764")},
+            {Color.parseColor("#042F2E"), Color.parseColor("#0F172A")},
+            {Color.parseColor("#1E1B4B"), Color.parseColor("#4C0519")}
+        };
+        int[] g = grads[idx % grads.length];
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, w, h, g[0], g[1], Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        // Morphing neon circles
+        for (int i = 0; i < 5; i++) {
+            float bx = w * (0.2f + 0.16f * i) + (float) Math.sin(t * 0.9f + i) * 30f * scale;
+            float by = h * (0.25f + 0.12f * (i % 3)) + (float) Math.cos(t * 1.1f + i) * 35f * scale;
+            float br = (90f + (i % 2) * 50f + energy * 35f) * scale;
+            paint.setColor(Color.argb(38, 6 + i * 35, 182, 235));
+            c.drawCircle(bx, by, br, paint);
+        }
+    }
+
+    private void drawCartoonHero(Canvas c, float cx, float cy, float s, float t, int mood, float energy, float p) {
+        float walkBob = (float) Math.abs(Math.sin(t * 6.5f)) * 12f * s;
+        float x = cx + (float) Math.sin(t * 1.6f) * 34f * s;
+        float y = cy - walkBob + 30f * s;
+
+        // Ground shadow
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setColor(Color.argb(95, 0, 0, 0));
+        rect.set(x - 62f * s, cy + 148f * s, x + 62f * s, cy + 170f * s);
+        c.drawOval(rect, paint);
+
+        // Animated legs
+        float legSwing = (float) Math.sin(t * 6.5f) * 20f * s;
+        paint.setColor(Color.parseColor("#1E293B"));
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(18f * s);
+        c.drawLine(x - 20f * s, y + 60f * s, x - 24f * s + legSwing, y + 122f * s, paint);
+        c.drawLine(x + 20f * s, y + 60f * s, x + 24f * s - legSwing, y + 122f * s, paint);
+
+        // Shoes
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.parseColor("#F97316"));
+        c.drawCircle(x - 24f * s + legSwing, y + 124f * s, 13f * s, paint);
+        c.drawCircle(x + 24f * s - legSwing, y + 124f * s, 13f * s, paint);
+
+        // Animated arms (waving in outro/excited mood!)
+        float armWave = (mood == 2 || mood == 3)
+            ? -55f * s + (float) Math.sin(t * 10f) * 26f * s
+            : (float) Math.cos(t * 6.5f) * 22f * s;
+        paint.setColor(Color.parseColor("#FDBA74"));
+        paint.setStrokeWidth(15f * s);
+        c.drawLine(x - 42f * s, y + 8f * s, x - 78f * s, y + 48f * s - armWave * 0.4f, paint);
+        c.drawLine(x + 42f * s, y + 8f * s, x + 82f * s, y + 25f * s + armWave, paint);
+
+        // Hoodie Torso
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new LinearGradient(x - 50 * s, y - 10 * s, x + 50 * s, y + 70 * s,
+            Color.parseColor("#7C3AED"), Color.parseColor("#06B6D4"), Shader.TileMode.CLAMP));
+        rect.set(x - 46f * s, y - 10f * s, x + 46f * s, y + 72f * s);
+        c.drawRoundRect(rect, 28f * s, 28f * s, paint);
+        paint.setShader(null);
+
+        // Cute star emblem on shirt
+        paint.setColor(Color.parseColor("#FDE047"));
+        c.drawCircle(x, y + 30f * s, 10f * s, paint);
+
+        // Head
+        float headY = y - 62f * s;
+        paint.setColor(Color.parseColor("#FED7AA"));
+        c.drawCircle(x, headY, 54f * s, paint);
+
+        // Stylized Hair
+        paint.setColor(Color.parseColor("#1E1B4B"));
+        rect.set(x - 56f * s, headY - 62f * s, x + 56f * s, headY + 4f * s);
+        c.drawArc(rect, 180f, 180f, true, paint);
+        c.drawCircle(x - 24f * s, headY - 46f * s, 20f * s, paint);
+        c.drawCircle(x + 12f * s, headY - 52f * s, 24f * s, paint);
+
+        // Blinking Eyes
+        boolean blink = ((int) (t * 2.2f)) % 7 == 0 && (t % 1f) < 0.14f;
+        paint.setColor(Color.parseColor("#0F172A"));
+        if (blink) {
+            paint.setStrokeWidth(4.5f * s);
+            c.drawLine(x - 25f * s, headY - 6f * s, x - 9f * s, headY - 6f * s, paint);
+            c.drawLine(x + 9f * s, headY - 6f * s, x + 25f * s, headY - 6f * s, paint);
+        } else {
+            c.drawCircle(x - 17f * s, headY - 7f * s, 7.5f * s, paint);
+            c.drawCircle(x + 17f * s, headY - 7f * s, 7.5f * s, paint);
+            paint.setColor(Color.WHITE);
+            c.drawCircle(x - 19f * s, headY - 9f * s, 2.7f * s, paint);
+            c.drawCircle(x + 15f * s, headY - 9f * s, 2.7f * s, paint);
+        }
+
+        // Cheeks
+        paint.setColor(Color.argb(120, 244, 114, 182));
+        c.drawCircle(x - 30f * s, headY + 9f * s, 8f * s, paint);
+        c.drawCircle(x + 30f * s, headY + 9f * s, 8f * s, paint);
+
+        // Lip-sync Mouth driven by real audio energy!
+        float mouthOpen = (4f + energy * 18f) * s;
+        paint.setColor(Color.parseColor("#991B1B"));
+        rect.set(x - 14f * s, headY + 14f * s, x + 14f * s, headY + 14f * s + mouthOpen);
+        c.drawRoundRect(rect, 8f * s, 8f * s, paint);
+    }
+
+    private void drawCyberAvatar(Canvas c, float cx, float cy, float s, float t, int mood, float energy) {
+        float y = cy + (float) Math.sin(t * 2.8f) * 14f * s;
+        // Outer reactive neon halo
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth((4f + energy * 5f) * s);
+        paint.setColor(Color.argb(200, 34, 211, 238));
+        c.drawCircle(cx, y, (118f + energy * 24f) * s, paint);
+
+        paint.setColor(Color.argb(160, 236, 72, 153));
+        c.save();
+        c.rotate(t * 45f, cx, y);
+        rect.set(cx - 138f * s, y - 138f * s, cx + 138f * s, y + 138f * s);
+        c.drawArc(rect, 0, 110, false, paint);
+        c.drawArc(rect, 180, 110, false, paint);
+        c.restore();
+
+        // Stylish futuristic visor character bust
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new LinearGradient(cx - 70 * s, y - 90 * s, cx + 70 * s, y + 90 * s,
+            Color.parseColor("#312E81"), Color.parseColor("#0F172A"), Shader.TileMode.CLAMP));
+        c.drawCircle(cx, y, 88f * s, paint);
+        paint.setShader(null);
+
+        // Neon visor
+        paint.setShader(new LinearGradient(cx - 60 * s, y, cx + 60 * s, y,
+            Color.parseColor("#22D3EE"), Color.parseColor("#EC4899"), Shader.TileMode.CLAMP));
+        rect.set(cx - 58f * s, y - 24f * s, cx + 58f * s, y + 12f * s);
+        c.drawRoundRect(rect, 16f * s, 16f * s, paint);
+        paint.setShader(null);
+
+        // Voice waveform mouth inside avatar
+        paint.setColor(Color.parseColor("#38BDF8"));
+        for (int i = -4; i <= 4; i++) {
+            float barH = (6f + energy * 28f * (1f - Math.abs(i) * 0.16f) * (float) Math.abs(Math.sin(t * 12f + i))) * s;
+            float bx = cx + i * 10f * s;
+            rect.set(bx - 3f * s, y + 40f * s - barH * 0.5f, bx + 3f * s, y + 40f * s + barH * 0.5f);
+            c.drawRoundRect(rect, 3f * s, 3f * s, paint);
+        }
+    }
+
+    private void drawRocketAndAstronaut(Canvas c, float cx, float cy, float s, float t, int mood, float energy) {
+        float rx = cx + (float) Math.sin(t * 1.8f) * 26f * s;
+        float ry = cy + (float) Math.cos(t * 2.5f) * 16f * s;
+
+        c.save();
+        c.rotate((float) Math.sin(t * 1.4f) * 7f, rx, ry);
+
+        // Thruster flame
+        paint.reset();
+        paint.setAntiAlias(true);
+        float flameLen = (58f + energy * 38f + (float) Math.sin(t * 25f) * 14f) * s;
+        paint.setShader(new LinearGradient(rx, ry + 75 * s, rx, ry + 75 * s + flameLen,
+            Color.parseColor("#FEF08A"), Color.parseColor("#EF4444"), Shader.TileMode.CLAMP));
+        path.reset();
+        path.moveTo(rx - 22f * s, ry + 75f * s);
+        path.lineTo(rx, ry + 75f * s + flameLen);
+        path.lineTo(rx + 22f * s, ry + 75f * s);
+        path.close();
+        c.drawPath(path, paint);
+        paint.setShader(null);
+
+        // Fins
+        paint.setColor(Color.parseColor("#EC4899"));
+        path.reset();
+        path.moveTo(rx - 44f * s, ry + 26f * s);
+        path.lineTo(rx - 78f * s, ry + 86f * s);
+        path.lineTo(rx - 30f * s, ry + 68f * s);
+        path.close();
+        c.drawPath(path, paint);
+
+        path.reset();
+        path.moveTo(rx + 44f * s, ry + 26f * s);
+        path.lineTo(rx + 78f * s, ry + 86f * s);
+        path.lineTo(rx + 30f * s, ry + 68f * s);
+        path.close();
+        c.drawPath(path, paint);
+
+        // Rocket Body
+        paint.setShader(new LinearGradient(rx - 46 * s, ry - 110 * s, rx + 46 * s, ry + 80 * s,
+            Color.parseColor("#F8FAFC"), Color.parseColor("#94A3B8"), Shader.TileMode.CLAMP));
+        rect.set(rx - 46f * s, ry - 90f * s, rx + 46f * s, ry + 78f * s);
+        c.drawRoundRect(rect, 46f * s, 90f * s, paint);
+        paint.setShader(null);
+
+        // Nose Cone
+        paint.setColor(Color.parseColor("#06B6D4"));
+        path.reset();
+        path.moveTo(rx - 32f * s, ry - 66f * s);
+        path.lineTo(rx, ry - 135f * s);
+        path.lineTo(rx + 32f * s, ry - 66f * s);
+        path.close();
+        c.drawPath(path, paint);
+
+        // Porthole Window
+        paint.setColor(Color.parseColor("#0EA5E9"));
+        c.drawCircle(rx, ry - 10f * s, 26f * s, paint);
+        paint.setColor(Color.parseColor("#E0F2FE"));
+        c.drawCircle(rx - 7f * s, ry - 17f * s, 8f * s, paint);
+        c.restore();
+    }
+
+    private void drawKineticEmblem(Canvas c, float cx, float cy, float s, float t, int mood, float energy) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        for (int i = 3; i >= 1; i--) {
+            float r = (55f * i + energy * 24f) * s;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(4f * s);
+            paint.setColor(Color.argb(200 - i * 40, 34, 211, 238));
+            c.save();
+            c.rotate(t * (i % 2 == 0 ? 35f : -28f), cx, cy);
+            rect.set(cx - r, cy - r, cx + r, cy + r);
+            c.drawRoundRect(rect, 34f * s, 34f * s, paint);
+            c.restore();
+        }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new LinearGradient(cx - 48 * s, cy - 48 * s, cx + 48 * s, cy + 48 * s,
+            Color.parseColor("#F97316"), Color.parseColor("#EC4899"), Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, (46f + energy * 14f) * s, paint);
+        paint.setShader(null);
+
+        paint.setColor(Color.WHITE);
+        path.reset();
+        path.moveTo(cx - 14f * s, cy - 22f * s);
+        path.lineTo(cx + 24f * s, cy);
+        path.lineTo(cx - 14f * s, cy + 22f * s);
+        path.close();
+        c.drawPath(path, paint);
+    }
+
+    private void drawEqualizerBars(Canvas c, int w, int h, float s, float t, float energy, int theme) {
+        int count = 20;
+        float totalW = w * 0.68f;
+        float startX = (w - totalW) * 0.5f;
+        float barStep = totalW / count;
+        float baseY = h * 0.72f;
+
+        paint.reset();
+        paint.setAntiAlias(true);
+        for (int i = 0; i < count; i++) {
+            float wave = (float) Math.abs(Math.sin(t * 7f + i * 0.55f));
+            float barH = (10f + (energy * 48f + 12f) * wave) * s;
+            paint.setColor(i % 2 == 0 ? Color.argb(210, 6, 182, 212) : Color.argb(210, 236, 72, 153));
+            float x = startX + i * barStep;
+            rect.set(x, baseY - barH, x + barStep * 0.58f, baseY);
+            c.drawRoundRect(rect, 4f * s, 4f * s, paint);
+        }
+    }
+
+    private void drawTopOverlay(Canvas c, int w, int h, float s, String title, String badge, float p, int idx, int total) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setColor(Color.argb(175, 11, 16, 29));
+        float pad = 26f * s;
+        rect.set(pad, pad, w - pad, pad + 62f * s);
+        c.drawRoundRect(rect, 22f * s, 22f * s, paint);
+
+        // Progress bar along top of header card
+        paint.setColor(Color.parseColor("#22D3EE"));
+        float overall = (idx + p) / Math.max(1f, (float) total);
+        rect.set(pad + 14f * s, pad + 52f * s, pad + 14f * s + (w - 2 * pad - 28f * s) * overall, pad + 57f * s);
+        c.drawRoundRect(rect, 3f * s, 3f * s, paint);
+
+        textPaint.reset();
+        textPaint.setAntiAlias(true);
+        textPaint.setColor(Color.parseColor("#22D3EE"));
+        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        textPaint.setTextSize(20f * s);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(badge, pad + 20f * s, pad + 38f * s, textPaint);
+
+        textPaint.setColor(Color.WHITE);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        String ellTitle = TextUtils.ellipsize(title, textPaint, w * 0.52f, TextUtils.TruncateAt.END).toString();
+        c.drawText(ellTitle, w - pad - 20f * s, pad + 38f * s, textPaint);
+    }
+
+    private void drawSubtitleCard(Canvas c, int w, int h, float s, String subtitle, float p) {
+        if (subtitle == null || subtitle.trim().isEmpty()) return;
+
+        float boxW = w * 0.86f;
+        float left = (w - boxW) * 0.5f;
+        float cardBottom = h - 42f * s;
+
+        textPaint.reset();
+        textPaint.setAntiAlias(true);
+        textPaint.setColor(Color.WHITE);
+        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        textPaint.setTextSize(30f * s);
+
+        StaticLayout layout = StaticLayout.Builder
+            .obtain(subtitle, 0, subtitle.length(), textPaint, (int) (boxW - 44f * s))
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setLineSpacing(6f * s, 1.0f)
+            .build();
+
+        float boxH = layout.getHeight() + 36f * s;
+        float top = cardBottom - boxH;
+
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setColor(Color.argb(205, 11, 15, 28));
+        rect.set(left, top, left + boxW, cardBottom);
+        c.drawRoundRect(rect, 24f * s, 24f * s, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.2f * s);
+        paint.setColor(Color.argb(190, 124, 58, 237));
+        c.drawRoundRect(rect, 24f * s, 24f * s, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        c.save();
+        c.translate(left + 22f * s, top + 18f * s);
+        layout.draw(c);
+        c.restore();
+    }
+
+    // ==================== TRUE 3D PROJECTION & PRO CINEMA ENGINES ====================
+
+    private void draw3DPolyBackground(Canvas c, int w, int h, float scale, float t, int idx, float energy) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, w, h,
+            Color.parseColor("#040715"), Color.parseColor("#180C3A"), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        // Volumetric spotlight glow behind 3D prism
+        paint.setShader(new RadialGradient(w * 0.5f, h * 0.46f, (300f + energy * 90f) * scale,
+            Color.argb(135, 6, 182, 212), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(w * 0.5f, h * 0.46f, (300f + energy * 90f) * scale, paint);
+        paint.setShader(null);
+
+        // 3D tilted perspective studio floor grid
+        float hor = h * 0.65f;
+        paint.setColor(Color.argb(115, 139, 92, 246));
+        paint.setStrokeWidth(2f * scale);
+        for (int gx = -6; gx <= 6; gx++) {
+            c.drawLine(w * 0.5f + gx * 42f * scale, hor, w * 0.5f + gx * 190f * scale, h, paint);
+        }
+        for (int gz = 1; gz <= 8; gz++) {
+            float f = ((gz / 8f) + (t * 0.3f) % (1f / 8f));
+            float gy = hor + (float) Math.pow(f, 1.85) * (h - hor);
+            c.drawLine(0, gy, w, gy, paint);
+        }
+
+        // Floating 3D depth particles
+        for (int i = 0; i < 24; i++) {
+            float z = 1.0f + ((i * 0.43f - t * 0.7f) % 4f + 4f) % 4f;
+            float px = w * 0.5f + (float) Math.cos(i * 2.1 + t * 0.4) * (240f * scale) / z;
+            float py = h * 0.45f + (float) Math.sin(i * 1.7 + t * 0.5) * (220f * scale) / z;
+            float rad = Math.max(1.5f, (8f / z) * scale);
+            paint.setColor(i % 2 == 0 ? Color.argb(180, 34, 211, 238) : Color.argb(180, 236, 72, 153));
+            c.drawCircle(px, py, rad, paint);
+        }
+    }
+
+    private void draw3DPolyCrystal(Canvas c, float cx, float cy, float s, float t, int mood, float energy) {
+        // 3D Octahedron shaded with directional lighting + painter's depth sort
+        float r = (125f + energy * 22f) * s;
+        double ax = t * 0.9;
+        double ay = t * 1.35 + mood * 0.5;
+        double az = Math.sin(t * 0.7) * 0.35;
+
+        double[][] verts = {
+            {0, -1.25, 0}, {1, 0, 0}, {0, 0, 1}, {-1, 0, 0}, {0, 0, -1}, {0, 1.25, 0}
+        };
+        float[][] proj = new float[verts.length][3]; // x, y, z
+        for (int i = 0; i < verts.length; i++) {
+            double x = verts[i][0], y = verts[i][1], z = verts[i][2];
+            // Rotate X
+            double y1 = y * Math.cos(ax) - z * Math.sin(ax);
+            double z1 = y * Math.sin(ax) + z * Math.cos(ax);
+            // Rotate Y
+            double x2 = x * Math.cos(ay) + z1 * Math.sin(ay);
+            double z2 = -x * Math.sin(ay) + z1 * Math.cos(ay);
+            // Rotate Z
+            double x3 = x2 * Math.cos(az) - y1 * Math.sin(az);
+            double y3 = x2 * Math.sin(az) + y1 * Math.cos(az);
+
+            double dist = 3.4;
+            double f = dist / (dist - z2);
+            proj[i][0] = cx + (float) (x3 * r * f);
+            proj[i][1] = cy + (float) (y3 * r * f);
+            proj[i][2] = (float) z2;
+        }
+
+        int[][] faces = {
+            {0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1},
+            {5, 2, 1}, {5, 3, 2}, {5, 4, 3}, {5, 1, 4}
+        };
+        float[] faceDepth = new float[faces.length];
+        Integer[] order = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (int i = 0; i < faces.length; i++) {
+            faceDepth[i] = (proj[faces[i][0]][2] + proj[faces[i][1]][2] + proj[faces[i][2]][2]) / 3f;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Float.compare(faceDepth[a], faceDepth[b]));
+
+        paint.reset();
+        paint.setAntiAlias(true);
+        for (int fIdx : order) {
+            int[] f = faces[fIdx];
+            float shade = Math.max(0.25f, Math.min(1f, (faceDepth[fIdx] + 1.0f) * 0.55f));
+            int red = (int) ((fIdx % 2 == 0 ? 34 : 236) * shade);
+            int grn = (int) ((fIdx % 2 == 0 ? 211 : 72) * shade);
+            int blu = (int) ((fIdx % 2 == 0 ? 238 : 185) * shade);
+
+            path.reset();
+            path.moveTo(proj[f[0]][0], proj[f[0]][1]);
+            path.lineTo(proj[f[1]][0], proj[f[1]][1]);
+            path.lineTo(proj[f[2]][0], proj[f[2]][1]);
+            path.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Color.argb(215, red, grn, blu));
+            c.drawPath(path, paint);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2.6f * s);
+            paint.setColor(Color.argb(230, 248, 250, 252));
+            c.drawPath(path, paint);
+        }
+
+        // Orbiting 3D tilt rings
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth((3.5f + energy * 3f) * s);
+        for (int k = 0; k < 2; k++) {
+            c.save();
+            c.rotate((k == 0 ? 28f : -32f) + (float) Math.sin(t) * 14f, cx, cy);
+            paint.setColor(k == 0 ? Color.argb(190, 34, 211, 238) : Color.argb(180, 244, 114, 182));
+            rect.set(cx - 178f * s, cy - 52f * s, cx + 178f * s, cy + 52f * s);
+            c.drawOval(rect, paint);
+            c.restore();
+        }
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    private void draw3DDepthParticles(Canvas c, int w, int h, float scale, float t, float energy, int theme) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        float vpX = w * 0.5f + (float) Math.sin(t * 0.7) * 28f * scale;
+        float vpY = h * 0.45f + (float) Math.cos(t * 0.5) * 18f * scale;
+        for (int i = 0; i < 14; i++) {
+            float z = 0.6f + (((i * 0.41f) - (t * 0.55f)) % 3.2f + 3.2f) % 3.2f;
+            float angle = i * 1.37f + t * 0.35f;
+            float px = vpX + (float) Math.cos(angle) * (250f * scale) / z;
+            float py = vpY + (float) Math.sin(angle * 0.9f) * (220f * scale) / z;
+            float rad = Math.max(1.8f, (9f / z) * scale * (1f + energy * 0.35f));
+            paint.setColor(i % 2 == 0 ? Color.argb(125, 34, 211, 238) : Color.argb(115, 244, 114, 182));
+            c.drawCircle(px, py, rad, paint);
+        }
+    }
+
+    private void draw3DCityBackground(Canvas c, int w, int h, float scale, float t, int idx, float energy) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new LinearGradient(0, 0, 0, h,
+            Color.parseColor("#020617"), Color.parseColor("#2E1065"), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+
+        float vpX = w * 0.5f + (float) Math.sin(t * 0.65) * 26f * scale;
+        float vpY = h * 0.44f;
+
+        // Volumetric sunset / core glow
+        paint.setShader(new RadialGradient(vpX, vpY, (240f + energy * 45f) * scale,
+            Color.argb(195, 249, 115, 22), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(vpX, vpY, (240f + energy * 45f) * scale, paint);
+        paint.setShader(null);
+
+        // 3D Neon Road Perspective Grid on Lower Half
+        paint.setColor(Color.argb(85, 34, 211, 238));
+        paint.setStrokeWidth(1.8f * scale);
+        for (int r = -4; r <= 4; r++) {
+            c.drawLine(vpX + r * 24f * scale, vpY + 55f * scale, vpX + r * 175f * scale, h, paint);
+        }
+
+        // True Extruded 3D Skyscrapers (Front + Side 3D Face + Lit Windows)
+        for (int layer = 6; layer >= 1; layer--) {
+            float z = ((layer - (t * 1.35f) % 1f));
+            if (z < 0.38f) z += 6f;
+            float persp = 1.65f / z;
+            float bW = 78f * scale * persp;
+            float depthW = 28f * scale * persp;
+            float bH = (185f + (layer % 3) * 62f) * scale * persp;
+            float laneOff = 192f * scale * persp;
+            float baseY = vpY + 135f * scale * persp;
+
+            for (int side = -1; side <= 1; side += 2) {
+                float bx = vpX + side * laneOff - bW * 0.5f;
+                float topY = baseY - bH;
+
+                // Front 3D shaded wall
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(Color.rgb((int) Math.min(55, 12 + 22 * persp), 20, (int) Math.min(115, 42 + 40 * persp)));
+                c.drawRect(bx, topY, bx + bW, baseY, paint);
+
+                // Inner 3D side extrusion toward vanishing center
+                path.reset();
+                if (side < 0) {
+                    path.moveTo(bx + bW, topY);
+                    path.lineTo(bx + bW + depthW, topY + 14f * scale * persp);
+                    path.lineTo(bx + bW + depthW, baseY - 12f * scale * persp);
+                    path.lineTo(bx + bW, baseY);
+                } else {
+                    path.moveTo(bx, topY);
+                    path.lineTo(bx - depthW, topY + 14f * scale * persp);
+                    path.lineTo(bx - depthW, baseY - 12f * scale * persp);
+                    path.lineTo(bx, baseY);
+                }
+                path.close();
+                paint.setColor(Color.rgb((int) Math.min(35, 8 + 14 * persp), 12, (int) Math.min(80, 26 + 26 * persp)));
+                c.drawPath(path, paint);
+
+                // Animated neon windows on front face
+                int winColor = side < 0 ? Color.argb(180, 34, 211, 238) : Color.argb(180, 236, 72, 153);
+                paint.setColor(winColor);
+                float wyStep = 22f * scale * persp;
+                for (float wy = topY + 12f * scale * persp; wy < baseY - 16f * scale * persp; wy += wyStep) {
+                    c.drawRect(bx + 10f * scale * persp, wy, bx + bW * 0.42f, wy + 7f * scale * persp, paint);
+                    c.drawRect(bx + bW * 0.56f, wy, bx + bW - 10f * scale * persp, wy + 7f * scale * persp, paint);
+                }
+
+                // Glowing roof edge
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(2.2f * scale);
+                paint.setColor(side < 0 ? Color.argb(210, 34, 211, 238) : Color.argb(210, 244, 114, 182));
+                c.drawRect(bx, topY, bx + bW, baseY, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
+        }
+    }
+
+    private void draw3DCineEmblem(Canvas c, float cx, float cy, float s, float t, int mood, float energy) {
+        // Solid Z-sorted 3D Shaded Cube + Orbiting 3D Gyro Rings
+        float r = (88f + energy * 18f) * s;
+        double ax = t * 0.85;
+        double ay = t * 1.25 + mood * 0.35;
+        double[][] cube = {
+            {-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
+            {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}
+        };
+        float[][] p = new float[8][3];
+        for (int i = 0; i < 8; i++) {
+            double x = cube[i][0], y = cube[i][1], z = cube[i][2];
+            double y1 = y * Math.cos(ax) - z * Math.sin(ax);
+            double z1 = y * Math.sin(ax) + z * Math.cos(ax);
+            double x2 = x * Math.cos(ay) + z1 * Math.sin(ay);
+            double z2 = -x * Math.sin(ay) + z1 * Math.cos(ay);
+            double f = 3.4 / (3.4 - z2);
+            p[i][0] = cx + (float) (x2 * r * f);
+            p[i][1] = cy + (float) (y1 * r * f);
+            p[i][2] = (float) z2;
+        }
+        int[][] quads = {
+            {0,1,2,3}, {4,5,6,7}, {0,1,5,4}, {2,3,7,6}, {0,3,7,4}, {1,2,6,5}
+        };
+        float[] zAvg = new float[6];
+        Integer[] order = {0,1,2,3,4,5};
+        for (int i = 0; i < 6; i++) {
+            zAvg[i] = (p[quads[i][0]][2] + p[quads[i][1]][2] + p[quads[i][2]][2] + p[quads[i][3]][2]) / 4f;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Float.compare(zAvg[a], zAvg[b]));
+
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new RadialGradient(cx, cy, (140f + energy * 30f) * s,
+                Color.argb(115, 236, 72, 153), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, (140f + energy * 30f) * s, paint);
+        paint.setShader(null);
+
+        for (int qIdx : order) {
+            int[] q = quads[qIdx];
+            float shade = Math.max(0.35f, Math.min(1f, (zAvg[qIdx] + 1f) * 0.55f));
+            path.reset();
+            path.moveTo(p[q[0]][0], p[q[0]][1]);
+            path.lineTo(p[q[1]][0], p[q[1]][1]);
+            path.lineTo(p[q[2]][0], p[q[2]][1]);
+            path.lineTo(p[q[3]][0], p[q[3]][1]);
+            path.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(qIdx % 2 == 0
+                    ? Color.argb(205, (int) (34 * shade), (int) (211 * shade), (int) (238 * shade))
+                    : Color.argb(205, (int) (217 * shade), (int) (70 * shade), (int) (239 * shade)));
+            c.drawPath(path, paint);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(3f * s);
+            paint.setColor(Color.argb(235, 255, 255, 255));
+            c.drawPath(path, paint);
+        }
+
+        // Orbiting 3D Ring Halo
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth((3.5f + energy * 2.5f) * s);
+        c.save();
+        c.rotate((float) Math.sin(t * 0.9) * 26f + 22f, cx, cy);
+        paint.setColor(Color.argb(200, 253, 224, 71));
+        rect.set(cx - 175f * s, cy - 48f * s, cx + 175f * s, cy + 48f * s);
+        c.drawOval(rect, paint);
+        c.restore();
+        paint.setStyle(Paint.Style.FILL);
+    }
+}

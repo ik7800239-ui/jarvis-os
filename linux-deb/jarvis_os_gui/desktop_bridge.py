@@ -121,6 +121,8 @@ class JarvisDesktopBridge:
         self._sse_lock = threading.Lock()
         self._browser_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
         self._pty_threads: dict[str, bool] = {}
+        self._social_stop = threading.Event()
+        threading.Thread(target=self._social_scheduler_loop, daemon=True).start()
 
         self._dispatch: dict[str, Callable[..., Any]] = {
             "bootstrap": self.bootstrap,
@@ -232,6 +234,23 @@ class JarvisDesktopBridge:
             "copyAdsGaid": self.copy_ads_gaid,
             "isCompanionJarvisInstalled": self.is_companion_jarvis_installed,
             "openJarvisAiApp": self.open_jarvis_ai_app,
+            "getRuntimeStateJson": self.get_runtime_state_json,
+            "isBatteryOptimizationIgnored": self.is_battery_optimization_ignored,
+            "requestIgnoreBatteryOptimization": self.request_ignore_battery_optimization,
+            "getFileContentUri": self.get_file_content_uri,
+            "openMediaOrFile": self.open_media_or_file,
+            "shareMediaOrFile": self.share_media_or_file,
+            "exportArtifactToDownloads": self.export_artifact_to_downloads,
+            "getSocialStateJson": self.get_social_state_json,
+            "installInstaRepoAsync": self.install_insta_repo_async,
+            "saveInstagramAuthAsync": self.save_instagram_auth_async,
+            "generateVideoForChatAsync": self.generate_video_for_chat_async,
+            "generateSocialBatchAsync": self.generate_social_batch_async,
+            "triggerSocialUploadNowAsync": self.trigger_social_upload_now_async,
+            "runDueSocialPostsAsync": self.run_due_social_posts_async,
+            "deleteSocialPost": self.delete_social_post,
+            "clearSocialQueue": self.clear_social_queue,
+            "saveSocialScheduleSettings": self.save_social_schedule_settings,
         }
 
     # --- Event Streaming (SSE -> window.on*) ---
@@ -1355,7 +1374,200 @@ class JarvisDesktopBridge:
         else:
             self.emit_callback("_desktopToast", "Companion JARVIS AI is optional on Linux Desktop — all core tools run natively here.")
 
+    # --- Runtime State, Battery Keep-Alive & Local Media Artifacts ---
+    def get_runtime_state_json(self) -> str:
+        return json.dumps({"generating": False, "active_thread_id": "", "buffered_events": []})
+
+    def is_battery_optimization_ignored(self) -> bool:
+        return True
+
+    def request_ignore_battery_optimization(self) -> None:
+        self.emit_callback("_desktopToast", "Linux Desktop always runs unrestricted in background.")
+
+    def get_file_content_uri(self, abs_path: str = "") -> str:
+        p = str(abs_path or "").strip()
+        if not p:
+            return ""
+        if p.startswith(("http://", "https://", "content://", "/api/media/")):
+            return p
+        vault_dir = DATA_DIR / "media_vault"
+        try:
+            rp = Path(os.path.expanduser(p)).resolve()
+            if vault_dir.resolve() in rp.parents:
+                return f"/api/media/vault/{urllib.parse.quote(rp.name)}"
+        except Exception:
+            pass
+        return f"/api/media/file?path={urllib.parse.quote(p)}"
+
+    def open_media_or_file(self, path_or_uri: str = "") -> None:
+        p = str(path_or_uri or "").strip()
+        if p:
+            open_url_in_external_browser(p if p.startswith("http") else Path(os.path.expanduser(p)).as_uri())
+
+    def share_media_or_file(self, path_or_uri: str = "") -> None:
+        self.copy_text(str(path_or_uri or ""))
+        self.emit_callback("_desktopToast", f"Path copied: {path_or_uri}")
+
+    def export_artifact_to_downloads(self, src_path: str = "") -> str:
+        try:
+            src = Path(os.path.expanduser(str(src_path or "").strip()))
+            if not src.is_file():
+                return json.dumps({"ok": False, "error": "File not found"})
+            dl = Path.home() / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            dst = dl / src.name
+            if dst.resolve() != src.resolve():
+                shutil.copy2(src, dst)
+            self.emit_callback("_desktopToast", f"Saved to {dst}")
+            return json.dumps({"ok": True, "path": str(dst)})
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+    # --- Instagram GitHub Repo, YouTube & 100-Day Social Scheduler ---
+    def get_social_state_json(self) -> str:
+        from jarvis_os_core.social_automation import INSTA_REPO_URL
+        ig_sec = self.vault.get_platform_secret("instagram")
+        ig_u = self.db.get_setting("ig_username_display", ig_sec.get("username", ""))
+        ig_ok = self.db.get_setting("ig_connected", "0") == "1" or bool(ig_sec.get("sessionid")) or bool(ig_sec.get("username") and ig_sec.get("password"))
+        yt_tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
+        yt_ok = bool(yt_tok)
+        return json.dumps({
+            "ok": True,
+            "insta_repo_installed": self.db.get_setting("insta_repo_installed", "0") == "1",
+            "insta_repo_url": INSTA_REPO_URL,
+            "ig_connected": ig_ok,
+            "ig_username": ig_u,
+            "yt_connected": yt_ok,
+            "schedule_enabled": self.db.get_setting("social_schedule_enabled", "0") == "1",
+            "schedule_time": self.db.get_setting("social_schedule_time", "19:00"),
+            "default_platforms": self.db.get_setting("social_default_platforms", "instagram,youtube"),
+            "next_alarm": self.db.get_setting("social_next_alarm", ""),
+            "stats": self.db.get_social_stats(),
+            "queue": self.db.list_social_queue("all", 200),
+        }, ensure_ascii=False)
+
+    def install_insta_repo_async(self) -> None:
+        def _run() -> None:
+            from jarvis_os_core.social_automation import install_insta_repo
+            res = install_insta_repo()
+            if res.get("ok"):
+                self.db.set_setting("insta_repo_installed", "1")
+                self.db.set_setting("insta_repo_dir", res.get("repo_dir", ""))
+            self.emit_callback("onInstaRepoInstalled", res)
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def save_instagram_auth_async(self, username: str = "", password: str = "", session_id: str = "") -> None:
+        def _run() -> None:
+            from jarvis_os_core.social_automation import login_instagram
+            u, p, s = str(username or "").strip(), str(password or "").strip(), str(session_id or "").strip()
+            upd: dict[str, str] = {}
+            if u:
+                upd["username"] = u
+                self.db.set_setting("ig_username_display", u)
+            if p:
+                upd["password"] = p
+            if s:
+                upd["sessionid"] = s
+            if upd:
+                self.vault.set_platform_secret("instagram", upd)
+            ig_sec = self.vault.get_platform_secret("instagram")
+            res = login_instagram(
+                username=u or ig_sec.get("username", ""),
+                password=p or ig_sec.get("password", ""),
+                sessionid=s or ig_sec.get("sessionid", ""),
+            )
+            if res.get("ok"):
+                self.db.set_setting("ig_connected", "1")
+            self.emit_callback("onIgAuthSaved", res)
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def generate_video_for_chat_async(self, prompt: str = "", ref_url: str = "", aspect: int = 0, duration_sec: int = 16) -> None:
+        def _run() -> None:
+            res = self.agent.tools.execute(
+                "create_video",
+                {"prompt": prompt, "reference_url": ref_url, "aspect": aspect, "duration_sec": duration_sec, "count": 1},
+                "manual", "manual", [],
+            )
+            self.emit_callback("onVideoGeneratedForChat", res)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def generate_social_batch_async(
+        self, topic: str = "", ref_url: str = "", count: int = 30,
+        daily_time: str = "19:00", platforms: str = "instagram,youtube", aspect: int = 0, duration_sec: int = 16,
+    ) -> None:
+        def _run() -> None:
+            from jarvis_os_core.social_automation import build_batch_schedule_items
+            items = build_batch_schedule_items(topic, ref_url, int(count or 30), daily_time, platforms, int(aspect or 0), int(duration_sec or 16))
+            saved = self.db.enqueue_social_batch(items)
+            self.db.set_setting("social_schedule_time", daily_time)
+            self.db.set_setting("social_default_platforms", platforms)
+            self.db.set_setting("social_schedule_enabled", "1")
+            res = {
+                "ok": True,
+                "scheduled_count": len(saved),
+                "first_date": saved[0]["scheduled_date"] if saved else "",
+                "last_date": saved[-1]["scheduled_date"] if saved else "",
+                "daily_time": daily_time,
+                "platforms": platforms,
+                "stats": self.db.get_social_stats(),
+            }
+            self.emit_callback("onSocialBatchReady", res)
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def trigger_social_upload_now_async(self, post_id: str = "") -> None:
+        def _run() -> None:
+            res = self.agent.tools.execute("social_campaign", {"op": "post_now", "post_id": post_id}, "manual", "manual", [])
+            self.emit_callback("onSocialUploadDone", res)
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def run_due_social_posts_async(self) -> None:
+        def _run() -> None:
+            now = time.localtime()
+            due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", now), time.strftime("%H:%M", now))
+            results = [
+                self.agent.tools.execute("social_campaign", {"op": "post_now", "post_id": it["id"]}, "manual", "manual", [])
+                for it in due
+            ]
+            self.emit_callback("onSocialUploadDone", {"ok": True, "processed": len(results), "results": results})
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def delete_social_post(self, post_id: str = "") -> None:
+        self.db.delete_social_post(str(post_id or ""))
+        self.emit_callback("onSocialStateUpdated")
+
+    def clear_social_queue(self, filter_status: str = "all") -> None:
+        self.db.clear_social_queue(str(filter_status or "all"))
+        self.emit_callback("onSocialStateUpdated")
+
+    def save_social_schedule_settings(self, enabled: bool = False, daily_time: str = "19:00", platforms: str = "instagram,youtube") -> None:
+        self.db.set_setting("social_schedule_enabled", "1" if enabled else "0")
+        if daily_time:
+            self.db.set_setting("social_schedule_time", str(daily_time))
+        if platforms:
+            self.db.set_setting("social_default_platforms", str(platforms))
+        self.emit_callback("onSocialStateUpdated")
+
+    def _social_scheduler_loop(self) -> None:
+        while not self._social_stop.wait(60):
+            try:
+                if self.db.get_setting("social_schedule_enabled", "0") != "1":
+                    continue
+                now = time.localtime()
+                due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", now), time.strftime("%H:%M", now))
+                for it in due:
+                    self.agent.tools.execute("social_campaign", {"op": "post_now", "post_id": it["id"]}, "sched", "sched", [])
+                if due:
+                    self.emit_callback("onSocialStateUpdated")
+            except Exception:
+                pass
+
     def shutdown(self) -> None:
+        self._social_stop.set()
         for sid in list(self._pty_threads):
             self._pty_threads[sid] = False
         self.pty_mgr.close_all()
@@ -1407,6 +1619,26 @@ def start_desktop_bridge_server(
                 return
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "app": "JarvisOS-Desktop", "version": __version__})
+                return
+            if path.startswith("/api/media/vault/"):
+                fname = Path(urllib.parse.unquote(path[len("/api/media/vault/"):])).name
+                fp = (DATA_DIR / "media_vault" / fname)
+                if fp.is_file():
+                    ctype = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
+                    self._send_bytes(200, ctype, fp.read_bytes())
+                    return
+                self._send_json(404, {"ok": False, "error": "Media file not found"})
+                return
+            if path == "/api/media/file":
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_p = (qs.get("path") or [""])[0]
+                if raw_p:
+                    fp = Path(os.path.expanduser(raw_p))
+                    if fp.is_file():
+                        ctype = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
+                        self._send_bytes(200, ctype, fp.read_bytes())
+                        return
+                self._send_json(404, {"ok": False, "error": "File not found"})
                 return
             if path == "/api/desktop/events":
                 self.send_response(200)

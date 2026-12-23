@@ -184,8 +184,19 @@
     border-radius: 14px; padding: 9px 11px; margin: 4px 0;
   }
   .live-step-line { font-size: 11.5px; color: #CBD5E1; font-family: ui-monospace, monospace; padding: 2px 0; word-break: break-word; }
-  .att-video { max-width: 240px; width: 100%; max-height: 180px; border-radius: 12px; margin-top: 6px; background: #000; display: block; }
-  .att-img-msg { max-width: 220px; max-height: 180px; border-radius: 12px; margin-top: 6px; object-fit: cover; display: block; }
+  .att-video { max-width: 260px; width: 100%; max-height: 220px; border-radius: 12px; margin-top: 6px; background: #000; display: block; }
+  .att-img-msg { max-width: 240px; max-height: 200px; border-radius: 12px; margin-top: 6px; object-fit: cover; display: block; }
+  .media-artifact-card {
+    margin: 8px 0; padding: 10px 12px; border-radius: 14px;
+    background: rgba(14, 21, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.28);
+  }
+  .media-artifact-card video { width: 100%; max-height: 280px; border-radius: 10px; background: #020617; margin-top: 6px; display: block; }
+  .media-artifact-card img { width: 100%; max-height: 240px; object-fit: cover; border-radius: 10px; margin-top: 6px; display: block; }
+  .social-count-pill {
+    padding: 6px 12px; border-radius: 12px; background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border); color: var(--txt); font-size: 12.5px; font-weight: 700; cursor: pointer;
+  }
+  .social-count-pill.active { background: rgba(99,102,241,0.28); border-color: #6366F1; color: #C7D2FE; }
   .edited-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .edited-chip {
     display: inline-flex; align-items: center; gap: 5px; background: rgba(16, 185, 129, 0.14);
@@ -522,6 +533,10 @@
         <span id="icBrowser" style="display:inline-flex"></span>
         <span>Browser</span>
       </button>
+      <button class="q-pill" id="pillSocialAuto" onclick="switchView('social')">
+        <span id="icSocial" style="display:inline-flex"></span>
+        <span>100x Social Auto</span>
+      </button>
       <button class="q-pill" id="pillQueueTools" onclick="openQueueSheet()">
         <span id="icQueuePill" style="display:inline-flex"></span>
         <span id="lblQueueCount">Queue</span>
@@ -699,6 +714,103 @@
       <textarea id="noteBody" class="field" rows="4" placeholder="Note..."></textarea>
       <button class="btn-ind" onclick="saveNoteUi()">Save Note</button>
       <div id="notesList" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <!-- 9. SOCIAL AUTOMATION & 100x VIDEO SCHEDULER SCREEN -->
+  <section id="view-social" class="view">
+    <div class="sub-header">
+      <button class="hdr-icon" id="btnBackSocial" onclick="switchView('chat')"></button>
+      <h2>Social &amp; 100x Reels Studio</h2>
+      <button class="btn-ghost" style="min-height:36px;padding:6px 10px;font-size:12px" onclick="refreshSocialView()">Refresh</button>
+    </div>
+    <div class="scroll-pane">
+      <div class="sub-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+          <div>
+            <b>Instagram GitHub Repo Automation</b>
+            <div style="font-size:11.5px;color:var(--muted)">Uses <code>geetxnshgoyal/Instagram-CLI-python</code> + <code>instagrapi</code> (no Dev API needed)</div>
+          </div>
+          <span id="badgeInstaRepo" class="badge-err">Setup</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <button class="btn-ind" style="flex:1" onclick="installInstaRepoUi()">Install Insta GitHub Repo</button>
+          <button class="btn-ghost" onclick="connectYtGoogleUi()">Sign In YouTube (Browser)</button>
+        </div>
+        <div id="instaRepoMsg" style="font-size:12px;color:var(--cyan);margin-bottom:8px"></div>
+        <div style="border-top:1px solid var(--border);padding-top:10px">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">Instagram Login Session (Password or Cookie <code>sessionid</code>)</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <input id="igUserIn" class="field" style="margin-bottom:6px" placeholder="IG Username" />
+            <input id="igPassIn" class="field" style="margin-bottom:6px" type="password" placeholder="IG Password" />
+          </div>
+          <input id="igSessIn" class="field" type="password" placeholder="Or paste Browser Instagram sessionid cookie (recommended)" />
+          <button class="btn-ind" style="width:100%" onclick="saveIgAuthUi()">Save &amp; Verify Instagram Session</button>
+          <div id="igAuthStatusMsg" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+        </div>
+      </div>
+
+      <div class="sub-card">
+        <b>Clone Reference Link / Create 1..100 Daily Videos</b>
+        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Paste YouTube / Instagram Reel / Website URL or attach a clip in Chat, choose topic &amp; count, and auto-schedule 1 video per day!</div>
+        <input id="socRefUrl" class="field" placeholder="Optional reference link (https://youtube.com/... or instagram.com/reel/...)" />
+        <input id="socTopic" class="field" placeholder="Video prompt / campaign theme (e.g. Daily AI Productivity Hacks)" />
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+          <span style="font-size:12px;color:var(--muted)">Batch Count:</span>
+          <button class="social-count-pill" onclick="setSocBatchCount(1,this)">1</button>
+          <button class="social-count-pill" onclick="setSocBatchCount(7,this)">7</button>
+          <button class="social-count-pill active" onclick="setSocBatchCount(30,this)">30</button>
+          <button class="social-count-pill" onclick="setSocBatchCount(100,this)">100 Videos</button>
+          <input id="socCountIn" class="field" style="width:78px;margin:0;padding:7px 10px" type="number" min="1" max="100" value="30" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px">
+          <div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:3px">Daily Time</div>
+            <input id="socTimeIn" class="field" style="margin:0" value="19:00" placeholder="19:00" />
+          </div>
+          <div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:3px">Aspect Ratio</div>
+            <select id="socAspectIn" class="field" style="margin:0">
+              <option value="0">9:16 Reels/Shorts</option>
+              <option value="1">16:9 YouTube</option>
+            </select>
+          </div>
+          <div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:3px">Duration</div>
+            <select id="socDurIn" class="field" style="margin:0">
+              <option value="16" selected>16s</option>
+              <option value="10">10s</option>
+              <option value="30">30s</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;gap:14px;margin-bottom:10px;font-size:13px">
+          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocIg" checked /> Instagram Reels</label>
+          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocYt" checked /> YouTube Shorts</label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-ghost" style="flex:1;border-color:rgba(56,189,248,0.45);color:#38BDF8" onclick="renderSingleVideoChatUi()">Render 1 in Chat</button>
+          <button class="btn-ind" style="flex:1" onclick="generateSocialBatchUi()">Generate &amp; Schedule 1/Day</button>
+        </div>
+        <div id="socGenMsg" style="font-size:12px;color:var(--cyan);margin-top:8px"></div>
+      </div>
+
+      <div class="sub-card">
+        <div class="s-row" style="padding:4px 0 10px">
+          <div>
+            <div class="s-name">Daily Auto-Posting Alarm</div>
+            <div id="socStatsSub" style="font-size:12px;color:var(--muted)">Loading campaign stats...</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkSocAuto" onchange="toggleSocAutoSchedule(this.checked)"><span class="slider"></span></label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+          <button class="btn-ind" style="flex:1" onclick="runDueSocialNowUi()">Run Due Posts Now</button>
+          <button class="btn-ghost" onclick="callBridge('clearSocialQueue','UPLOADED');refreshSocialView()">Clear Uploaded</button>
+          <button class="btn-ghost" style="color:#F87171" onclick="callBridge('clearSocialQueue','all');refreshSocialView()">Clear All</button>
+        </div>
+      </div>
+
+      <div id="socQueueList"></div>
     </div>
   </section>
 </div>
@@ -884,6 +996,9 @@ function ico(name, sz, col) {
     camera: `<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>`,
     photo: `<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>`,
     video: `<polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/>`,
+    calendar: `<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>`,
+    share: `<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>`,
+    instagram: `<rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="${c}"/>`,
     trash: `<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>`
   };
   return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p[name] || p.sparkle}</svg>`;
@@ -935,6 +1050,7 @@ function hydrateStaticIcons() {
     icTurbo: ico("bolt", 13, "#10B981"),
     icThink: ico("bulb", 13, "#60A5FA"),
     icBrowser: ico("globe", 13, "#E2E8F0"),
+    icSocial: ico("instagram", 13, "#F472B6"),
     icQueuePill: ico("queue", 14, "#CBD5E1"),
     icStartAgy: agentSvg("antigravity", 16),
     btnNewChatHdr: ico("newchat", 20, "#FFFFFF"),
@@ -952,6 +1068,7 @@ function hydrateStaticIcons() {
     btnBackIde: ico("back", 20, "#FFFFFF"),
     btnBackFiles: ico("back", 20, "#FFFFFF"),
     btnBackNotes: ico("back", 20, "#FFFFFF"),
+    btnBackSocial: ico("back", 20, "#FFFFFF"),
     btnDrStop: ico("power", 18, "#EF4444"),
     btnDrNew: ico("newchat", 18, "#FFFFFF"),
     btnDrGroup: ico("dots", 18, "#CBD5E1"),
@@ -1078,11 +1195,83 @@ function switchView(name) {
   if (orbBtn) orbBtn.style.display = (name === "chat") ? "flex" : "none";
   callBridge("showEmbeddedBrowser", name === "browser", name === "browser" ? document.getElementById("brUrl").value : "");
   if (name === "files") browseDir("");
+  if (name === "social") refreshSocialView();
   if (name === "terminal") {
     callBridge("probeTerminalCapsAsync");
     if (!activePtySid) restartPtyUi("");
   }
 }
+
+window.handleAndroidBack = function() {
+  const sheet = document.getElementById("bottomSheet");
+  if (sheet && sheet.classList.contains("open")) {
+    sheet.classList.remove("open");
+    return true;
+  }
+  const drawer = document.getElementById("drawer");
+  if (drawer && drawer.classList.contains("open")) {
+    toggleDrawer(false);
+    return true;
+  }
+  const activeView = document.querySelector(".view.active");
+  const vid = activeView ? activeView.id : "view-chat";
+  if (vid === "view-setting-detail") {
+    switchView("settings");
+    return true;
+  }
+  if (vid && vid !== "view-chat") {
+    switchView("chat");
+    return true;
+  }
+  return false;
+};
+
+window.onNativeResumedSync = function(rt) {
+  try {
+    if (!rt) return;
+    if (rt.generating && rt.active_thread_id) {
+      if (state.currentThreadId !== rt.active_thread_id) {
+        selectThread(rt.active_thread_id);
+      }
+      if (!document.getElementById("progressRow")) {
+        const feed = document.getElementById("chatFeed");
+        if (feed) {
+          const prog = document.createElement("div");
+          prog.id = "progressRow";
+          prog.className = "asst-wrap";
+          prog.innerHTML = `<div class="live-work-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div class="progress-row" style="padding:0"><span class="spin-star">${ico("sparkle",16,"#3B82F6")}</span> <span id="liveWorkStatus">${esc(rt.status_line || "Accomplishing...")}</span></div>
+              <button id="btnToggleLiveWork" class="btn-ghost" style="padding:3px 9px;font-size:11px" onclick="toggleLiveWorkPanel()">Hide</button>
+            </div>
+            <div id="liveStepsBody" style="display:flex;flex-direction:column;gap:3px;margin-top:6px;max-height:175px;overflow-y:auto"></div>
+          </div>
+          <div id="liveStreamMd" class="asst-md" style="display:none;margin-top:4px"></div>`;
+          feed.appendChild(prog);
+        }
+      }
+      state.generating = true;
+      const sendBtn = document.getElementById("btnSend");
+      if (sendBtn) sendBtn.innerHTML = ico("stop", 18, "#FFFFFF");
+      window._liveStreamRaw = "";
+      const body = document.getElementById("liveStepsBody");
+      if (body) body.innerHTML = "";
+      (rt.buffered_events || []).forEach(ev => window.onAgentLiveEvent(ev));
+    } else if (!rt.generating && state.generating) {
+      state.generating = false;
+      const p = document.getElementById("progressRow");
+      if (p) p.remove();
+      const sendBtn = document.getElementById("btnSend");
+      if (sendBtn) sendBtn.innerHTML = ico("send", 18, "#FFFFFF");
+      const rawT = callBridge("listThreads", "");
+      if (rawT) {
+        state.threads = JSON.parse(rawT);
+        renderThreads();
+      }
+      if (state.currentThreadId) selectThread(state.currentThreadId);
+    }
+  } catch (e) {}
+};
 
 function toggleDrawer(open) {
   document.getElementById("drawer").classList.toggle("open", open);
@@ -1470,6 +1659,33 @@ function renderRichStepCard(s) {
   return "";
 }
 
+function renderMediaCardHtml(mObj) {
+  if (!mObj || typeof mObj !== "object") return "";
+  const vSrc = mObj.video_uri || (mObj.video_path ? (callBridge("getFileContentUri", mObj.video_path) || ("file://" + mObj.video_path)) : "");
+  const imgSrc = mObj.thumb_uri || mObj.image_uri || (mObj.thumb_path ? callBridge("getFileContentUri", mObj.thumb_path) : "");
+  const rawPath = mObj.video_path || mObj.path || "";
+  const openUri = vSrc || imgSrc || mObj.uri || rawPath;
+  const title = mObj.title || (rawPath ? rawPath.split("/").pop() : "Generated Media");
+  if (!openUri && !rawPath) return "";
+  let body = `<div class="media-artifact-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <div style="display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px;min-width:0">${ico(vSrc ? "video" : "file", 16, "#38BDF8")}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(title)}</span></div>
+      ${mObj.duration_sec ? `<span class="badge-ok">${esc(mObj.duration_sec)}s HD</span>` : ""}
+    </div>`;
+  if (vSrc) {
+    body += `<video controls playsinline preload="metadata" ${imgSrc ? `poster="${esc(imgSrc)}"` : ""} src="${esc(vSrc)}"></video>`;
+  } else if (imgSrc) {
+    body += `<img src="${esc(imgSrc)}" />`;
+  }
+  body += `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+    ${rawPath ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(rawPath)})">${ico("down",12)} Save</button>` : ""}
+    ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('shareMediaOrFile',${JSON.stringify(rawPath || openUri)})">${ico("share",12)} Share</button>` : ""}
+    ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('openMediaOrFile',${JSON.stringify(rawPath || openUri)})">Open</button>` : ""}
+    <button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#F472B6" onclick="switchView('social')">${ico("calendar",12,"#F472B6")} 100x Schedule</button>
+  </div></div>`;
+  return body;
+}
+
 function appendMessageDom(m) {
   const feed = document.getElementById("chatFeed");
   if (m.role === "user") {
@@ -1478,10 +1694,13 @@ function appendMessageDom(m) {
     let mediaHtml = "";
     (m.attachments || []).forEach(a => {
       if (a.kind === "image" && a.base64) mediaHtml += `<img class="att-img-msg" src="data:image/jpeg;base64,${a.base64}" />`;
-      else if (a.kind === "video" && a.path) mediaHtml += `<video class="att-video" controls preload="metadata" src="file://${esc(a.path)}"></video>`;
-      else if (a.name) mediaHtml += `<div style="margin-top:6px;font-size:11.5px;color:#93C5FD">[${esc(a.kind || "file")}: ${esc(a.name)}]</div>`;
+      else if (a.kind === "video" && (a.content_uri || a.path)) {
+        const vs = a.content_uri || callBridge("getFileContentUri", a.path) || ("file://" + a.path);
+        mediaHtml += `<video class="att-video" controls playsinline preload="metadata" src="${esc(vs)}"></video>`;
+      } else if (a.name) mediaHtml += `<div style="margin-top:6px;font-size:11.5px;color:#93C5FD">[${esc(a.kind || "file")}: ${esc(a.name)}]</div>`;
     });
-    r.innerHTML = `<div class="user-bubble">${esc(m.content || "")}${mediaHtml}</div>`;
+    const rawUserTxt = typeof m.content === "object" ? JSON.stringify(m.content) : String(m.content || "");
+    r.innerHTML = `<div class="user-bubble">${esc(rawUserTxt)}${mediaHtml}</div>`;
     feed.appendChild(r);
   } else {
     const w = document.createElement("div");
@@ -1489,6 +1708,28 @@ function appendMessageDom(m) {
     const steps = m.steps || [];
     const ef = m.edited_files || [];
     let html = "";
+    const mediaCards = [];
+    steps.forEach(s => {
+      if ((s.tool === "create_video" || s.tool === "social_campaign") && s.output) {
+        try {
+          const po = typeof s.output === "string" ? JSON.parse(s.output) : s.output;
+          if (po && (po.video_uri || po.video_path)) mediaCards.push(po);
+          if (po && Array.isArray(po.rendered_samples)) po.rendered_samples.forEach(sm => mediaCards.push(sm));
+        } catch(e) {}
+      }
+    });
+    let rawAsstTxt = typeof m.content === "object" ? JSON.stringify(m.content) : String(m.content || "");
+    rawAsstTxt = rawAsstTxt.replace(/\[JARVIS_MEDIA:(\{[^\]]*\})\]/g, (_all, jStr) => {
+      try { mediaCards.push(JSON.parse(jStr)); } catch(e) {}
+      return "";
+    }).trim();
+    ef.forEach(fp => {
+      if (/\.(mp4|mov|webm|png|jpe?g|webp|gif)$/i.test(fp) && !mediaCards.some(x => x.video_path === fp || x.thumb_path === fp)) {
+        const isImg = /\.(png|jpe?g|webp|gif)$/i.test(fp);
+        mediaCards.push(isImg ? { thumb_path: fp, title: fp.split("/").pop() } : { video_path: fp, title: fp.split("/").pop() });
+      }
+    });
+
     const richCards = steps.map(s => renderRichStepCard(s) || (s.tool ? `<div class="live-step-line">${esc(formatLiveStepLine(s.tool, s.args, s.output || s.preview || "", true))}</div>` : "")).filter(Boolean).join("");
     if (steps.length || (m.thought_text && m.thought_text.trim())) {
       const workOpen = state.settings.show_work_expanded === "1" ? " open" : "";
@@ -1507,12 +1748,15 @@ function appendMessageDom(m) {
     if (ef.length) {
       html += `<div class="edited-row">` + ef.map(f => {
         const isHtml = /\.(html|htm)$/i.test(f);
-        return `<span class="edited-chip" onclick="openFileInIde('${esc(f)}')">${ico("code",12,"#34D399")}<span>${esc(f.split("/").pop())}</span></span>` +
+        const isBin = /\.(mp4|apk|zip|deb|pdf|png|jpg|jpeg)$/i.test(f);
+        return `<span class="edited-chip" onclick="${isBin ? `callBridge('openMediaOrFile',${JSON.stringify(f)})` : `openFileInIde('${esc(f)}')`}">${ico(isBin ? "file" : "code",12,"#34D399")}<span>${esc(f.split("/").pop())}</span></span>` +
+          (isBin ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(f)})">${ico("down",12,"#38BDF8")}<span>Save</span></span>` : "") +
           (isHtml ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="openUrlInBrowser('file://${esc(f)}')">${ico("globe",12,"#38BDF8")}<span>Preview</span></span>` : "");
       }).join("") +
         (m.id ? `<button class="btn-ghost" style="padding:2px 9px;font-size:11px" onclick="restoreMsgCheckpoint('${esc(m.id)}')">Restore Checkpoint</button>` : "") + `</div>`;
     }
-    html += `<div class="asst-md">${renderMarkdown(m.content || "")}</div>`;
+    mediaCards.forEach(mc => { html += renderMediaCardHtml(mc); });
+    html += `<div class="asst-md">${renderMarkdown(rawAsstTxt)}</div>`;
 
     const tin = m.tokens_in || 0;
     const tout = m.tokens_out || 0;
@@ -2264,6 +2508,7 @@ function openQuickToolsSheet() {
       <button class="btn-ghost" onclick="closeSheetAndView('files')">${ico("folder",17)} <span>Files Explorer</span></button>
       <button class="btn-ghost" onclick="closeSheetAndView('notes')">${ico("notes",17)} <span>Notes</span></button>
       <button class="btn-ghost" onclick="closeSheetAndView('browser')">${ico("globe",17)} <span>Browser</span></button>
+      <button class="btn-ghost" onclick="closeSheetAndView('social')">${ico("instagram",17,"#F472B6")} <span>100x Social Auto</span></button>
       <button class="btn-ghost" onclick="closeSheetAndView('settings')">${ico("settings",17)} <span>Settings</span></button>
       <button class="btn-ghost" onclick="document.getElementById('bottomSheet').classList.remove('open');triggerFloatingOverlay()">${ico("bot",17,"#22D3EE")} <span>Floating Orb</span></button>
       <button class="btn-ghost" onclick="document.getElementById('bottomSheet').classList.remove('open');openDetail('skills_plugins','Skills & Plugins')">${ico("git",17)} <span>Git Skills</span></button>
@@ -2335,6 +2580,7 @@ function renderSettingsHome() {
     ],
     [
       {id:"ads_monetization", ic:ico("bolt",18,"#34D399"), bg:"rgba(16,185,129,0.18)", name:"Ads & Monetization", val:(window._adsStatus && window._adsStatus.bannerLoaded ? "Live Fill" : (window._adsStatus && window._adsStatus.sponsorFallbackActive ? "Sponsor Active" : "LevelPlay 2ad0f404d")), dot:!!(window._adsStatus && (window._adsStatus.bannerLoaded || window._adsStatus.sponsorFallbackActive || window._adsStatus.initialized))},
+      {id:"social_auto_entry", ic:ico("instagram",18,"#F472B6"), bg:"rgba(244,114,182,0.18)", name:"Instagram & YouTube 100x", val:"GitHub Repo + Scheduler", dot:true},
       {id:"jarvis_ai_link", ic:ico("sparkle",18,"#22D3EE"), bg:"rgba(34,211,238,0.16)", name:"JARVIS AI Link", val:(callBridge("isCompanionJarvisInstalled") ? "Connected" : "Companion"), dot:!!callBridge("isCompanionJarvisInstalled")},
       {id:"sync", ic:ico("brain",18,"#22D3EE"), bg:"rgba(34,211,238,0.18)", name:"Brain Sync & Backups", val:bridgeOn ? "Connected" : "Sync"},
       {id:"memory", ic:ico("queue",18,"#A855F7"), bg:"rgba(168,85,247,0.18)", name:"Memory Vault", val:state.memories.length + " items"}
@@ -2557,10 +2803,16 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "files_apps") {
+    const batOk = !!perm.battery_ignored;
     html += `<div class="sub-card">
       <b>All Files Storage Permission (/sdcard)</b>
       <div style="font-size:12.5px;color:var(--muted);margin:6px 0 10px">Current status: <b style="color:${perm.all_files_granted ? '#34D399' : '#F87171'}">${perm.all_files_granted ? 'GRANTED (Read/Write /sdcard Active)' : 'OFF (Restricted to App Workspace)'}</b></div>
       <button class="btn-ind" onclick="callBridge('requestAllFilesAccess')">${perm.all_files_granted ? 'Open Android Storage Settings' : 'Grant All Files Access'}</button>
+    </div>
+    <div class="sub-card">
+      <b>Background Survival (Never Pause in Recent Apps)</b>
+      <div style="font-size:12.5px;color:var(--muted);margin:6px 0 10px">Unrestricted Battery Status: <b style="color:${batOk ? '#34D399' : '#FBBF24'}">${batOk ? 'UNRESTRICTED (100% Active)' : 'Optimized (Tap below to keep running in Recents)'}</b></div>
+      <button class="btn-ind" onclick="callBridge('requestIgnoreBatteryOptimization')">${batOk ? 'Battery Unrestricted' : 'Allow Background 24/7'}</button>
     </div>`;
   } else if (id === "stem") {
     html += `<div class="sub-card">
@@ -2982,8 +3234,16 @@ function deleteAgyAccountUi(email) {
 }
 
 let _agyRefreshRetryTimer = null;
+let _agyDropStreak = 0;
 window.onAgyStatus = function(st) {
   if (!st || typeof st !== "object") return;
+  const wasConn = !!(state.agyStatus && state.agyStatus.connected);
+  if (!st.connected && wasConn && _agyDropStreak < 2) {
+    _agyDropStreak++;
+    callBridge("wakeAndSyncBridgeAsync");
+    return;
+  }
+  _agyDropStreak = 0;
   state.agyStatus = st;
   updateComposerHeader();
   renderSettingsHome();
@@ -3918,6 +4178,167 @@ window.onExternalCoderThreadUpdated = function(tid) {
 };
 function capFirst(s) { return s ? s[0].toUpperCase() + s.slice(1) : ""; }
 function esc(s) { return String(s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;" }[c])); }
+
+/* --- SOCIAL & 100x REELS AUTOMATION UI --- */
+let _socBatchCount = 30;
+function setSocBatchCount(n, btn) {
+  _socBatchCount = Math.max(1, Math.min(100, Number(n) || 30));
+  const inp = document.getElementById("socCountIn");
+  if (inp) inp.value = String(_socBatchCount);
+  document.querySelectorAll(".social-count-pill").forEach(b => b.classList.toggle("active", b === btn));
+}
+function refreshSocialView() {
+  try {
+    const raw = callBridge("getSocialStateJson");
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    const bRepo = document.getElementById("badgeInstaRepo");
+    if (bRepo) {
+      bRepo.textContent = d.insta_repo_installed ? "Repo Ready" : "Install Needed";
+      bRepo.className = d.insta_repo_installed ? "badge-ok" : "badge-err";
+    }
+    const uIn = document.getElementById("igUserIn");
+    if (uIn && !uIn.value && d.ig_username) uIn.value = d.ig_username;
+    const igMsg = document.getElementById("igAuthStatusMsg");
+    if (igMsg) {
+      igMsg.textContent = `Instagram: ${d.ig_connected ? ("Connected" + (d.ig_username ? " (" + d.ig_username + ")" : "")) : "Not Logged In"} • YouTube OAuth: ${d.yt_connected ? "Signed In" : "Sign In Needed"}`;
+      igMsg.style.color = (d.ig_connected && d.yt_connected) ? "#34D399" : "#93C5FD";
+    }
+    const tIn = document.getElementById("socTimeIn");
+    if (tIn && d.schedule_time && document.activeElement !== tIn) tIn.value = d.schedule_time;
+    const cAuto = document.getElementById("chkSocAuto");
+    if (cAuto) cAuto.checked = !!d.schedule_enabled;
+    const st = d.stats || {};
+    const sub = document.getElementById("socStatsSub");
+    if (sub) {
+      sub.textContent = `Total: ${st.total || 0} • Pending: ${(st.pending || 0) + (st.rendered || 0)} • Uploaded: ${st.uploaded || 0}` + (d.next_alarm ? ` • Next: ${d.next_alarm}` : "");
+    }
+    const ql = document.getElementById("socQueueList");
+    if (ql) {
+      const arr = d.queue || [];
+      ql.innerHTML = arr.length ? arr.map((it, idx) => {
+        const badgeCls = it.status === "UPLOADED" ? "badge-ok" : (it.status === "FAILED" ? "badge-err" : "quota-pill");
+        const vSrc = it.video_uri || (it.video_path ? callBridge("getFileContentUri", it.video_path) : "");
+        return `<div class="sub-card" style="padding:11px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
+            <span style="font-size:11.5px;color:#818CF8;font-weight:700">Day #${idx + 1} • ${esc(it.scheduled_date)} ${esc(it.schedule_time)}</span>
+            <span class="${badgeCls}">${esc(it.status)}</span>
+          </div>
+          <div style="font-size:13.5px;font-weight:600;margin-bottom:6px">${esc(it.title || it.topic)}</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">Targets: ${esc(it.platforms || "instagram,youtube")}${it.ig_status ? (" • IG: " + esc(it.ig_status)) : ""}${it.yt_status ? (" • YT: " + esc(it.yt_status)) : ""}</div>
+          ${vSrc ? `<video controls playsinline preload="metadata" style="width:100%;max-height:200px;border-radius:10px;background:#000;margin-bottom:8px" src="${esc(vSrc)}"></video>` : ""}
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn-ind" style="padding:5px 11px;min-height:34px;font-size:12px" onclick="callBridge('triggerSocialUploadNowAsync','${esc(it.id)}')">Post Now</button>
+            ${it.video_path ? `<button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(it.video_path)})">Save</button>` : ""}
+            <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;color:#F87171" onclick="callBridge('deleteSocialPost','${esc(it.id)}');refreshSocialView()">Delete</button>
+          </div>
+        </div>`;
+      }).join("") : `<div class="sub-card" style="color:var(--muted);font-size:13px">No daily videos scheduled yet. Paste a link or topic above and tap <b>Generate &amp; Schedule 1/Day</b>!</div>`;
+    }
+  } catch (e) {}
+}
+function installInstaRepoUi() {
+  const m = document.getElementById("instaRepoMsg");
+  if (m) m.textContent = "Cloning geetxnshgoyal/Instagram-CLI-python + instagrapi...";
+  callBridge("installInstaRepoAsync");
+}
+window.onInstaRepoInstalled = function(res) {
+  const m = document.getElementById("instaRepoMsg");
+  if (m) m.textContent = res && res.ok ? ("Installed GitHub Repo cleanly at " + (res.install_dir || res.repo_dir || "~/.jarvis-tools")) : ((res && res.error) || "Failed — check Bridge");
+  refreshSocialView();
+};
+function saveIgAuthUi() {
+  const u = (document.getElementById("igUserIn").value || "").trim();
+  const p = (document.getElementById("igPassIn").value || "").trim();
+  const s = (document.getElementById("igSessIn").value || "").trim();
+  const m = document.getElementById("igAuthStatusMsg");
+  if (m) m.textContent = "Saving & verifying Instagram session...";
+  callBridge("saveInstagramAuthAsync", u, p, s);
+}
+window.onIgAuthSaved = function(res) {
+  const m = document.getElementById("igAuthStatusMsg");
+  if (m) m.textContent = (res && res.message) || (res && res.note) || (res && res.error) || "Updated";
+  refreshSocialView();
+};
+function connectYtGoogleUi() {
+  callBridge("startGooglePkceExternalAuth", state.settings.google_oauth_client_id || "");
+}
+function readSelectedSocPlatforms() {
+  const out = [];
+  if (document.getElementById("chkSocIg") && document.getElementById("chkSocIg").checked) out.push("instagram");
+  if (document.getElementById("chkSocYt") && document.getElementById("chkSocYt").checked) out.push("youtube");
+  return out.length ? out.join(",") : "instagram,youtube";
+}
+function renderSingleVideoChatUi() {
+  const refUrl = (document.getElementById("socRefUrl").value || "").trim();
+  const topic = (document.getElementById("socTopic").value || "").trim() || "Viral Futuristic AI Tech Short";
+  const aspect = Number((document.getElementById("socAspectIn") || {}).value || 0);
+  const dur = Number((document.getElementById("socDurIn") || {}).value || 16);
+  const m = document.getElementById("socGenMsg");
+  if (m) m.textContent = "Rendering playable HD MP4 video & attaching to active chat...";
+  callBridge("generateVideoForChatAsync", topic, refUrl, aspect, dur);
+}
+window.onVideoGeneratedForChat = function(res) {
+  const m = document.getElementById("socGenMsg");
+  if (!res || !res.ok) {
+    if (m) m.textContent = (res && res.error) || "Render failed";
+    return;
+  }
+  if (m) m.textContent = "Video rendered cleanly! Sent to Chat.";
+  switchView("chat");
+  appendMessageDom({
+    role: "assistant",
+    content: `**Rendered Video Ready:** ${res.title || "JarvisOS Short"} (${res.duration_sec || 16}s)\n[JARVIS_MEDIA:${JSON.stringify(res)}]\n\nYou can play it right here, save to Downloads, or schedule it daily on Instagram & YouTube.`
+  });
+};
+function generateSocialBatchUi() {
+  const refUrl = (document.getElementById("socRefUrl").value || "").trim();
+  const topic = (document.getElementById("socTopic").value || "").trim() || "Daily Viral Tech & AI Growth";
+  const cnt = Math.max(1, Math.min(100, Number((document.getElementById("socCountIn") || {}).value || _socBatchCount || 30)));
+  const dTime = (document.getElementById("socTimeIn").value || "19:00").trim();
+  const aspect = Number((document.getElementById("socAspectIn") || {}).value || 0);
+  const dur = Number((document.getElementById("socDurIn") || {}).value || 16);
+  const plats = readSelectedSocPlatforms();
+  const m = document.getElementById("socGenMsg");
+  if (m) m.textContent = `Planning & generating ${cnt}-day campaign (1/day at ${dTime})...`;
+  callBridge("generateSocialBatchAsync", topic, refUrl, cnt, dTime, plats, aspect, dur);
+}
+window.onSocialBatchProgress = function(p) {
+  const m = document.getElementById("socGenMsg");
+  if (m && p && p.message) m.textContent = `[${p.done || 0}/${p.total || 0}] ${p.message}`;
+};
+window.onSocialBatchReady = function(res) {
+  const m = document.getElementById("socGenMsg");
+  if (m) m.textContent = res && res.ok ? `Scheduled ${res.scheduled_count} daily videos (${res.first_date} -> ${res.last_date} at ${res.daily_time})!` : ((res && res.error) || "Schedule error");
+  refreshSocialView();
+};
+window.onSocialUploadDone = function(res) {
+  const m = document.getElementById("socGenMsg");
+  if (m && res) m.textContent = res.ok ? ("Upload finished: " + (res.instagram || res.youtube || "Uploaded!")) : ("Upload note: " + (res.error || res.instagram || res.youtube || "Failed"));
+  refreshSocialView();
+};
+window.onSocialStateUpdated = function() {
+  const v = document.getElementById("view-social");
+  if (v && v.classList.contains("active")) refreshSocialView();
+};
+function toggleSocAutoSchedule(enabled) {
+  const dTime = (document.getElementById("socTimeIn").value || "19:00").trim();
+  callBridge("saveSocialScheduleSettings", !!enabled, dTime, readSelectedSocPlatforms());
+}
+function runDueSocialNowUi() {
+  const m = document.getElementById("socGenMsg");
+  if (m) m.textContent = "Processing due scheduled posts now...";
+  callBridge("runDueSocialPostsAsync");
+}
+const _origOpenDetail = openDetail;
+openDetail = function(id, title) {
+  if (id === "social_auto_entry") {
+    switchView("social");
+    return;
+  }
+  return _origOpenDetail(id, title);
+};
+
 boot();
 </script>
 </body>

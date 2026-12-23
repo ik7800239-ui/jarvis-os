@@ -181,6 +181,33 @@ class TestDesktopParity(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_100_video_daily_scheduler_and_social_state(self) -> None:
+        from jarvis_os_core.social_automation import build_batch_schedule_items
+
+        items = build_batch_schedule_items(
+            topic="Viral Coding Reels",
+            reference_url="https://www.instagram.com/reel/example123/",
+            count=100,
+            daily_time="19:30",
+            platforms="instagram,youtube",
+        )
+        self.assertEqual(len(items), 100)
+        dates = [it["scheduled_date"] for it in items]
+        self.assertEqual(len(set(dates)), 100)
+
+        saved = self.db.enqueue_social_batch(items)
+        self.assertEqual(len(saved), 100)
+        stats = self.db.get_social_stats()
+        self.assertEqual(stats["total"], 100)
+        self.assertEqual(stats["pending"], 100)
+
+        state = json.loads(self.bridge.get_social_state_json())
+        self.assertTrue(state["ok"])
+        self.assertEqual(len(state["queue"]), 100)
+
+        rt = json.loads(self.bridge.get_runtime_state_json())
+        self.assertIn("generating", rt)
+
 
 if __name__ == "__main__":
     unittest.main()

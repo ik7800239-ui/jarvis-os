@@ -190,6 +190,29 @@ class JarvisDatabase:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS social_queue (
+                    id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL DEFAULT '',
+                    scheduled_date TEXT NOT NULL,
+                    schedule_time TEXT NOT NULL DEFAULT '19:00',
+                    platforms TEXT NOT NULL DEFAULT 'instagram,youtube',
+                    title TEXT NOT NULL DEFAULT '',
+                    caption TEXT NOT NULL DEFAULT '',
+                    topic TEXT NOT NULL DEFAULT '',
+                    source_ref TEXT NOT NULL DEFAULT '',
+                    aspect INTEGER NOT NULL DEFAULT 0,
+                    duration_sec INTEGER NOT NULL DEFAULT 16,
+                    video_path TEXT NOT NULL DEFAULT '',
+                    video_uri TEXT NOT NULL DEFAULT '',
+                    thumb_uri TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    ig_status TEXT NOT NULL DEFAULT '',
+                    yt_status TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status);
                 """
             )
 
@@ -1092,3 +1115,133 @@ class JarvisDatabase:
         with self._connect() as conn:
             conn.execute("DELETE FROM slash_commands WHERE cmd = ? OR cmd = ?", (cmd.strip(), clean))
         return self.list_slash_commands()
+
+    # --- 100-Day Social Campaign Queue (Instagram + YouTube) ---
+    def enqueue_social_batch(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        now = time.time()
+        inserted: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            for idx, it in enumerate(items):
+                pid = str(it.get("id") or "").strip() or f"sp_{uuid.uuid4().hex[:10]}"
+                vpath = str(it.get("video_path") or "")
+                status = str(it.get("status") or ("RENDERED" if vpath else "PENDING"))
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO social_queue
+                    (id, batch_id, scheduled_date, schedule_time, platforms, title, caption, topic, source_ref,
+                     aspect, duration_sec, video_path, video_uri, thumb_uri, status, ig_status, yt_status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid,
+                        str(it.get("batch_id") or ""),
+                        str(it.get("scheduled_date") or ""),
+                        str(it.get("schedule_time") or "19:00"),
+                        str(it.get("platforms") or "instagram,youtube"),
+                        str(it.get("title") or "JarvisOS Short"),
+                        str(it.get("caption") or ""),
+                        str(it.get("topic") or ""),
+                        str(it.get("source_ref") or ""),
+                        int(it.get("aspect") or 0),
+                        int(it.get("duration_sec") or 16),
+                        vpath,
+                        str(it.get("video_uri") or ""),
+                        str(it.get("thumb_uri") or ""),
+                        status,
+                        str(it.get("ig_status") or ""),
+                        str(it.get("yt_status") or ""),
+                        now + idx * 0.001,
+                        now,
+                    ),
+                )
+                row = dict(it)
+                row["id"] = pid
+                row["status"] = status
+                inserted.append(row)
+        return inserted
+
+    def list_social_queue(self, filter_status: str = "all", limit: int = 250) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit or 250)))
+        with self._connect() as conn:
+            if filter_status and filter_status.lower() != "all":
+                rows = conn.execute(
+                    "SELECT * FROM social_queue WHERE status = ? ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?",
+                    (filter_status.upper(), lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM social_queue ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_social_post(self, post_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM social_queue WHERE id = ?", (post_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_social_post(self, post_id: str, fields: dict[str, Any]) -> None:
+        if not post_id or not fields:
+            return
+        allowed = {
+            "status", "video_path", "video_uri", "thumb_uri", "ig_status",
+            "yt_status", "title", "caption", "scheduled_date", "schedule_time",
+        }
+        upd = {k: v for k, v in fields.items() if k in allowed}
+        if not upd:
+            return
+        upd["updated_at"] = time.time()
+        cols = ", ".join(f"{k} = ?" for k in upd)
+        vals = list(upd.values()) + [post_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE social_queue SET {cols} WHERE id = ?", vals)
+
+    def delete_social_post(self, post_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM social_queue WHERE id = ?", (post_id,))
+
+    def clear_social_queue(self, filter_status: str = "all") -> None:
+        with self._connect() as conn:
+            if filter_status and filter_status.lower() != "all":
+                conn.execute("DELETE FROM social_queue WHERE status = ?", (filter_status.upper(),))
+            else:
+                conn.execute("DELETE FROM social_queue")
+
+    def get_due_social_posts(self, today_date: str, now_hm: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM social_queue
+                WHERE status IN ('PENDING', 'RENDERED')
+                  AND (scheduled_date < ? OR (scheduled_date = ? AND schedule_time <= ?))
+                ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 3
+                """,
+                (today_date, today_date, now_hm),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_social_stats(self) -> dict[str, Any]:
+        counts = {"PENDING": 0, "RENDERED": 0, "UPLOADED": 0, "FAILED": 0}
+        next_run = ""
+        next_title = ""
+        with self._connect() as conn:
+            for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM social_queue GROUP BY status"):
+                st = str(r["status"] or "").upper()
+                counts[st] = int(r["cnt"])
+            nxt = conn.execute(
+                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED') ORDER BY scheduled_date ASC, schedule_time ASC LIMIT 1"
+            ).fetchone()
+            if nxt:
+                next_run = f"{nxt['scheduled_date']} {nxt['schedule_time']}"
+                next_title = str(nxt["title"] or "")
+        return {
+            "total": sum(counts.values()),
+            "pending": counts["PENDING"],
+            "rendered": counts["RENDERED"],
+            "uploaded": counts["UPLOADED"],
+            "failed": counts["FAILED"],
+            "next_run": next_run,
+            "next_title": next_title,
+        }

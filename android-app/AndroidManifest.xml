@@ -13,8 +13,14 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
@@ -30,6 +36,8 @@
         <package android:name="com.termux" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.example.jarvis" />
+        <package android:name="com.instagram.android" />
+        <package android:name="com.google.android.youtube" />
         <intent>
             <action android:name="com.example.jarvis.ACTION_CODER_RESULT" />
         </intent>
@@ -45,6 +53,7 @@
 
         <activity
             android:name="com.israil.jarvisos.MainActivity"
+            android:alwaysRetainTaskState="true"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
@@ -80,13 +89,34 @@
             </intent-filter>
         </receiver>
 
+        <provider
+            android:name="com.israil.jarvisos.media.JarvisMediaProvider"
+            android:authorities="com.israil.jarvisos.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <receiver
+            android:name="com.israil.jarvisos.JarvisDailyReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.israil.jarvisos.ACTION_DAILY_SOCIAL_RUN" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name="com.israil.jarvisos.JarvisDailyJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
+
         <service
             android:name="com.israil.jarvisos.JarvisFloatingService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|microphone">
+            android:foregroundServiceType="dataSync|specialUse|microphone">
             <property
                 android:name="android.app.property.SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Floating AI Assistant Orb and Pet Overlay" />
+                android:value="Background AI Agent Worker, Daily Social Scheduler, and Optional Floating Orb" />
         </service>
 
         <service

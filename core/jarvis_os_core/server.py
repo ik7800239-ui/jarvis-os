@@ -190,7 +190,65 @@ def create_server(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
+                if path == "/api/social/stage_video":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    raw_name = Path((qs.get("name") or ["upload.mp4"])[0]).name
+                    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name) or "upload.mp4"
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    stage_dir = Path(os.environ.get("JARVIS_OS_HOME", Path.home() / ".jarvis-os")) / "social" / "staged"
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    dst = stage_dir / safe_name
+                    raw_bytes = self.rfile.read(length) if length > 0 else b""
+                    dst.write_bytes(raw_bytes)
+                    self._send_json(200, {"ok": True, "path": str(dst), "bytes": len(raw_bytes)})
+                    return
+
                 body = self._read_json()
+
+                if path == "/api/social/install_insta_repo":
+                    from .social_automation import install_insta_repo
+                    res = install_insta_repo()
+                    if res.get("ok"):
+                        db_inst.set_setting("insta_repo_installed", "1")
+                        db_inst.set_setting("insta_repo_dir", res.get("repo_dir", ""))
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/social/login_ig":
+                    from .social_automation import login_instagram
+                    res = login_instagram(
+                        username=str(body.get("username") or ""),
+                        password=str(body.get("password") or ""),
+                        sessionid=str(body.get("sessionid") or ""),
+                        repo_dir=str(body.get("repo_dir") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/social/upload_ig":
+                    from .social_automation import upload_instagram_reel
+                    res = upload_instagram_reel(
+                        video_path=str(body.get("video_path") or ""),
+                        caption=str(body.get("caption") or ""),
+                        username=str(body.get("username") or ""),
+                        password=str(body.get("password") or ""),
+                        sessionid=str(body.get("sessionid") or ""),
+                        repo_dir=str(body.get("repo_dir") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/social/upload_yt":
+                    from .social_automation import upload_youtube_video
+                    yt_tok = (vault_inst.get_oauth_token("google_oauth") or {}).get("access_token", "")
+                    res = upload_youtube_video(
+                        video_path=str(body.get("video_path") or ""),
+                        title=str(body.get("title") or ""),
+                        description=str(body.get("description") or ""),
+                        oauth_token=str(body.get("oauth_token") or yt_tok),
+                    )
+                    self._send_json(200, res)
+                    return
 
                 if path == "/api/threads":
                     th = db_inst.create_thread(

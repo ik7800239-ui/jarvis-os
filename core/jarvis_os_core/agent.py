@@ -109,7 +109,7 @@ class JarvisAgent:
             f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
             f"{agent_rules}\n"
             f"Preferred reply language: {reply_lang}.\n"
-            f"You have working tools (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool).\n"
+            f"You have working tools (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, create_video, social_campaign).\n"
             f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "

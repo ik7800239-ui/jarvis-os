@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PKG_NAME="jarvis-os"
-VERSION="1.2.0"
+VERSION="1.2.1"
 STAGE="$SCRIPT_DIR/build/deb-root"
 DIST_DIR="$SCRIPT_DIR/dist"
 OUT_DEB="$DIST_DIR/${PKG_NAME}_${VERSION}_all.deb"

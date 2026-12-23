@@ -30,7 +30,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private final Context appCtx;
@@ -108,6 +108,19 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
 
         db.execSQL("CREATE TABLE IF NOT EXISTS slash_commands (" +
                 "cmd TEXT PRIMARY KEY, title TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS social_queue (" +
+                "id TEXT PRIMARY KEY, batch_id TEXT NOT NULL DEFAULT ''," +
+                "scheduled_date TEXT NOT NULL, schedule_time TEXT NOT NULL DEFAULT '19:00'," +
+                "platforms TEXT NOT NULL DEFAULT 'instagram,youtube'," +
+                "title TEXT NOT NULL DEFAULT '', caption TEXT NOT NULL DEFAULT ''," +
+                "topic TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT ''," +
+                "aspect INTEGER NOT NULL DEFAULT 0, duration_sec INTEGER NOT NULL DEFAULT 16," +
+                "video_path TEXT NOT NULL DEFAULT '', video_uri TEXT NOT NULL DEFAULT ''," +
+                "thumb_uri TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'PENDING'," +
+                "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
+                "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
     }
 
     @Override
@@ -115,6 +128,20 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 2) {
             // Migrate legacy 8765 port (collides with AntiGem internal server) to dedicated JarvisOS Bridge port 18765
             db.execSQL("UPDATE settings SET value='http://127.0.0.1:18765' WHERE key='termux_bridge_url' AND value='http://127.0.0.1:8765'");
+        }
+        if (oldVersion < 3) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS social_queue (" +
+                    "id TEXT PRIMARY KEY, batch_id TEXT NOT NULL DEFAULT ''," +
+                    "scheduled_date TEXT NOT NULL, schedule_time TEXT NOT NULL DEFAULT '19:00'," +
+                    "platforms TEXT NOT NULL DEFAULT 'instagram,youtube'," +
+                    "title TEXT NOT NULL DEFAULT '', caption TEXT NOT NULL DEFAULT ''," +
+                    "topic TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT ''," +
+                    "aspect INTEGER NOT NULL DEFAULT 0, duration_sec INTEGER NOT NULL DEFAULT 16," +
+                    "video_path TEXT NOT NULL DEFAULT '', video_uri TEXT NOT NULL DEFAULT ''," +
+                    "thumb_uri TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'PENDING'," +
+                    "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
+                    "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
         }
     }
 
@@ -138,6 +165,18 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 "instructions TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL)");
         db.execSQL("CREATE TABLE IF NOT EXISTS slash_commands (" +
                 "cmd TEXT PRIMARY KEY, title TEXT NOT NULL, prompt_template TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS social_queue (" +
+                "id TEXT PRIMARY KEY, batch_id TEXT NOT NULL DEFAULT ''," +
+                "scheduled_date TEXT NOT NULL, schedule_time TEXT NOT NULL DEFAULT '19:00'," +
+                "platforms TEXT NOT NULL DEFAULT 'instagram,youtube'," +
+                "title TEXT NOT NULL DEFAULT '', caption TEXT NOT NULL DEFAULT ''," +
+                "topic TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT ''," +
+                "aspect INTEGER NOT NULL DEFAULT 0, duration_sec INTEGER NOT NULL DEFAULT 16," +
+                "video_path TEXT NOT NULL DEFAULT '', video_uri TEXT NOT NULL DEFAULT ''," +
+                "thumb_uri TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'PENDING'," +
+                "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
+                "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
         seedMcpServers(db);
         seedSlashCommands(db);
         setDefaultSetting(db, "auto_queue_send", "1");
@@ -238,6 +277,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND value=''");
             setDefaultSetting(db, "github_oauth_client_id", "");
             setDefaultSetting(db, "dead_models", "{}");
+            setDefaultSetting(db, "floating_overlay_enabled", "0");
+            setDefaultSetting(db, "social_schedule_enabled", "0");
+            setDefaultSetting(db, "social_schedule_time", "19:00");
+            setDefaultSetting(db, "social_default_platforms", "instagram,youtube");
+            setDefaultSetting(db, "last_social_run_date", "");
             setDefaultSetting(db, "active_pet", "{\"id\":\"mist\",\"name\":\"Mist\",\"color\":\"#e2e8f0\",\"aura\":\"#93c5fd\",\"hair\":\"mist\",\"enabled\":true}");
             setDefaultSetting(db, "termux_bridge_url", "http://127.0.0.1:18765");
             db.execSQL("UPDATE settings SET value='http://127.0.0.1:18765' WHERE key='termux_bridge_url' AND value='http://127.0.0.1:8765'");
@@ -1527,5 +1571,131 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         o.put("tokens_out", tokensOut);
         o.put("created_at", ts);
         return o;
+    }
+
+    public JSONArray enqueueSocialBatch(JSONArray items) throws JSONException {
+        JSONArray inserted = new JSONArray();
+        if (items == null || items.length() == 0) return inserted;
+        SQLiteDatabase db = getWritableDatabase();
+        double now = System.currentTimeMillis() / 1000.0;
+        db.beginTransaction();
+        try {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.getJSONObject(i);
+                String id = it.optString("id", "").trim();
+                if (id.isEmpty()) id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+                ContentValues cv = new ContentValues();
+                cv.put("id", id);
+                cv.put("batch_id", it.optString("batch_id", ""));
+                cv.put("scheduled_date", it.optString("scheduled_date", ""));
+                cv.put("schedule_time", it.optString("schedule_time", "19:00"));
+                cv.put("platforms", it.optString("platforms", "instagram,youtube"));
+                cv.put("title", it.optString("title", "JarvisOS Video"));
+                cv.put("caption", it.optString("caption", ""));
+                cv.put("topic", it.optString("topic", ""));
+                cv.put("source_ref", it.optString("source_ref", ""));
+                cv.put("aspect", it.optInt("aspect", 0));
+                cv.put("duration_sec", it.optInt("duration_sec", 16));
+                cv.put("video_path", it.optString("video_path", ""));
+                cv.put("video_uri", it.optString("video_uri", ""));
+                cv.put("thumb_uri", it.optString("thumb_uri", ""));
+                cv.put("status", it.optString("status", it.optString("video_path", "").isEmpty() ? "PENDING" : "RENDERED"));
+                cv.put("ig_status", it.optString("ig_status", ""));
+                cv.put("yt_status", it.optString("yt_status", ""));
+                cv.put("created_at", now + i * 0.001);
+                cv.put("updated_at", now);
+                db.insertWithOnConflict("social_queue", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                JSONObject copy = new JSONObject(it.toString());
+                copy.put("id", id);
+                copy.put("status", cv.getAsString("status"));
+                inserted.put(copy);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return inserted;
+    }
+
+    public JSONArray listSocialQueue(String filterStatus, int limit) throws JSONException {
+        JSONArray arr = new JSONArray();
+        int lim = limit > 0 ? Math.min(limit, 500) : 250;
+        String sql = (filterStatus != null && !filterStatus.isEmpty() && !"all".equalsIgnoreCase(filterStatus))
+                ? "SELECT * FROM social_queue WHERE status=? ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?"
+                : "SELECT * FROM social_queue ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?";
+        String[] args = (filterStatus != null && !filterStatus.isEmpty() && !"all".equalsIgnoreCase(filterStatus))
+                ? new String[]{filterStatus.toUpperCase(), String.valueOf(lim)}
+                : new String[]{String.valueOf(lim)};
+        try (Cursor c = getReadableDatabase().rawQuery(sql, args)) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONObject getSocialPost(String id) throws JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM social_queue WHERE id=?", new String[]{id})) {
+            if (c.moveToFirst()) return cursorRowToJson(c);
+        }
+        return null;
+    }
+
+    public void updateSocialPost(String id, ContentValues cv) {
+        if (id == null || id.isEmpty() || cv == null) return;
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().update("social_queue", cv, "id=?", new String[]{id});
+    }
+
+    public void deleteSocialPost(String id) {
+        getWritableDatabase().delete("social_queue", "id=?", new String[]{id});
+    }
+
+    public void clearSocialQueue(String filterStatus) {
+        if (filterStatus == null || filterStatus.isEmpty() || "all".equalsIgnoreCase(filterStatus)) {
+            getWritableDatabase().delete("social_queue", null, null);
+        } else {
+            getWritableDatabase().delete("social_queue", "status=?", new String[]{filterStatus.toUpperCase()});
+        }
+    }
+
+    public JSONArray getDueSocialPosts(String todayDate, String nowHm) throws JSONException {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT * FROM social_queue WHERE status IN ('PENDING','RENDERED') AND " +
+                        "(scheduled_date < ? OR (scheduled_date = ? AND schedule_time <= ?)) " +
+                        "ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 3",
+                new String[]{todayDate, todayDate, nowHm})) {
+            while (c.moveToNext()) arr.put(cursorRowToJson(c));
+        }
+        return arr;
+    }
+
+    public JSONObject getSocialStatsJson() throws JSONException {
+        JSONObject out = new JSONObject();
+        int total = 0, pending = 0, rendered = 0, uploaded = 0, failed = 0;
+        String nextDate = "", nextTitle = "";
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT status, COUNT(*) AS cnt FROM social_queue GROUP BY status", null)) {
+            while (c.moveToNext()) {
+                String st = c.getString(0);
+                int cnt = c.getInt(1);
+                total += cnt;
+                if ("PENDING".equalsIgnoreCase(st)) pending += cnt;
+                else if ("RENDERED".equalsIgnoreCase(st)) rendered += cnt;
+                else if ("UPLOADED".equalsIgnoreCase(st)) uploaded += cnt;
+                else if ("FAILED".equalsIgnoreCase(st)) failed += cnt;
+            }
+        }
+        try (Cursor c2 = getReadableDatabase().rawQuery(
+                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED') " +
+                        "ORDER BY scheduled_date ASC, schedule_time ASC LIMIT 1", null)) {
+            if (c2.moveToFirst()) {
+                nextDate = c2.getString(0) + " " + c2.getString(1);
+                nextTitle = c2.getString(2);
+            }
+        }
+        out.put("total", total).put("pending", pending).put("rendered", rendered)
+                .put("uploaded", uploaded).put("failed", failed)
+                .put("next_run", nextDate).put("next_title", nextTitle);
+        return out;
     }
 }
