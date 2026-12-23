@@ -9,16 +9,19 @@ and live interactive PTY terminal streaming over localhost HTTP.
 
 from __future__ import annotations
 
+import base64
 import collections
 import datetime
 import fcntl
 import fnmatch
+import hashlib
 import http.server
 import html
 import json
 import os
 import pty
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -30,6 +33,7 @@ import subprocess
 import termios
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -1407,6 +1411,221 @@ def export_antigem_chat(chat_id: str = "", max_messages: int = 120) -> dict[str,
     }
 
 
+def collect_local_device_bundle_standalone() -> dict[str, Any]:
+    """Collect saved keys, Google OAuth JSONs, deploy tokens & MCPs from this device."""
+    core_dir = Path.home() / "projects" / "jarvis-os" / "core"
+    if (core_dir / "jarvis_os_core" / "brain_sync.py").is_file():
+        try:
+            import sys
+            if str(core_dir) not in sys.path:
+                sys.path.insert(0, str(core_dir))
+            from jarvis_os_core.brain_sync import collect_local_device_bundle  # type: ignore
+            from jarvis_os_core.vault import SecretVault  # type: ignore
+            return collect_local_device_bundle(vault=SecretVault())
+        except Exception:
+            pass
+    home = Path.home()
+    prov_keys: dict[str, list[str]] = {}
+    platforms: dict[str, str] = {}
+    settings_out: dict[str, str] = {}
+    oauth_tokens: dict[str, dict[str, Any]] = {}
+    mcp_servers: list[dict[str, Any]] = []
+    mcp_tokens: dict[str, str] = {}
+
+    def _add_prov(pid: str, key: str) -> None:
+        k = str(key or "").strip()
+        if k:
+            arr = prov_keys.setdefault(pid, [])
+            if k not in arr:
+                arr.append(k)
+
+    # Decrypt ~/.jarvis-os/vault.json using SecretVault XOR scheme if present
+    vpath = Path(os.environ.get("JARVIS_OS_HOME", home / ".jarvis-os")) / "vault.json"
+    if vpath.is_file():
+        try:
+            wrapper = json.loads(vpath.read_text(encoding="utf-8"))
+            if "enc" in wrapper:
+                pad = hashlib.sha256(f"{os.getuid()}:{home}:jarvis-os-local-vault-v1".encode("utf-8")).digest()
+                raw = base64.urlsafe_b64decode(wrapper["enc"].encode("ascii"))
+                dec = bytes(b ^ pad[i % len(pad)] for i, b in enumerate(raw))
+                vd = json.loads(dec.decode("utf-8"))
+            else:
+                vd = wrapper
+            for pid, keys in (vd.get("providers") or {}).items():
+                for k in (keys or []):
+                    _add_prov(pid, k)
+            for pl, ps in (vd.get("platforms") or {}).items():
+                if isinstance(ps, dict):
+                    tok = ps.get("token") or ps.get("api_key") or ps.get("access_key") or ""
+                    if tok:
+                        platforms[pl] = json.dumps(ps) if len(ps) > 1 else str(tok)
+            if (vd.get("oauth") or {}).get("google_oauth"):
+                oauth_tokens["google_oauth"] = vd["oauth"]["google_oauth"]
+        except Exception:
+            pass
+
+    for pid in ("gemini", "groq", "openrouter", "nvidia", "vansrouter", "openai", "anthropic", "huggingface"):
+        kp = home / ".config" / pid / "api_key"
+        if kp.is_file():
+            try:
+                for ln in kp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    _add_prov(pid, ln)
+            except Exception:
+                pass
+
+    for g_mcp in (home / ".gemini" / "config" / "mcp_config.json", home / ".gemini" / "antigravity" / "mcp_config.json"):
+        if g_mcp.is_file():
+            try:
+                gj = json.loads(g_mcp.read_text(encoding="utf-8"))
+                for sid, cfg in (gj.get("mcpServers") or {}).items():
+                    if not isinstance(cfg, dict):
+                        continue
+                    url = str(cfg.get("serverUrl") or cfg.get("url") or cfg.get("httpUrl") or "")
+                    cmd = str(cfg.get("command") or "")
+                    cmd_u = url or f"{cmd} {' '.join(str(x) for x in (cfg.get('args') or []))}".strip()
+                    tr = "http" if url.startswith("http") else "stdio"
+                    if cmd_u:
+                        mcp_servers.append({"id": str(sid), "name": str(sid).replace("_", " ").title(), "transport": tr, "command_or_url": cmd_u, "auth_type": "oauth_or_token" if tr == "http" else "none", "oauth_url": url if tr == "http" else "", "enabled": True})
+                    hdrs = cfg.get("headers") or {}
+                    tok = str(hdrs.get("Authorization") or hdrs.get("x-api-key") or "").replace("Bearer ", "").strip()
+                    if tok:
+                        mcp_tokens[str(sid)] = tok
+            except Exception:
+                pass
+
+    for d in (Path("/sdcard/Download"), home / "Downloads"):
+        if not d.is_dir():
+            continue
+        for fp in sorted(d.glob("client_secret_*.json")):
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+                sec = raw.get("installed") or raw.get("web") or {}
+                if sec.get("client_id"):
+                    settings_out["google_oauth_client_id"] = str(sec["client_id"])
+                    if sec.get("client_secret"):
+                        settings_out["google_oauth_client_secret"] = str(sec["client_secret"])
+                    break
+            except Exception:
+                pass
+        for fp in list(d.glob("google-services*.json")) + list(d.glob("jarvis-8381b-*.json")):
+            try:
+                jd = json.loads(fp.read_text(encoding="utf-8"))
+                if jd.get("type") == "service_account" and jd.get("private_key"):
+                    platforms["google_search_console"] = json.dumps(jd)
+                elif "client" in jd and jd["client"]:
+                    aks = jd["client"][0].get("api_key") or []
+                    if aks and aks[0].get("current_key"):
+                        platforms["firebase"] = str(aks[0]["current_key"])
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "provider_keys": prov_keys,
+        "platforms": platforms,
+        "settings": settings_out,
+        "oauth_tokens": oauth_tokens,
+        "mcp_servers": mcp_servers,
+        "mcp_tokens": mcp_tokens,
+    }
+
+
+def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback") -> dict[str, Any]:
+    """Run RFC 7591 MCP OAuth Discovery + PKCE URL construction for Android/Termux bridge."""
+    core_dir = Path.home() / "projects" / "jarvis-os" / "core"
+    if (core_dir / "jarvis_os_core" / "oauth.py").is_file():
+        try:
+            import sys
+            if str(core_dir) not in sys.path:
+                sys.path.insert(0, str(core_dir))
+            from jarvis_os_core.oauth import prepare_mcp_oauth_pkce  # type: ignore
+            return prepare_mcp_oauth_pkce(mcp_id, server_url, redirect_uri)
+        except Exception:
+            pass
+    www_auth = ""
+    try:
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.2"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
+        with urllib.request.urlopen(req, timeout=6) as r:
+            if r.status < 300:
+                return {"ok": True, "mode": "direct_open", "id": mcp_id}
+    except urllib.error.HTTPError as he:
+        www_auth = he.headers.get("WWW-Authenticate") or ""
+    except Exception:
+        pass
+    parsed = urllib.parse.urlparse(server_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path_part = parsed.path if parsed.path and parsed.path != "/" else ""
+    prm: dict[str, Any] | None = None
+    for pu in (f"{origin}/.well-known/oauth-protected-resource{path_part}", f"{origin}/.well-known/oauth-protected-resource"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json"}), timeout=4) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                if isinstance(d, dict) and d.get("authorization_servers"):
+                    prm = d
+                    break
+        except Exception:
+            pass
+    auth_srv = ((prm or {}).get("authorization_servers") or [origin])[0].rstrip("/")
+    as_p = urllib.parse.urlparse(auth_srv)
+    as_orig = f"{as_p.scheme}://{as_p.netloc}"
+    as_path = as_p.path if as_p.path and as_p.path != "/" else ""
+    meta: dict[str, Any] | None = None
+    for cu in (f"{as_orig}/.well-known/oauth-authorization-server{as_path}", f"{auth_srv}/.well-known/oauth-authorization-server", f"{auth_srv}/.well-known/openid-configuration"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(cu, headers={"Accept": "application/json"}), timeout=4) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                if isinstance(d, dict) and d.get("authorization_endpoint") and d.get("token_endpoint"):
+                    meta = d
+                    break
+        except Exception:
+            pass
+    if not meta or not meta.get("registration_endpoint"):
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "Paste Bearer / Personal Access Token for this MCP."}
+    cid = ""
+    csec = ""
+    for payload in (
+        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
+        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
+    ):
+        try:
+            rr = urllib.request.Request(meta["registration_endpoint"], data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
+            with urllib.request.urlopen(rr, timeout=6) as resp:
+                rj = json.loads(resp.read().decode("utf-8"))
+                cid = str(rj.get("client_id") or "")
+                csec = str(rj.get("client_secret") or "")
+                if cid:
+                    break
+        except Exception:
+            continue
+    if not cid:
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "DCR unavailable — paste Bearer Token."}
+    ver = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+    chal = base64.urlsafe_b64encode(hashlib.sha256(ver.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    state = secrets.token_hex(16)
+    qp: dict[str, str] = {"response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "state": state, "code_challenge": chal, "code_challenge_method": "S256"}
+    sc = (prm or {}).get("scopes_supported") or meta.get("scopes_supported") or []
+    if sc:
+        qp["scope"] = " ".join(str(x) for x in sc[:12])
+    res_u = (prm or {}).get("resource") or server_url
+    if res_u:
+        qp["resource"] = str(res_u)
+    sep = "&" if "?" in meta["authorization_endpoint"] else "?"
+    return {
+        "ok": True,
+        "mode": "browser_oauth",
+        "id": mcp_id,
+        "auth_url": f"{meta['authorization_endpoint']}{sep}{urllib.parse.urlencode(qp)}",
+        "state": state,
+        "code_verifier": ver,
+        "client_id": cid,
+        "client_secret": csec,
+        "token_endpoint": meta["token_endpoint"],
+        "redirect_uri": redirect_uri,
+        "resource": str(res_u or ""),
+    }
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def _send(self, code: int, payload: Any) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1422,7 +1641,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.2", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            return
+        if path == "/api/vault/local-sync":
+            self._send(200, collect_local_device_bundle_standalone())
             return
         if path == "/api/cli/status":
             bins = {n: bool(_find_bin(n)) for n in ("python3", "git", "node", "bash", "curl", "pkg", "apt", "npm", "aider", "opencode", "claude", "codex", "gemini", "agy")}
@@ -1485,30 +1707,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/social/login_ig":
-            u = str(body.get("username") or "").strip()
+            u = str(body.get("username") or "").strip().lstrip("@")
             p = str(body.get("password") or "").strip()
             s = str(body.get("sessionid") or "").strip()
+            vcode = str(body.get("verification_code") or "").strip()
             rdir = os.path.expanduser(str(body.get("repo_dir") or "~/.jarvis-tools/Instagram-CLI-python"))
             code_py = (
-                "import sys, os; from pathlib import Path\n"
+                "import sys, os, subprocess, importlib.util; from pathlib import Path\n"
                 f"rp = {rdir!r}\n"
                 "if os.path.isdir(rp) and rp not in sys.path: sys.path.insert(0, rp)\n"
+                "if importlib.util.find_spec('instagrapi') is None:\n"
+                "  subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'instagrapi', 'pillow', 'requests'], check=False)\n"
                 "from instagrapi import Client\n"
                 "sd = Path.home() / '.jarvis-os' / 'social'; sd.mkdir(parents=True, exist_ok=True)\n"
                 "sf = sd / 'ig_session.json'; cl = Client()\n"
                 "if sf.is_file():\n"
                 "  try: cl.load_settings(str(sf))\n"
                 "  except Exception: pass\n"
-                "u, p, s = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-                "if s: cl.login_by_sessionid(s)\n"
-                "elif u and p: cl.login(u, p)\n"
+                "u, p, s, vc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+                "if u and p:\n"
+                "  if vc: cl.login(u, p, verification_code=vc)\n"
+                "  else: cl.login(u, p)\n"
+                "elif s: cl.login_by_sessionid(s)\n"
                 "else: cl.get_timeline_feed()\n"
                 "cl.dump_settings(str(sf)); print(str(getattr(cl, 'user_id', 'ok')))\n"
             )
             py = _find_bin("python3") or "python3"
-            pr = subprocess.run([py, "-c", code_py, u, p, s], capture_output=True, text=True, timeout=60)
+            pr = subprocess.run([py, "-c", code_py, u, p, s, vcode], capture_output=True, text=True, timeout=90)
             ok = pr.returncode == 0
-            self._send(200, {"ok": ok, "message": "Instagram session verified via Instagram-CLI-python" if ok else ((pr.stderr or pr.stdout or "Failed").strip()[:500])})
+            err_t = (pr.stderr or pr.stdout or "Failed").strip()[:500]
+            needs_code = (not ok) and any(k in err_t.lower() for k in ("two-factor", "2fa", "challenge", "verification_code", "checkpoint", "sms", "email"))
+            self._send(200, {
+                "ok": ok,
+                "needs_code": needs_code,
+                "username": u,
+                "message": (f"Instagram signed in as @{u}!" if u else "Instagram session verified") if ok else ("Enter 2FA / Email verification code from Instagram & tap Login again." if needs_code else err_t),
+                "error": "" if ok else err_t,
+            })
+            return
+
+        if path == "/api/mcp/oauth/prepare":
+            sid = str(body.get("id") or "").strip()
+            surl = str(body.get("server_url") or "").strip()
+            redir = str(body.get("redirect_uri") or "http://127.0.0.1:48123/oauth/mcp-callback").strip()
+            self._send(200, prepare_mcp_oauth_standalone(sid, surl, redir))
             return
 
         if path == "/api/social/upload_ig":

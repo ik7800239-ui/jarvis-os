@@ -53,6 +53,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -74,14 +75,18 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private SpeechRecognizer sr;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final JSONArray browserLogs = new JSONArray();
-    private static final String DEFAULT_ANDROID_CLIENT_ID = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com";
-    private static final String ANDROID_REDIRECT_URI = "com.example.jarvis:/oauth2redirect";
+    private static final String DEFAULT_ANDROID_CLIENT_ID = "113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com";
+    private static final String LEGACY_JARVIS_CLIENT_ID = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com";
+    private static final String ANDROID_REDIRECT_URI = "com.israil.jarvisos:/oauth2redirect";
     private static final String LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth2callback";
+    private static final String MCP_LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth/mcp-callback";
     private static final String GOOGLE_OAUTH_SCOPES = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly";
     private volatile String pendingAuthProvider = "google_oauth";
     private volatile String pendingPkceVerifier = "";
     private volatile String pendingPkceClientId = "";
-    private volatile String pendingPkceRedirectUri = ANDROID_REDIRECT_URI;
+    private volatile String pendingPkceState = "";
+    private volatile String pendingPkceRedirectUri = LOOPBACK_REDIRECT_URI;
+    private volatile JSONObject pendingMcpOAuth = null;
     private volatile java.net.ServerSocket activeLoopbackSocket = null;
     private volatile java.net.ServerSocket activeBridgeSetupSocket = null;
     private static final int REQ_CAMERA = 301;
@@ -262,7 +267,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -271,11 +276,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             if (upgradedAny) {
                 try { Thread.sleep(900); } catch (Exception ignored) {}
             }
+            final JSONObject syncedRep = engine.syncLocalDeviceVault(true);
             final String capsJson = engine.probeCapabilitiesJson();
             final String agyJson = engine.getAgyStatusJson(false);
             mainHandler.postDelayed(() -> {
                 uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsJson + ");", null);
                 uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null);
+                uiWeb.evaluateJavascript("window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + syncedRep.toString() + ", true);", null);
             }, 350);
             try {
                 if (db.listThreads("").length() == 0 && !engine.listLiveBridgeUrls().isEmpty()) {
@@ -614,7 +621,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -623,6 +630,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             if (upgradedAny) {
                 try { Thread.sleep(1000); } catch (Exception ignored) {}
             }
+            engine.syncLocalDeviceVault(true);
             if (uiWeb != null) {
                 final String capsJson = engine.probeCapabilitiesJson();
                 final String agyJson = engine.getAgyStatusJson(false);
@@ -806,6 +814,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 StringBuilder form = new StringBuilder();
                 form.append("code=").append(URLEncoder.encode(code, "UTF-8"));
                 form.append("&client_id=").append(URLEncoder.encode(clientId, "UTF-8"));
+                String csec = db.getSetting("google_oauth_client_secret", "").trim();
+                if (!csec.isEmpty()) {
+                    form.append("&client_secret=").append(URLEncoder.encode(csec, "UTF-8"));
+                }
                 if (verifier != null && !verifier.isEmpty()) {
                     form.append("&code_verifier=").append(URLEncoder.encode(verifier, "UTF-8"));
                 }
@@ -825,6 +837,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 String ref = tj.optString("refresh_token", "");
                 if (rc < 400 && !acc.isEmpty()) {
                     db.setSecret("oauth_token:google_oauth", acc);
+                    db.setSecret("mcp_token:google_drive", acc);
+                    db.setSecret("mcp_token:google_search_console", acc);
+                    db.setSecret("mcp_token:stitch", acc);
                     if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
                     db.ensureCatalogProviderInDb("google_oauth");
                     String email = "";
@@ -1143,6 +1158,46 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
 
         @JavascriptInterface
+        public void connectMcpAuthAsync(String sid) {
+            new Thread(() -> {
+                JSONObject prep = engine.prepareMcpOAuth(sid);
+                String mode = prep.optString("mode", "");
+                if ("google_oauth".equals(mode)) {
+                    startGooglePkceExternalAuth("", "workspace");
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + ",{\"ok\":true,\"mode\":\"google_oauth\",\"message\":\"Opened Google Workspace Sign-In in Chrome\"});", null));
+                    return;
+                }
+                if ("browser_oauth".equals(mode) && !prep.optString("auth_url", "").isEmpty()) {
+                    pendingMcpOAuth = prep;
+                    openExternalAuthUrl(prep.optString("auth_url"), "mcp:" + sid);
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + ",{\"ok\":true,\"mode\":\"browser_oauth\",\"message\":\"Opened OAuth in Chrome — returning automatically...\"});", null));
+                    return;
+                }
+                if ("token_required".equals(mode) && !prep.optString("auth_url", "").isEmpty()) {
+                    openInExternalBrowser(prep.optString("auth_url"));
+                }
+                mainHandler.post(() -> uiWeb.evaluateJavascript(
+                        "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + "," + prep.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void syncAntigemMcpAsync() {
+            syncLocalDeviceVaultAsync();
+        }
+
+        @JavascriptInterface
+        public void syncLocalDeviceVaultAsync() {
+            new Thread(() -> {
+                JSONObject rep = engine.syncLocalDeviceVault(true);
+                mainHandler.post(() -> uiWeb.evaluateJavascript(
+                        "window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + rep.toString() + ", false);", null));
+            }).start();
+        }
+
+        @JavascriptInterface
         public void saveNote(String title, String body) {
             db.saveNote(title, body);
         }
@@ -1276,18 +1331,42 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public String startGooglePkceExternalAuth(String clientId) {
+            return startGooglePkceExternalAuth(clientId, "youtube");
+        }
+
+        @JavascriptInterface
+        public String startGooglePkceExternalAuth(String clientId, String scopeMode) {
             try {
+                engine.syncLocalDeviceVault(false);
                 String cid = clientId == null ? "" : clientId.trim();
-                if (cid.isEmpty()) cid = DEFAULT_ANDROID_CLIENT_ID;
+                if (cid.isEmpty() || LEGACY_JARVIS_CLIENT_ID.equals(cid)) {
+                    String saved = db.getSetting("google_oauth_client_id", "").trim();
+                    cid = (!saved.isEmpty() && !LEGACY_JARVIS_CLIENT_ID.equals(saved)) ? saved : DEFAULT_ANDROID_CLIENT_ID;
+                }
                 db.setSetting("google_oauth_client_id", cid);
-                String redirectUri = cid.equals(DEFAULT_ANDROID_CLIENT_ID) ? ANDROID_REDIRECT_URI : LOOPBACK_REDIRECT_URI;
+                // Always use standard Chrome loopback redirect for installed/desktop/web OAuth clients
+                String redirectUri = LOOPBACK_REDIRECT_URI;
+                String sm = (scopeMode == null || scopeMode.trim().isEmpty()) ? "youtube" : scopeMode.trim().toLowerCase(Locale.US);
+                String scopes;
+                if ("basic".equals(sm)) {
+                    scopes = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+                } else if ("workspace".equals(sm)) {
+                    scopes = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile "
+                            + "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/youtube.upload "
+                            + "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/webmasters.readonly "
+                            + "https://www.googleapis.com/auth/analytics.readonly";
+                } else {
+                    scopes = GOOGLE_OAUTH_SCOPES;
+                }
                 byte[] rnd = new byte[32];
                 new SecureRandom().nextBytes(rnd);
                 String verifier = Base64.encodeToString(rnd, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
                 byte[] digest = MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII));
                 String challenge = Base64.encodeToString(digest, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                String state = UUID.randomUUID().toString().replace("-", "");
                 pendingPkceVerifier = verifier;
                 pendingPkceClientId = cid;
+                pendingPkceState = state;
                 pendingPkceRedirectUri = redirectUri;
                 db.setSetting("pending_pkce_verifier", verifier);
                 db.setSetting("pending_pkce_cid", cid);
@@ -1296,13 +1375,14 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         + "?client_id=" + URLEncoder.encode(cid, "UTF-8")
                         + "&redirect_uri=" + URLEncoder.encode(redirectUri, "UTF-8")
                         + "&response_type=code"
-                        + "&scope=" + URLEncoder.encode(GOOGLE_OAUTH_SCOPES, "UTF-8")
+                        + "&scope=" + URLEncoder.encode(scopes, "UTF-8")
+                        + "&state=" + URLEncoder.encode(state, "UTF-8")
                         + "&access_type=offline&prompt=select_account%20consent"
                         + "&code_challenge=" + challenge
                         + "&code_challenge_method=S256";
                 openExternalAuthUrl(authUrl, "google_oauth");
-                return new JSONObject().put("ok", true).put("mode", cid.equals(DEFAULT_ANDROID_CLIENT_ID) ? "android_pkce" : "loopback_pkce")
-                        .put("redirect_uri", redirectUri).toString();
+                return new JSONObject().put("ok", true).put("mode", "loopback_pkce")
+                        .put("redirect_uri", redirectUri).put("client_id", cid).toString();
             } catch (Exception e) {
                 return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
             }
@@ -1501,7 +1581,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -1509,6 +1589,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     if (upgraded) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
+                    final JSONObject syncedRep = engine.syncLocalDeviceVault(true);
                     final String capsStr = engine.probeCapabilitiesJson();
                     final String agyStr = engine.getAgyStatusJson(true);
                     JSONObject capsObj = new JSONObject(capsStr);
@@ -1523,6 +1604,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     mainHandler.post(() -> {
                         uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsStr + ");", null);
                         uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyStr + ");", null);
+                        uiWeb.evaluateJavascript("window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + syncedRep.toString() + ", true);", null);
                         uiWeb.evaluateJavascript("window.onBridgeSynced && window.onBridgeSynced(" + oJson + ");", null);
                     });
                 } catch (Exception e) {
@@ -1555,7 +1637,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -1820,9 +1902,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             }
                         }
                     }
-                    final String doneMsg = "Synced " + syncedMem + " memories from Termux Core!";
+                    JSONObject syncedRep = engine.syncLocalDeviceVault(true);
+                    final String doneMsg = "Synced " + syncedMem + " memories, " + syncedRep.optInt("providers_synced", 0)
+                            + " LLM APIs & " + syncedRep.optInt("mcp_synced", 0) + " MCPs!";
+                    final String repStr = syncedRep.toString();
                     mainHandler.post(() -> {
                         Toast.makeText(MainActivity.this, doneMsg, Toast.LENGTH_SHORT).show();
+                        uiWeb.evaluateJavascript("window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + repStr + ", false);", null);
                         uiWeb.evaluateJavascript("window.boot && boot();", null);
                     });
                 } catch (Exception e) {
@@ -1877,16 +1963,44 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream()));
                     String reqLine = br.readLine();
                     java.io.OutputStream os = s.getOutputStream();
-                    String htmlResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n" +
-                            "<h2>JarvisOS Sign-In Complete!</h2><p>Returning to JarvisOS...</p>";
-                    os.write(htmlResp.getBytes());
+                    String htmlResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n" +
+                            "<!DOCTYPE html><html><body style='background:#0B1020;color:#F8FAFC;font-family:sans-serif;text-align:center;padding:40px'>" +
+                            "<h2>JarvisOS Sign-In Complete!</h2><p>Returning to JarvisOS...</p>" +
+                            "<script>setTimeout(function(){location.href='com.israil.jarvisos://auth_done';},250);</script></body></html>";
+                    os.write(htmlResp.getBytes(StandardCharsets.UTF_8));
                     os.flush();
                     s.close();
                     if (reqLine != null && reqLine.contains(" ")) {
                         String path = reqLine.split(" ")[1];
                         Uri fakeUri = Uri.parse("jarvisos://auth/callback" + (path.contains("?") ? path.substring(path.indexOf('?')) : ""));
+                        String err = fakeUri.getQueryParameter("error");
+                        String errDesc = fakeUri.getQueryParameter("error_description");
                         String code = fakeUri.getQueryParameter("code");
                         String tok = fakeUri.getQueryParameter("access_token");
+                        String st = fakeUri.getQueryParameter("state");
+                        if (err != null && !err.isEmpty()) {
+                            String msg = err + (errDesc != null && !errDesc.isEmpty() ? (": " + errDesc) : "");
+                            mainHandler.post(() -> bringAppAndNotifyAuth(prov, false, msg));
+                            return;
+                        }
+                        if (path.startsWith("/oauth/mcp-callback") || (prov != null && prov.startsWith("mcp:"))) {
+                            JSONObject pend = pendingMcpOAuth;
+                            if (pend != null && code != null && !code.isEmpty()) {
+                                pendingMcpOAuth = null;
+                                JSONObject exRes = engine.exchangeMcpOAuthCode(pend, code);
+                                String sid = pend.optString("id", prov.replace("mcp:", ""));
+                                mainHandler.post(() -> {
+                                    try {
+                                        Intent bringBack = new Intent(MainActivity.this, MainActivity.class);
+                                        bringBack.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                                        startActivity(bringBack);
+                                    } catch (Exception ignored) {}
+                                    uiWeb.evaluateJavascript("window.onMcpProbed && window.onMcpProbed(" + JSONObject.quote(sid) + "," + exRes.toString() + ");", null);
+                                    uiWeb.evaluateJavascript("window.onExternalAuthCompleted && window.onExternalAuthCompleted(" + JSONObject.quote(sid) + "," + exRes.optBoolean("ok", false) + ",'Connected');", null);
+                                });
+                            }
+                            return;
+                        }
                         if (tok != null && !tok.isEmpty()) {
                             db.setSecret("oauth_token:" + prov, tok);
                             db.setSecret("mcp_token:" + prov, tok);
@@ -1896,6 +2010,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             db.setSecret("oauth_code:" + prov, code);
                             db.ensureCatalogProviderInDb(prov);
                             if ("google_oauth".equals(prov) && !pendingPkceVerifier.isEmpty() && !pendingPkceClientId.isEmpty()) {
+                                if (!pendingPkceState.isEmpty() && st != null && !st.isEmpty() && !pendingPkceState.equals(st)) {
+                                    mainHandler.post(() -> bringAppAndNotifyAuth(prov, false, "OAuth state mismatch"));
+                                    return;
+                                }
                                 handleGoogleAuthCodeAsync(prov, code, pendingPkceClientId, pendingPkceVerifier, LOOPBACK_REDIRECT_URI);
                             } else {
                                 mainHandler.post(() -> bringAppAndNotifyAuth(prov, true, "Authorized"));
@@ -2377,8 +2495,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void saveInstagramAuthAsync(String username, String password, String sessionId) {
+            saveInstagramAuthAsync(username, password, sessionId, "");
+        }
+
+        @JavascriptInterface
+        public void saveInstagramAuthAsync(String username, String password, String sessionId, String verificationCode) {
             new Thread(() -> {
-                JSONObject res = JarvisSocialEngine.saveAndVerifyIgAuth(db, engine, username, password, sessionId);
+                JSONObject res = JarvisSocialEngine.saveAndVerifyIgAuth(db, engine, username, password, sessionId, verificationCode);
                 final String rs = res.toString();
                 mainHandler.post(() -> {
                     uiWeb.evaluateJavascript("window.onIgAuthSaved && window.onIgAuthSaved(" + rs + ");", null);

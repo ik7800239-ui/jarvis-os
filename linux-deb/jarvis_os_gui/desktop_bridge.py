@@ -37,9 +37,12 @@ from jarvis_os_core.brain_sync import export_backup_archive, sync_brain
 from jarvis_os_core.config import BUILTIN_AGENTS, DATA_DIR, get_catalog_stats
 from jarvis_os_core.oauth import (
     build_google_pkce_auth_url,
+    detect_local_google_client,
     poll_github_device_token,
+    prepare_mcp_oauth_pkce,
     start_github_device_flow,
     wait_google_pkce_callback,
+    wait_mcp_oauth_callback,
 )
 from jarvis_os_core.pty_bridge import PtyManager
 from jarvis_os_core.tools import call_http_mcp, call_stdio_mcp
@@ -165,6 +168,9 @@ class JarvisDesktopBridge:
             "saveMcpToken": self.save_mcp_token,
             "addCustomMcp": self.add_custom_mcp,
             "probeMcpAsync": self.probe_mcp_async,
+            "connectMcpAuthAsync": self.connect_mcp_auth_async,
+            "syncAntigemMcpAsync": self.sync_antigem_mcp_async,
+            "syncLocalDeviceVaultAsync": self.sync_local_device_vault_async,
             "saveNote": self.save_note,
             "saveMemory": self.save_memory,
             "deleteMemory": self.delete_memory,
@@ -751,11 +757,79 @@ class JarvisDesktopBridge:
                 res = call_stdio_mcp(srv.get("command_or_url", ""), "tools/list", {})
             else:
                 tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+                if not tok and srv.get("auth_type") == "google_oauth":
+                    tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
                 res = call_http_mcp(srv.get("command_or_url", ""), "tools/list", {}, bearer_token=tok)
             tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
             if tools_arr:
                 self.db.update_mcp_tools_count(str(sid), len(tools_arr))
             self.emit_callback("onMcpProbed", str(sid), res)
+        self._run_bg(_worker)
+
+    def connect_mcp_auth_async(self, sid: str = "") -> None:
+        """One-tap Jarvis-AI style MCP connector (Zero-Auth, Google OAuth, GitHub, or RFC 7591 Browser PKCE)."""
+        def _worker() -> None:
+            msid = str(sid or "").strip()
+            mcps = {m["id"]: m for m in self._enriched_mcp_servers()}
+            srv = mcps.get(msid)
+            if not srv:
+                self.emit_callback("onMcpAuthDone", msid, {"ok": False, "error": f"Unknown MCP: {msid}"})
+                return
+            auth_type = str(srv.get("auth_type") or "none")
+            cmd_url = str(srv.get("command_or_url") or "")
+            if srv.get("transport") == "builtin" or auth_type == "none":
+                res = call_http_mcp(cmd_url, "tools/list", {}) if srv.get("transport") == "http" else {"ok": True, "status": 200}
+                tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
+                if tools_arr:
+                    self.db.update_mcp_tools_count(msid, len(tools_arr))
+                self.db.toggle_mcp_server(msid, True)
+                self.emit_callback("onMcpAuthDone", msid, {"ok": bool(res.get("ok", True)), "mode": "direct_open", "tools": len(tools_arr), "message": f"{srv.get('name', msid)} ready ({len(tools_arr)} tools)"})
+                return
+            if auth_type == "google_oauth" or msid in ("google_drive", "google_search_console", "stitch"):
+                raw = json.loads(self.start_google_pkce_external_auth("", "workspace"))
+                self.emit_callback("onMcpAuthDone", msid, raw)
+                return
+            if msid == "github" and not self.vault.get_platform_secret("mcp:github").get("token"):
+                gh_tok = self.vault.get_platform_secret("github").get("token", "")
+                if gh_tok:
+                    self.vault.set_platform_secret("mcp:github", {"token": gh_tok})
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "vault_linked", "message": "Linked saved GitHub token cleanly!"})
+                    return
+                open_url_in_external_browser("https://github.com/settings/tokens/new?scopes=repo,read:user&description=JarvisOS")
+                self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "message": "Opened GitHub token page in browser — paste token once generated."})
+                return
+            if srv.get("transport") == "http" and cmd_url.startswith("http"):
+                prep = prepare_mcp_oauth_pkce(msid, cmd_url, redirect_uri="http://127.0.0.1:48123/oauth/mcp-callback")
+                if prep.get("mode") == "direct_open":
+                    self.db.toggle_mcp_server(msid, True)
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "message": "Connected directly (no OAuth needed)!"})
+                    return
+                if prep.get("mode") == "browser_oauth" and prep.get("auth_url"):
+                    open_url_in_external_browser(str(prep["auth_url"]))
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "browser_oauth", "message": f"Opened {srv.get('name', msid)} OAuth in browser..."})
+                    cb = wait_mcp_oauth_callback(self.vault, prep, port=48123)
+                    if cb.get("ok"):
+                        self.db.toggle_mcp_server(msid, True)
+                    self.emit_callback("onMcpProbed", msid, cb)
+                    return
+                self.emit_callback("onMcpAuthDone", msid, prep)
+                return
+            self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "message": "Paste token or configure command."})
+        self._run_bg(_worker)
+
+    def sync_antigem_mcp_async(self) -> None:
+        self.sync_local_device_vault_async()
+
+    def sync_local_device_vault_async(self) -> None:
+        def _worker() -> None:
+            rep = sync_brain(self.db, self.vault, import_local_tokens=True)
+            self.emit_callback("onDeviceVaultSynced", {
+                "ok": True,
+                "platforms": rep.get("platforms_imported", []),
+                "oauth": rep.get("oauth_imported", []),
+                "mcp_imported": rep.get("mcp_imported", 0),
+                "memories": rep.get("memories_imported", 0),
+            })
         self._run_bg(_worker)
 
     def save_note(self, title: str = "Note", body: str = "") -> None:
@@ -904,21 +978,25 @@ class JarvisDesktopBridge:
         if clean_url:
             open_url_in_external_browser(clean_url)
 
-    def start_google_pkce_external_auth(self, client_id: str = "") -> str:
-        cid = (str(client_id or "").strip() or self.db.get_setting("google_oauth_client_id", "")).strip()
+    def start_google_pkce_external_auth(self, client_id: str = "", scope_mode: str = "youtube") -> str:
+        cid = (str(client_id or "").strip() or self.db.get_setting("google_oauth_client_id", "") or detect_local_google_client().get("client_id", "")).strip()
         if not cid:
-            return json.dumps({"ok": False, "error": "Enter Google OAuth Client ID first or use Antigravity CLI Sign-In in external browser."})
+            return json.dumps({"ok": False, "error": "Enter Google OAuth Client ID first or drop client_secret_*.json in Downloads."})
         try:
             self.db.set_setting("google_oauth_client_id", cid)
-            auth_info = build_google_pkce_auth_url(cid, redirect_uri="http://127.0.0.1:48123/oauth2callback")
+            csec = self.db.get_setting("google_oauth_client_secret", "") or detect_local_google_client().get("client_secret", "")
+            auth_info = build_google_pkce_auth_url(cid, redirect_uri="http://127.0.0.1:48123/oauth2callback", scope_mode=str(scope_mode or "youtube"))
             open_url_in_external_browser(auth_info["auth_url"])
 
             def _wait_cb() -> None:
-                res = wait_google_pkce_callback(self.vault, cid, auth_info["code_verifier"], auth_info["state"], port=48123)
-                self.emit_callback("onExternalAuthCompleted", "google_oauth", bool(res.get("ok")), str(res.get("error", "Signed in")))
+                res = wait_google_pkce_callback(self.vault, cid, auth_info["code_verifier"], auth_info["state"], port=48123, client_secret=csec)
+                if res.get("ok") and res.get("email"):
+                    tok_acc = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
+                    self.db.upsert_saved_account(res["email"], res.get("name") or res["email"], provider="google", plan_label="Google OAuth", secret_ref=tok_acc, activate=True)
+                self.emit_callback("onExternalAuthCompleted", "google_oauth", bool(res.get("ok")), str(res.get("error") or res.get("email") or "Signed in"))
 
             self._run_bg(_wait_cb)
-            return json.dumps({"ok": True, "mode": "loopback_pkce", "redirect_uri": auth_info["redirect_uri"]})
+            return json.dumps({"ok": True, "mode": "loopback_pkce", "redirect_uri": auth_info["redirect_uri"], "client_id": cid})
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)})
 
@@ -1457,10 +1535,13 @@ class JarvisDesktopBridge:
             self.emit_callback("onSocialStateUpdated")
         threading.Thread(target=_run, daemon=True).start()
 
-    def save_instagram_auth_async(self, username: str = "", password: str = "", session_id: str = "") -> None:
+    def save_instagram_auth_async(self, username: str = "", password: str = "", session_id: str = "", verification_code: str = "") -> None:
         def _run() -> None:
             from jarvis_os_core.social_automation import login_instagram
-            u, p, s = str(username or "").strip(), str(password or "").strip(), str(session_id or "").strip()
+            u = str(username or "").strip().lstrip("@")
+            p = str(password or "").strip()
+            s = str(session_id or "").strip()
+            vc = str(verification_code or "").strip()
             upd: dict[str, str] = {}
             if u:
                 upd["username"] = u
@@ -1476,6 +1557,7 @@ class JarvisDesktopBridge:
                 username=u or ig_sec.get("username", ""),
                 password=p or ig_sec.get("password", ""),
                 sessionid=s or ig_sec.get("sessionid", ""),
+                verification_code=vc,
             )
             if res.get("ok"):
                 self.db.set_setting("ig_connected", "1")

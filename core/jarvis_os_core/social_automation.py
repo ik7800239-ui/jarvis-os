@@ -80,12 +80,23 @@ def _has_instagrapi() -> bool:
         return False
 
 
-def _load_ig_client(username: str = "", password: str = "", sessionid: str = "", repo_dir: str = ""):
+def _load_ig_client(
+    username: str = "",
+    password: str = "",
+    sessionid: str = "",
+    repo_dir: str = "",
+    verification_code: str = "",
+):
     if repo_dir:
         rp = os.path.expanduser(repo_dir)
         if os.path.isdir(rp) and rp not in sys.path:
             sys.path.insert(0, rp)
     from instagrapi import Client  # type: ignore
+
+    u = username.strip().lstrip("@")
+    p = password.strip()
+    s = sessionid.strip()
+    vcode = verification_code.strip()
 
     sfile = _social_dir() / "ig_session.json"
     cl = Client()
@@ -94,36 +105,62 @@ def _load_ig_client(username: str = "", password: str = "", sessionid: str = "",
             cl.load_settings(str(sfile))
         except Exception:
             pass
-    if sessionid.strip():
-        cl.login_by_sessionid(sessionid.strip())
-    elif username.strip() and password.strip():
-        cl.login(username.strip(), password.strip())
+    if u and p:
+        if vcode:
+            cl.login(u, p, verification_code=vcode)
+        else:
+            cl.login(u, p)
+    elif s:
+        cl.login_by_sessionid(s)
     elif sfile.is_file():
         cl.get_timeline_feed()
     else:
-        raise RuntimeError("Instagram sessionid or username+password required")
+        raise RuntimeError("Instagram username + password required")
     cl.dump_settings(str(sfile))
     return cl
 
 
-def login_instagram(username: str = "", password: str = "", sessionid: str = "", repo_dir: str = "") -> dict[str, Any]:
+def login_instagram(
+    username: str = "",
+    password: str = "",
+    sessionid: str = "",
+    repo_dir: str = "",
+    verification_code: str = "",
+) -> dict[str, Any]:
     if not _has_instagrapi():
-        return {
-            "ok": False,
-            "error": "instagrapi Python module not installed yet. Click 'Install Insta GitHub Repo' first.",
-        }
+        inst = install_insta_repo()
+        if not inst.get("instagrapi_ready"):
+            return {
+                "ok": False,
+                "error": "instagrapi Python module install failed. Check network or click 'Install Insta GitHub Repo'.",
+            }
     try:
-        cl = _load_ig_client(username=username, password=password, sessionid=sessionid, repo_dir=repo_dir)
+        u_clean = username.strip().lstrip("@")
+        cl = _load_ig_client(
+            username=u_clean,
+            password=password,
+            sessionid=sessionid,
+            repo_dir=repo_dir,
+            verification_code=verification_code,
+        )
         uid = str(getattr(cl, "user_id", "") or "")
         return {
             "ok": bool(uid),
             "user_id": uid,
-            "username": username or getattr(cl, "username", ""),
+            "username": u_clean or getattr(cl, "username", ""),
             "session_file": str(_social_dir() / "ig_session.json"),
-            "message": "Instagram logged in via Instagram-CLI-python / instagrapi session!",
+            "message": f"Instagram signed in cleanly as @{u_clean or getattr(cl, 'username', uid)}!",
         }
     except Exception as exc:
-        return {"ok": False, "error": f"Instagram login failed: {exc}"}
+        msg = str(exc)
+        low = msg.lower()
+        needs_code = any(k in low for k in ("two-factor", "2fa", "challenge", "verification_code", "checkpoint", "sms", "email"))
+        return {
+            "ok": False,
+            "needs_code": needs_code,
+            "error": f"Instagram login failed: {msg}",
+            "message": "Enter the 6-digit 2FA / Email OTP code from Instagram and tap Login again." if needs_code else f"Instagram login failed: {msg}",
+        }
 
 
 def upload_instagram_reel(

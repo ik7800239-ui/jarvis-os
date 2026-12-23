@@ -83,11 +83,17 @@ public class JarvisSocialEngine {
 
     public static JSONObject saveAndVerifyIgAuth(JarvisDbHelper db, AgentNativeEngine engine,
                                                  String username, String password, String sessionId) {
+        return saveAndVerifyIgAuth(db, engine, username, password, sessionId, "");
+    }
+
+    public static JSONObject saveAndVerifyIgAuth(JarvisDbHelper db, AgentNativeEngine engine,
+                                                 String username, String password, String sessionId, String verificationCode) {
         JSONObject out = new JSONObject();
         try {
-            String u = username == null ? "" : username.trim();
+            String u = username == null ? "" : username.trim().replaceAll("^@+", "");
             String p = password == null ? "" : password.trim();
             String s = sessionId == null ? "" : sessionId.trim();
+            String vc = verificationCode == null ? "" : verificationCode.trim();
             if (!u.isEmpty()) {
                 db.setSecret("ig_username", u);
                 db.setSetting("ig_username_display", u);
@@ -100,8 +106,9 @@ public class JarvisSocialEngine {
                 JSONObject body = new JSONObject()
                         .put("username", !u.isEmpty() ? u : db.getSecret("ig_username"))
                         .put("password", !p.isEmpty() ? p : db.getSecret("ig_password"))
-                        .put("sessionid", !s.isEmpty() ? s : db.getSecret("ig_sessionid"));
-                JSONObject br = engine.bridgePostAt(bridge, "/api/social/login_ig", body, 25000);
+                        .put("sessionid", !s.isEmpty() ? s : db.getSecret("ig_sessionid"))
+                        .put("verification_code", vc);
+                JSONObject br = engine.bridgePostAt(bridge, "/api/social/login_ig", body, 90000);
                 if (br != null && br.length() > 0) {
                     if (br.optBoolean("ok", false)) {
                         db.setSetting("ig_connected", "1");
@@ -115,9 +122,9 @@ public class JarvisSocialEngine {
             return out.put("ok", hasCreds)
                     .put("username", db.getSetting("ig_username_display", ""))
                     .put("has_sessionid", !db.getSecret("ig_sessionid").isEmpty())
-                    .put("note", bridge.isEmpty()
-                            ? "Instagram credentials saved in encrypted Vault. Connect Termux/Linux Bridge to run Instagram-CLI-python auto-login."
-                            : "Saved cleanly.");
+                    .put("message", bridge.isEmpty()
+                            ? "Instagram credentials saved in Vault. Connect Termux/Linux Bridge to verify live @username login."
+                            : "Instagram credentials saved cleanly.");
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }

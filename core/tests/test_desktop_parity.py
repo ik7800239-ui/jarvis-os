@@ -248,6 +248,58 @@ class TestDesktopParity(unittest.TestCase):
         self.assertEqual(fetched["title"], "Test Reel Title")
         self.assertTrue(any("facebookexternalhit" in str(v).lower() for h in seen_headers for v in h.values()))
 
+    def test_jarvis_ai_mcp_catalog_google_scopes_and_vault_sync(self) -> None:
+        from jarvis_os_core.brain_sync import collect_local_device_bundle
+        from jarvis_os_core.oauth import build_google_pkce_auth_url, prepare_mcp_oauth_pkce
+
+        mcps = {m["id"]: m for m in self.db.list_mcp_servers()}
+        for req_id in ("context7", "exa", "deepwiki", "notion", "linear", "stripe", "vercel", "huggingface", "stitch", "google_drive"):
+            self.assertIn(req_id, mcps)
+        self.assertGreaterEqual(len(mcps), 42)
+
+        basic = build_google_pkce_auth_url("113060634580-test.apps.googleusercontent.com", scope_mode="basic")
+        self.assertIn("127.0.0.1%3A48123%2Foauth2callback", basic["auth_url"])
+        self.assertNotIn("youtube.upload", basic["auth_url"])
+
+        import io
+        import urllib.error
+        def _mock_urlopen(req, timeout=6):
+            url = getattr(req, "full_url", "")
+            class _R:
+                def __init__(self, body: bytes, status: int = 200) -> None:
+                    self._b = body
+                    self.status = status
+                    self.headers = {}
+                def read(self) -> bytes:
+                    return self._b
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+            if url.endswith("/mcp") and req.get_method() == "POST":
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b""))
+            if "oauth-protected-resource" in url:
+                return _R(json.dumps({"authorization_servers": ["https://auth.example.com"], "resource": url}).encode("utf-8"))
+            if "oauth-authorization-server" in url:
+                return _R(json.dumps({
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token",
+                    "registration_endpoint": "https://auth.example.com/register",
+                }).encode("utf-8"))
+            if url == "https://auth.example.com/register":
+                return _R(json.dumps({"client_id": "dyn_client_123"}).encode("utf-8"))
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+
+        with patch("urllib.request.urlopen", side_effect=_mock_urlopen):
+            prep = prepare_mcp_oauth_pkce("notion", "https://mcp.notion.com/mcp")
+        self.assertEqual(prep["mode"], "browser_oauth")
+        self.assertIn("dyn_client_123", prep["auth_url"])
+
+        self.vault.set_provider_keys("groq", ["gsk_unit_test_abc"])
+        bundle = collect_local_device_bundle(db=self.db, vault=self.vault)
+        self.assertTrue(bundle["ok"])
+        self.assertIn("gsk_unit_test_abc", bundle["provider_keys"].get("groq", []))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,11 +25,14 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -151,6 +154,8 @@ public class AgentNativeEngine {
         int code;
         String body;
         int latencyMs;
+        String mcpSessionId = "";
+        String wwwAuthenticate = "";
     }
 
     private interface SseEventConsumer {
@@ -285,6 +290,11 @@ public class AgentNativeEngine {
             r.code = code;
             r.body = sb.toString();
             r.latencyMs = (int) (System.currentTimeMillis() - t0);
+            String msid = conn.getHeaderField("Mcp-Session-Id");
+            if (msid == null) msid = conn.getHeaderField("mcp-session-id");
+            r.mcpSessionId = msid == null ? "" : msid.trim();
+            String wa = conn.getHeaderField("WWW-Authenticate");
+            r.wwwAuthenticate = wa == null ? "" : wa.trim();
             return r;
         } finally {
             if (activeConn == conn) activeConn = null;
@@ -2570,7 +2580,7 @@ public class AgentNativeEngine {
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.0".equals(h.optString("bridge_version"))) {
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version"))) {
                     if (ensureOldTermuxBridgeUpgraded(b)) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
@@ -2780,7 +2790,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.0".equals(bVer)) {
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.2".equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3047,6 +3057,19 @@ public class AgentNativeEngine {
             hdrs.put("Accept", "application/json, text/event-stream");
             if (!tok.isEmpty()) hdrs.put("Authorization", "Bearer " + tok);
             HttpResp hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
+            if ((hr.code == 400 || hr.code == 404) && !"initialize".equals(method)) {
+                try {
+                    JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
+                            .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
+                                    .put("capabilities", new JSONObject())
+                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.2")));
+                    HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
+                    if (!ir.mcpSessionId.isEmpty()) {
+                        hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
+                        hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
+                    }
+                } catch (Exception ignored) {}
+            }
             String bodyStr = hr.body == null ? "" : hr.body.trim();
             if (bodyStr.startsWith("data:") || bodyStr.contains("\ndata:")) {
                 for (String ln : bodyStr.split("\n")) {
@@ -3068,6 +3091,342 @@ public class AgentNativeEngine {
         } catch (Exception e) {
             try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return new JSONObject(); }
+        }
+    }
+
+    /**
+     * Prepare One-Tap Jarvis-AI style MCP auth (Zero-Auth, Vault-linked, Google OAuth, or RFC 7591 PKCE).
+     */
+    public JSONObject prepareMcpOAuth(String sid) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject srv = db.getMcpServer(sid);
+            if (srv == null) return out.put("ok", false).put("error", "Unknown MCP: " + sid);
+            String authType = srv.optString("auth_type", "none");
+            String tr = srv.optString("transport", "http");
+            String ep = srv.optString("command_or_url", "");
+            if ("builtin".equals(tr) || "none".equals(authType)) {
+                JSONObject pr = callMcpServer(sid, "tools/list", "", new JSONObject());
+                return out.put("ok", pr.optBoolean("ok", true)).put("mode", "direct_open").put("id", sid)
+                        .put("message", srv.optString("name", sid) + " ready!");
+            }
+            if ("google_oauth".equals(authType) || "google_drive".equals(sid) || "google_search_console".equals(sid) || "stitch".equals(sid)) {
+                return out.put("ok", true).put("mode", "google_oauth").put("id", sid);
+            }
+            if ("github".equals(sid)) {
+                String tok = db.getMcpAuthToken("github");
+                if (!tok.isEmpty()) {
+                    db.setSecret("mcp_token:github", tok);
+                    return out.put("ok", true).put("mode", "vault_linked").put("id", sid).put("message", "Linked saved GitHub token!");
+                }
+                return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", "https://github.com/settings/tokens/new?scopes=repo,read:user&description=JarvisOS")
+                        .put("message", "Generate GitHub PAT or sync from device Vault.");
+            }
+            String redir = "http://127.0.0.1:48123/oauth/mcp-callback";
+            String bUrl = getActiveBridgeBaseUrl();
+            if (!bUrl.isEmpty() && ep.startsWith("http")) {
+                try {
+                    JSONObject bp = bridgePostAt(bUrl, "/api/mcp/oauth/prepare",
+                            new JSONObject().put("id", sid).put("server_url", ep).put("redirect_uri", redir), 12000);
+                    if (bp != null && bp.has("mode")) return bp;
+                } catch (Exception ignored) {}
+            }
+            if (!ep.startsWith("http")) {
+                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "Stdio MCP runs via Termux Bridge.");
+            }
+            String wwwAuth = "";
+            try {
+                JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
+                        .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
+                                .put("capabilities", new JSONObject())
+                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.2")));
+                HttpResp ir = httpCall(ep, "POST", initRpc.toString(), null, 6000);
+                if (ir.code >= 200 && ir.code < 300) {
+                    db.toggleMcpServer(sid, true);
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("message", "Connected directly!");
+                }
+                wwwAuth = ir.wwwAuthenticate;
+            } catch (Exception ignored) {}
+
+            URL u = new URL(ep);
+            String origin = u.getProtocol() + "://" + u.getAuthority();
+            String pathPart = (u.getPath() != null && !"/".equals(u.getPath())) ? u.getPath() : "";
+            JSONObject prm = null;
+            for (String pu : new String[]{origin + "/.well-known/oauth-protected-resource" + pathPart, origin + "/.well-known/oauth-protected-resource"}) {
+                try {
+                    HttpResp hr = httpCall(pu, "GET", null, null, 4500);
+                    if (hr.code == 200 && hr.body != null && hr.body.trim().startsWith("{")) {
+                        JSONObject d = new JSONObject(hr.body);
+                        if (d.optJSONArray("authorization_servers") != null) { prm = d; break; }
+                    }
+                } catch (Exception ignored) {}
+            }
+            String authSrv = (prm != null && prm.optJSONArray("authorization_servers") != null && prm.optJSONArray("authorization_servers").length() > 0)
+                    ? prm.optJSONArray("authorization_servers").optString(0, origin).replaceAll("/+$", "")
+                    : origin;
+            URL asU = new URL(authSrv);
+            String asOrig = asU.getProtocol() + "://" + asU.getAuthority();
+            String asPath = (asU.getPath() != null && !"/".equals(asU.getPath())) ? asU.getPath() : "";
+            JSONObject meta = null;
+            for (String cu : new String[]{
+                    asOrig + "/.well-known/oauth-authorization-server" + asPath,
+                    authSrv + "/.well-known/oauth-authorization-server",
+                    authSrv + "/.well-known/openid-configuration"}) {
+                try {
+                    HttpResp hr = httpCall(cu, "GET", null, null, 4500);
+                    if (hr.code == 200 && hr.body != null && hr.body.trim().startsWith("{")) {
+                        JSONObject d = new JSONObject(hr.body);
+                        if (!d.optString("authorization_endpoint", "").isEmpty() && !d.optString("token_endpoint", "").isEmpty()) {
+                            meta = d;
+                            break;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            String regEp = meta == null ? "" : meta.optString("registration_endpoint", "");
+            if (meta == null || regEp.isEmpty()) {
+                return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", meta != null ? meta.optString("authorization_endpoint", "") : srv.optString("oauth_url", ""))
+                        .put("message", "Paste Personal Access / Bearer Token for " + srv.optString("name", sid));
+            }
+            JSONObject regResp = null;
+            for (String authMethod : new String[]{"none", ""}) {
+                try {
+                    JSONObject body = new JSONObject()
+                            .put("client_name", "JarvisOS Assistant")
+                            .put("redirect_uris", new JSONArray().put(redir))
+                            .put("grant_types", new JSONArray().put("authorization_code").put("refresh_token"))
+                            .put("response_types", new JSONArray().put("code"));
+                    if (!authMethod.isEmpty()) body.put("token_endpoint_auth_method", authMethod);
+                    HttpResp rr = httpCall(regEp, "POST", body.toString(), null, 6000);
+                    if (rr.code >= 200 && rr.code < 300 && rr.body != null) {
+                        regResp = new JSONObject(rr.body);
+                        if (!regResp.optString("client_id", "").isEmpty()) break;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (regResp == null || regResp.optString("client_id", "").isEmpty()) {
+                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "DCR unavailable — paste Bearer Token.");
+            }
+            String cid = regResp.optString("client_id", "");
+            String csec = regResp.optString("client_secret", "");
+            byte[] rnd = new byte[32];
+            new SecureRandom().nextBytes(rnd);
+            String verifier = Base64.encodeToString(rnd, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII));
+            String challenge = Base64.encodeToString(digest, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            String state = UUID.randomUUID().toString().replace("-", "");
+            String authEp = meta.optString("authorization_endpoint", "");
+            String resUrl = prm != null && !prm.optString("resource", "").isEmpty() ? prm.optString("resource") : ep;
+            String authUrl = authEp + (authEp.contains("?") ? "&" : "?")
+                    + "response_type=code&client_id=" + URLEncoder.encode(cid, "UTF-8")
+                    + "&redirect_uri=" + URLEncoder.encode(redir, "UTF-8")
+                    + "&state=" + URLEncoder.encode(state, "UTF-8")
+                    + "&code_challenge=" + challenge + "&code_challenge_method=S256"
+                    + "&resource=" + URLEncoder.encode(resUrl, "UTF-8");
+            return out.put("ok", true).put("mode", "browser_oauth").put("id", sid)
+                    .put("auth_url", authUrl).put("state", state).put("code_verifier", verifier)
+                    .put("client_id", cid).put("client_secret", csec)
+                    .put("token_endpoint", meta.optString("token_endpoint", ""))
+                    .put("redirect_uri", redir).put("resource", resUrl);
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    public JSONObject exchangeMcpOAuthCode(JSONObject pending, String code) {
+        JSONObject out = new JSONObject();
+        try {
+            String sid = pending.optString("id", "");
+            StringBuilder form = new StringBuilder();
+            form.append("grant_type=authorization_code")
+                    .append("&code=").append(URLEncoder.encode(code, "UTF-8"))
+                    .append("&redirect_uri=").append(URLEncoder.encode(pending.optString("redirect_uri", "http://127.0.0.1:48123/oauth/mcp-callback"), "UTF-8"))
+                    .append("&client_id=").append(URLEncoder.encode(pending.optString("client_id", ""), "UTF-8"))
+                    .append("&code_verifier=").append(URLEncoder.encode(pending.optString("code_verifier", ""), "UTF-8"));
+            if (!pending.optString("client_secret", "").isEmpty()) {
+                form.append("&client_secret=").append(URLEncoder.encode(pending.optString("client_secret"), "UTF-8"));
+            }
+            if (!pending.optString("resource", "").isEmpty()) {
+                form.append("&resource=").append(URLEncoder.encode(pending.optString("resource"), "UTF-8"));
+            }
+            HttpURLConnection tc = (HttpURLConnection) new URL(pending.optString("token_endpoint", "")).openConnection();
+            tc.setRequestMethod("POST");
+            tc.setDoOutput(true);
+            tc.setConnectTimeout(15000);
+            tc.setReadTimeout(15000);
+            tc.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            tc.setRequestProperty("Accept", "application/json");
+            tc.getOutputStream().write(form.toString().getBytes(StandardCharsets.UTF_8));
+            int rc = tc.getResponseCode();
+            InputStream is = rc >= 400 ? tc.getErrorStream() : tc.getInputStream();
+            StringBuilder sb = new StringBuilder();
+            if (is != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    String l; while ((l = br.readLine()) != null) sb.append(l);
+                }
+            }
+            JSONObject tj = new JSONObject(sb.length() > 0 ? sb.toString() : "{}");
+            String acc = tj.optString("access_token", "");
+            if (rc < 400 && !acc.isEmpty()) {
+                db.setSecret("mcp_token:" + sid, acc);
+                if (!tj.optString("refresh_token", "").isEmpty()) db.setSecret("mcp_refresh:" + sid, tj.optString("refresh_token"));
+                db.toggleMcpServer(sid, true);
+                return callMcpServer(sid, "tools/list", "", new JSONObject());
+            }
+            return out.put("ok", false).put("error", tj.optString("error_description", tj.optString("error", "HTTP " + rc)));
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    /**
+     * Runtime sync of user's saved Google JSONs, API keys, Deploy tokens & MCPs from device storage and Bridge.
+     */
+    public JSONObject syncLocalDeviceVault(boolean allowBridge) {
+        JSONObject rep = new JSONObject();
+        int provCount = 0, platCount = 0, mcpCount = 0;
+        boolean gClientSynced = false;
+        try {
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dl != null && dl.isDirectory()) {
+                File[] files = dl.listFiles();
+                if (files != null) {
+                    Arrays.sort(files);
+                    for (File f : files) {
+                        String n = f.getName();
+                        if (!n.endsWith(".json") || !f.isFile() || f.length() > 200_000) continue;
+                        try {
+                            String txt = readSmallTextFile(f);
+                            JSONObject j = new JSONObject(txt);
+                            if (n.startsWith("client_secret_")) {
+                                JSONObject sec = j.has("installed") ? j.optJSONObject("installed") : j.optJSONObject("web");
+                                if (sec != null && !sec.optString("client_id", "").isEmpty()) {
+                                    db.setSetting("google_oauth_client_id", sec.optString("client_id"));
+                                    if (!sec.optString("client_secret", "").isEmpty()) {
+                                        db.setSetting("google_oauth_client_secret", sec.optString("client_secret"));
+                                    }
+                                    gClientSynced = true;
+                                }
+                            } else if (n.startsWith("google-services") && j.optJSONArray("client") != null) {
+                                JSONArray cl = j.optJSONArray("client");
+                                if (cl != null && cl.length() > 0) {
+                                    JSONArray ak = cl.getJSONObject(0).optJSONArray("api_key");
+                                    if (ak != null && ak.length() > 0) {
+                                        String fbKey = ak.getJSONObject(0).optString("current_key", "");
+                                        if (!fbKey.isEmpty()) {
+                                            db.setSecret("plat:firebase", fbKey);
+                                            platCount++;
+                                        }
+                                    }
+                                }
+                            } else if ("service_account".equals(j.optString("type")) && !j.optString("private_key", "").isEmpty()) {
+                                db.setSecret("plat:google_search_console", txt);
+                                platCount++;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+            if (allowBridge) {
+                String bUrl = getActiveBridgeBaseUrl();
+                if (!bUrl.isEmpty()) {
+                    try {
+                        JSONObject b = bridgeGetAt(bUrl, "/api/vault/local-sync", 6000);
+                        if (b != null && b.optBoolean("ok", false)) {
+                            JSONObject pkeys = b.optJSONObject("provider_keys");
+                            if (pkeys != null) {
+                                Iterator<String> it = pkeys.keys();
+                                while (it.hasNext()) {
+                                    String pid = it.next();
+                                    JSONArray arr = pkeys.optJSONArray(pid);
+                                    if (arr != null && arr.length() > 0) {
+                                        db.ensureCatalogProviderInDb(pid);
+                                        Set<String> merged = new HashSet<>(db.getProviderKeys(pid));
+                                        for (int i = 0; i < arr.length(); i++) {
+                                            String kv = arr.optString(i, "").trim();
+                                            if (!kv.isEmpty()) merged.add(kv);
+                                        }
+                                        db.setProviderKeys(pid, new ArrayList<>(merged));
+                                        provCount++;
+                                    }
+                                }
+                            }
+                            JSONObject plats = b.optJSONObject("platforms");
+                            if (plats != null) {
+                                Iterator<String> it = plats.keys();
+                                while (it.hasNext()) {
+                                    String pl = it.next();
+                                    String pv = plats.optString(pl, "");
+                                    if (!pv.isEmpty()) {
+                                        db.setSecret("plat:" + pl, pv);
+                                        platCount++;
+                                    }
+                                }
+                            }
+                            JSONObject sets = b.optJSONObject("settings");
+                            if (sets != null) {
+                                Iterator<String> it = sets.keys();
+                                while (it.hasNext()) {
+                                    String sk = it.next();
+                                    String sv = sets.optString(sk, "");
+                                    if (!sv.isEmpty()) {
+                                        db.setSetting(sk, sv);
+                                        if ("google_oauth_client_id".equals(sk)) gClientSynced = true;
+                                    }
+                                }
+                            }
+                            JSONObject otoks = b.optJSONObject("oauth_tokens");
+                            if (otoks != null && otoks.has("google_oauth")) {
+                                JSONObject go = otoks.optJSONObject("google_oauth");
+                                if (go != null && !go.optString("access_token", "").isEmpty()) {
+                                    db.setSecret("oauth_token:google_oauth", go.optString("access_token"));
+                                    if (!go.optString("refresh_token", "").isEmpty()) db.setSecret("oauth_refresh:google_oauth", go.optString("refresh_token"));
+                                    db.ensureCatalogProviderInDb("google_oauth");
+                                    if (!go.optString("email", "").isEmpty()) {
+                                        db.upsertSavedAccount(go.optString("email"), go.optString("name", go.optString("email")), "google", "Google OAuth", go.optString("access_token"), true);
+                                    }
+                                }
+                            }
+                            JSONArray mcps = b.optJSONArray("mcp_servers");
+                            if (mcps != null) {
+                                for (int i = 0; i < mcps.length(); i++) {
+                                    JSONObject m = mcps.getJSONObject(i);
+                                    db.upsertSyncedMcpServer(m.optString("id"), m.optString("name"), m.optString("transport", "http"),
+                                            m.optString("command_or_url"), m.optString("auth_type", "oauth_or_token"),
+                                            m.optString("oauth_url", ""), m.optBoolean("enabled", true));
+                                    mcpCount++;
+                                }
+                            }
+                            JSONObject mtoks = b.optJSONObject("mcp_tokens");
+                            if (mtoks != null) {
+                                Iterator<String> it = mtoks.keys();
+                                while (it.hasNext()) {
+                                    String sid = it.next();
+                                    String tok = mtoks.optString(sid, "");
+                                    if (!tok.isEmpty()) db.setSecret("mcp_token:" + sid, tok);
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            rep.put("ok", true).put("providers_synced", provCount).put("platforms_synced", platCount)
+                    .put("mcp_synced", mcpCount).put("google_client_synced", gClientSynced);
+        } catch (Exception e) {
+            try { rep.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
+        }
+        return rep;
+    }
+
+    private static String readSmallTextFile(File f) throws Exception {
+        byte[] buf = new byte[(int) Math.min(f.length(), 200_000)];
+        try (FileInputStream fis = new FileInputStream(f)) {
+            int n = fis.read(buf);
+            return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
         }
     }
 

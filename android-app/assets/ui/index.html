@@ -739,13 +739,19 @@
         </div>
         <div id="instaRepoMsg" style="font-size:12px;color:var(--cyan);margin-bottom:8px"></div>
         <div style="border-top:1px solid var(--border);padding-top:10px">
-          <div style="font-size:12px;font-weight:700;margin-bottom:6px">Instagram Login Session (Password or Cookie <code>sessionid</code>)</div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">Instagram Login (Username &amp; Password — Auto-Saves Session)</div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             <input id="igUserIn" class="field" style="margin-bottom:6px" placeholder="IG Username" />
             <input id="igPassIn" class="field" style="margin-bottom:6px" type="password" placeholder="IG Password" />
           </div>
-          <input id="igSessIn" class="field" type="password" placeholder="Or paste Browser Instagram sessionid cookie (recommended)" />
-          <button class="btn-ind" style="width:100%" onclick="saveIgAuthUi()">Save &amp; Verify Instagram Session</button>
+          <div id="igOtpWrap" style="display:none;margin-bottom:6px">
+            <input id="igOtpIn" class="field" style="margin:0" placeholder="Enter Instagram 2FA / Email OTP code..." />
+          </div>
+          <button class="btn-ind" style="width:100%" onclick="saveIgAuthUi()">Login Instagram (Username &amp; Password)</button>
+          <details style="margin-top:6px">
+            <summary style="font-size:11px;color:var(--muted);cursor:pointer">Optional advanced session fallback</summary>
+            <input id="igSessIn" class="field" style="margin-top:6px;margin-bottom:0" type="password" placeholder="Optional Browser sessionid cookie" />
+          </details>
           <div id="igAuthStatusMsg" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
         </div>
       </div>
@@ -2690,7 +2696,18 @@ function openDetail(id, title) {
     }
     html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
       <button class="btn-ind" style="flex:1" onclick="startAntigravityUi()">Start Antigravity Engine</button>
-      <button class="btn-ghost" style="flex:1" onclick="startAgyGoogleSignIn(true)">${agy.connected ? "Add Google Account" : "Continue to Google Antigravity"}</button>
+      <button class="btn-ghost" style="flex:1" onclick="startAgyGoogleSignIn(true)">${agy.connected ? "Add Agy Account" : "Continue to Google Antigravity"}</button>
+    </div>
+    <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px">
+      <b>Google OAuth (Chrome Loopback PKCE + YouTube &amp; Workspace)</b>
+      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">Uses Chrome loopback (<code>127.0.0.1:48123</code>) with your Installed Google OAuth Client — never <code>com.example.jarvis</code> mismatch!</div>
+      <input id="gOauthCidIn" class="field" placeholder="Google OAuth Client ID" value="${esc(state.settings.google_oauth_client_id || '')}" />
+      <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (if required by your Google Cloud app)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn-ind" style="flex:1" onclick="startGoogleOAuthFlowUi('youtube')">Sign In Google + YouTube</button>
+        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('basic')">Basic Sign-In</button>
+        <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Device APIs &amp; JSONs</button>
+      </div>
     </div>
     <div id="gSignMsg" style="font-size:12px;color:var(--cyan);margin-top:7px"></div></div>`;
 
@@ -2757,9 +2774,12 @@ function openDetail(id, title) {
     html += `<div class="sub-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <b>${st.providers}+ Providers • ${st.models.toLocaleString()}+ Models Listed</b>
-        <button class="btn-ind" onclick="runProbePruneAll()" id="btnPruneAll">Probe &amp; Remove Dead Models</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Saved APIs</button>
+          <button class="btn-ind" onclick="runProbePruneAll()" id="btnPruneAll">Probe &amp; Remove Dead Models</button>
+        </div>
       </div>
-      <div id="pruneStatus" style="font-size:12px;color:var(--muted);margin-top:6px">Connect any provider API key below — active providers run Auto-Cascade across all models automatically.</div>
+      <div id="pruneStatus" style="font-size:12px;color:var(--muted);margin-top:6px">Connect any provider API key below or tap Sync Saved APIs to auto-load Gemini, Groq, OpenRouter, NVIDIA &amp; Google keys from your device.</div>
     </div>
     <input id="provCatalogSearch" class="field" placeholder="Search 333+ multi-providers or 10,365+ models (groq, gemini, openrouter, nvidia...)" oninput="renderProviderCatalogList(this.value)" />
     <div id="provCatalogList"></div>
@@ -2965,14 +2985,19 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "plugins" || id === "mcp") {
+    const connectedMcpCnt = (state.mcp_servers || []).filter(m => m.signed_in).length;
     html += `<div class="sub-card">
-      <b>Built-in + Cloud OAuth MCP Servers</b>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">GitHub, Vercel, Google Stitch, Search Console, Drive, Figma, Supabase, Linear, Notion, Cloudflare &amp; Slack sab pre-listed hain. Auth hamesha device ke default browser me khulta hai.</div>
+      <b>Jarvis AI + AntiGem MCP Connectors Hub (${state.mcp_servers.length})</b>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">Cloud OAuth (RFC 7591 PKCE), Zero-Auth Open MCPs (Context7, Exa, DeepWiki, Firecrawl) &amp; Built-in Tools (${connectedMcpCnt} signed-in/ready). Auth opens cleanly in Chrome.</div>
       <div style="display:flex;gap:7px;margin-top:10px;flex-wrap:wrap">
+        <button class="btn-ind" onclick="callBridge('syncAntigemMcpAsync');showToast('Syncing AntiGem &amp; Jarvis AI MCPs...')">Sync AntiGem &amp; Device APIs</button>
         <button class="btn-ghost" onclick="renderMcpCards('all')">All (${state.mcp_servers.length})</button>
+        <button class="btn-ghost" onclick="renderMcpCards('open')">Zero-Auth</button>
         <button class="btn-ghost" onclick="renderMcpCards('oauth')">OAuth Cloud</button>
+        <button class="btn-ghost" onclick="renderMcpCards('connected')">Ready (${connectedMcpCnt})</button>
         <button class="btn-ghost" onclick="renderMcpCards('builtin')">Built-in</button>
       </div>
+      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search MCP connectors (notion, github, vercel, google, stripe, exa...)" oninput="renderMcpCards(window._mcpFilterMode||'all')" />
     </div>
     <div id="mcpCardsRoot"></div>
     <div class="sub-card"><b>+ Add Custom MCP Server (HTTP / SSE / Stdio)</b>
@@ -3071,8 +3096,12 @@ function openDetail(id, title) {
 
 /* CRITICAL AUTH RULE: Always open device's default external browser for ALL Sign-In / OAuth */
 function launchExternalAuth(pid, customUrl) {
-  if (!customUrl && (pid === "google_oauth" || pid === "google" || pid === "antigravity")) {
+  if (!customUrl && pid === "antigravity") {
     startAgyGoogleSignIn(true);
+    return;
+  }
+  if (!customUrl && (pid === "google_oauth" || pid === "google" || pid === "youtube" || pid === "google_drive" || pid === "google_search_console" || pid === "stitch")) {
+    startGoogleOAuthFlowUi(pid === "google_oauth" || pid === "youtube" ? "youtube" : "workspace");
     return;
   }
   let url = customUrl || "";
@@ -3084,6 +3113,60 @@ function launchExternalAuth(pid, customUrl) {
   }
   callBridge("openExternalAuthUrl", url, pid);
 }
+
+function startGoogleOAuthFlowUi(scopeMode) {
+  const cidEl = document.getElementById("gOauthCidIn");
+  const secEl = document.getElementById("gOauthCsecIn");
+  const cid = cidEl ? cidEl.value.trim() : (state.settings.google_oauth_client_id || "");
+  if (secEl) callBridge("saveSetting", "google_oauth_client_secret", secEl.value.trim());
+  if (cid) {
+    state.settings.google_oauth_client_id = cid;
+    callBridge("saveSetting", "google_oauth_client_id", cid);
+  }
+  const msgEl = document.getElementById("gSignMsg");
+  if (msgEl) msgEl.textContent = "Opening Google Sign-In in Chrome (Loopback PKCE)...";
+  const raw = callBridge("startGooglePkceExternalAuth", cid, scopeMode || "youtube");
+  try {
+    const r = JSON.parse(raw || "{}");
+    if (msgEl) msgEl.textContent = r.ok ? `Chrome opened (${r.redirect_uri || "127.0.0.1:48123"}) — select your Google account.` : (r.error || "Failed to launch Google Sign-In");
+  } catch (e) {}
+}
+
+function syncDeviceVaultUi() {
+  showToast("Syncing saved Google JSONs, API keys & MCPs from device...");
+  callBridge("syncLocalDeviceVaultAsync");
+}
+
+window.onDeviceVaultSynced = function(rep, silent) {
+  if (rep && rep.ok) {
+    const raw = callBridge("bootstrap");
+    if (raw) {
+      try {
+        const d = JSON.parse(raw);
+        if (d.ok) {
+          state.settings = d.settings || state.settings;
+          state.providers = d.providers || state.providers;
+          state.mcp_servers = d.mcp_servers || state.mcp_servers;
+          state.saved_accounts = d.saved_accounts || state.saved_accounts;
+          state.platforms_summary = d.platforms_summary || state.platforms_summary;
+          renderModelPill();
+          renderSettingsHome();
+        }
+      } catch (e) {}
+    }
+    if (!silent) {
+      const msg = `Synced ${rep.providers_synced || 0} LLM APIs, ${rep.platforms_synced || 0} Platform keys & ${rep.mcp_synced || 0} MCPs!`;
+      showToast(msg);
+      const pv = document.getElementById("view-setting-detail");
+      if (pv && pv.classList.contains("active")) {
+        const t = document.getElementById("settingDetailTitle") ? document.getElementById("settingDetailTitle").textContent : "";
+        if (t.includes("Providers")) renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
+        else if (t.includes("MCP")) renderMcpCards(window._mcpFilterMode || "all");
+        else if (t.includes("Account")) openDetail("account_cli", "Account & CLI");
+      }
+    }
+  }
+};
 
 function renderAgyLimitsCardHtml() {
   const agy = state.agyStatus || {};
@@ -3407,29 +3490,37 @@ function useSlashNow(cmd) {
 }
 
 function renderMcpCards(filterMode) {
+  window._mcpFilterMode = filterMode || "all";
   const root = document.getElementById("mcpCardsRoot");
   if (!root) return;
+  const q = (document.getElementById("mcpSearchIn") ? document.getElementById("mcpSearchIn").value : "").trim().toLowerCase();
   const list = (state.mcp_servers || []).filter(m => {
+    if (q && !(String(m.name||"").toLowerCase().includes(q) || String(m.id||"").toLowerCase().includes(q) || String(m.command_or_url||"").toLowerCase().includes(q))) return false;
     if (filterMode === "oauth") return m.auth_type && m.auth_type !== "none";
+    if (filterMode === "open") return m.transport === "http" && (!m.auth_type || m.auth_type === "none");
+    if (filterMode === "connected") return !!m.signed_in;
     if (filterMode === "builtin") return m.transport === "builtin";
     return true;
   });
   root.innerHTML = list.map(m => {
     const isAuth = m.auth_type && m.auth_type !== "none";
+    const statusText = isAuth
+      ? (m.signed_in ? "Connected / Signed In" : (m.auth_type === "google_oauth" ? "Google OAuth Ready" : "RFC 7591 OAuth / Token"))
+      : (m.transport === "http" ? "Zero-Auth Open MCP" : "Built-in Ready");
     return `<div class="sub-card">
       <div style="display:flex;align-items:center;gap:10px">
         <span class="s-badge" style="background:rgba(99,102,241,0.18)">${ico(m.transport === "builtin" ? "puzzle" : "globe", 18, m.signed_in ? "#22C55E" : "#818CF8")}</span>
         <div style="flex:1;min-width:0">
           <b>${esc(m.name)}</b>
-          <div id="mcpst-${m.id}" style="font-size:11.5px;color:var(--muted)">${m.tools_count || 0} tools • ${isAuth ? (m.signed_in ? "Signed In" : "Sign In / Token Required") : "Built-in Ready"}</div>
+          <div id="mcpst-${m.id}" style="font-size:11.5px;color:${m.signed_in ? '#34D399' : 'var(--muted)'}">${m.tools_count || 0} tools • ${statusText}</div>
         </div>
         <label class="switch"><input type="checkbox" ${m.enabled ? "checked" : ""} onchange="toggleMcpUi('${esc(m.id)}',this.checked)"><span class="slider"></span></label>
       </div>
       ${m.transport !== "builtin" ? `
       <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all">${esc(m.command_or_url || "")}</div>
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
-        ${m.oauth_url ? `<button class="btn-ind" onclick="launchExternalAuth('${esc(m.id)}','${esc(m.oauth_url)}')">Sign In (Default Browser)</button>` : ""}
-        <button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Bearer Token</button>
+        <button class="btn-ind" onclick="connectMcpAuthUi('${esc(m.id)}')">${m.signed_in ? 'Reconnect (Chrome)' : (isAuth ? 'Sign In (Chrome)' : 'Connect &amp; Probe')}</button>
+        ${isAuth ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Bearer Token</button>` : ""}
         <button class="btn-ghost" onclick="probeMcpNow('${esc(m.id)}')">Probe Tools</button>
       </div>
       <div id="mcptok-${m.id}" style="display:none;margin-top:8px">
@@ -3437,8 +3528,29 @@ function renderMcpCards(filterMode) {
         <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">Save Token</button>
       </div>` : ""}
     </div>`;
-  }).join("") || `<div class="sub-card">No MCP servers in category.</div>`;
+  }).join("") || `<div class="sub-card">No MCP servers match filter.</div>`;
 }
+
+function connectMcpAuthUi(sid) {
+  const el = document.getElementById("mcpst-" + sid);
+  if (el) el.textContent = "Discovering OAuth / Connecting...";
+  callBridge("connectMcpAuthAsync", sid);
+}
+
+window.onMcpAuthDone = function(sid, res) {
+  const el = document.getElementById("mcpst-" + sid);
+  if (el && res) {
+    el.textContent = res.message || res.error || (res.ok ? "Connected" : "Auth required");
+  }
+  if (res && res.mode === "token_required") {
+    const tokBox = document.getElementById("mcptok-" + sid);
+    if (tokBox) tokBox.style.display = "block";
+  }
+  const raw = callBridge("bootstrap");
+  if (raw) {
+    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  }
+};
 
 function toggleMcpUi(sid, val) {
   const it = (state.mcp_servers || []).find(x => x.id === sid);
@@ -4250,18 +4362,25 @@ window.onInstaRepoInstalled = function(res) {
 function saveIgAuthUi() {
   const u = (document.getElementById("igUserIn").value || "").trim();
   const p = (document.getElementById("igPassIn").value || "").trim();
-  const s = (document.getElementById("igSessIn").value || "").trim();
+  const s = (document.getElementById("igSessIn") ? document.getElementById("igSessIn").value : "").trim();
+  const vc = (document.getElementById("igOtpIn") ? document.getElementById("igOtpIn").value : "").trim();
   const m = document.getElementById("igAuthStatusMsg");
-  if (m) m.textContent = "Saving & verifying Instagram session...";
-  callBridge("saveInstagramAuthAsync", u, p, s);
+  if (!u && !s) {
+    if (m) m.textContent = "Enter Instagram username & password first.";
+    return;
+  }
+  if (m) m.textContent = "Logging in with Instagram Username & Password...";
+  callBridge("saveInstagramAuthAsync", u, p, s, vc);
 }
 window.onIgAuthSaved = function(res) {
   const m = document.getElementById("igAuthStatusMsg");
+  const otp = document.getElementById("igOtpWrap");
+  if (otp) otp.style.display = (res && res.needs_code) ? "block" : "none";
   if (m) m.textContent = (res && res.message) || (res && res.note) || (res && res.error) || "Updated";
   refreshSocialView();
 };
 function connectYtGoogleUi() {
-  callBridge("startGooglePkceExternalAuth", state.settings.google_oauth_client_id || "");
+  callBridge("startGooglePkceExternalAuth", state.settings.google_oauth_client_id || "", "youtube");
 }
 function readSelectedSocPlatforms() {
   const out = [];

@@ -30,7 +30,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 3;
+    private static final int DB_VERSION = 4;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private final Context appCtx;
@@ -142,6 +142,10 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                     "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
                     "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
+        }
+        if (oldVersion < 4) {
+            db.execSQL("UPDATE settings SET value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' " +
+                    "WHERE key='google_oauth_client_id' AND (value='' OR value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com')");
         }
     }
 
@@ -273,8 +277,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             setDefaultSetting(db, "stem_diagrams_enabled", "1");
             setDefaultSetting(db, "jarvis_voice_enabled", "1");
             setDefaultSetting(db, "checkpoints_enabled", "1");
-            setDefaultSetting(db, "google_oauth_client_id", "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com");
-            db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND value=''");
+            setDefaultSetting(db, "google_oauth_client_id", "113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com");
+            db.execSQL("UPDATE settings SET value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND (value='' OR value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com')");
             setDefaultSetting(db, "github_oauth_client_id", "");
             setDefaultSetting(db, "dead_models", "{}");
             setDefaultSetting(db, "floating_overlay_enabled", "0");
@@ -1240,7 +1244,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         return new JSONArray();
     }
 
-    // --- Built-in + OAuth Auth MCP Servers Registry ---
+    // --- Built-in + Jarvis AI (68+ Open/OAuth/RFC7591) MCP Servers Registry ---
     private void seedMcpServers(SQLiteDatabase db) {
         Object[][] packs = {
                 {"jarvis_mcp", "JarvisOS Core Control", "builtin", "builtin://jarvis_mcp", "none", "", 67},
@@ -1252,17 +1256,51 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"custom_plugin_mcp", "Custom Plugins & Skills", "builtin", "builtin://custom_plugin_mcp", "none", "", 12},
                 {"mini_app_mcp", "Mini-Apps Runtime Host", "builtin", "builtin://mini_app_mcp", "none", "", 19},
                 {"checkpoints_mcp", "Project Checkpoints & Backups", "builtin", "builtin://checkpoints_mcp", "none", "", 4},
+                {"android_automation_mcp", "Android UI Automation & Screen", "builtin", "builtin://android_automation_mcp", "none", "", 12},
+                // Zero-Auth Open HTTP MCPs (Instant Connect - Jarvis AI Parity)
+                {"context7", "Context7 Docs (Zero-Auth)", "http", "https://mcp.context7.com/mcp", "none", "", 4},
+                {"cloudflare_docs", "Cloudflare Docs (Zero-Auth)", "http", "https://docs.mcp.cloudflare.com/mcp", "none", "", 4},
+                {"exa", "Exa AI Search (Zero-Auth)", "http", "https://mcp.exa.ai/mcp", "none", "", 6},
+                {"deepwiki", "DeepWiki GitHub Q&A (Zero-Auth)", "http", "https://mcp.deepwiki.com/mcp", "none", "", 4},
+                {"gitmcp", "GitMCP Repo Docs (Zero-Auth)", "http", "https://gitmcp.io/docs", "none", "", 4},
+                {"firecrawl", "Firecrawl Web Scraper (Zero-Auth)", "http", "https://mcp.firecrawl.dev/mcp", "none", "", 6},
+                // Cloud OAuth 2.1 / RFC 7591 & Token MCPs (Jarvis AI Preset Store)
                 {"github", "GitHub MCP (OAuth / PAT)", "http", "https://api.githubcopilot.com/mcp/", "oauth_or_token", "https://github.com/login/device", 40},
-                {"vercel", "Vercel Deploy MCP (OAuth)", "http", "https://mcp.vercel.com", "oauth_or_token", "https://vercel.com/oauth/authorize", 100},
-                {"stitch", "Google Stitch UI Design MCP (OAuth)", "http", "https://stitch.googleapis.com/mcp", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 18},
-                {"google_search_console", "Google Search Console MCP (OAuth)", "http", "https://searchconsole.googleapis.com/$discovery/rest", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 12},
-                {"google_drive", "Google Drive & YouTube MCP (OAuth)", "http", "https://www.googleapis.com/drive/v3", "oauth_or_token", "https://console.cloud.google.com/apis/credentials", 16},
-                {"figma", "Figma Design MCP (OAuth)", "http", "https://mcp.figma.com/mcp", "oauth_or_token", "https://www.figma.com/oauth", 14},
-                {"supabase", "Supabase DB & Auth MCP (OAuth)", "http", "https://mcp.supabase.com/mcp", "oauth_or_token", "https://api.supabase.com/v1/oauth/authorize", 20},
-                {"linear", "Linear Issues MCP (OAuth)", "http", "https://mcp.linear.app/mcp", "oauth_or_token", "https://linear.app/oauth/authorize", 15},
-                {"notion", "Notion Workspace MCP (OAuth)", "http", "https://mcp.notion.com/mcp", "oauth_or_token", "https://api.notion.com/v1/oauth/authorize", 12},
-                {"cloudflare", "Cloudflare Workers MCP (OAuth)", "http", "https://bindings.mcp.cloudflare.com/mcp", "oauth_or_token", "https://dash.cloudflare.com/oauth2/auth", 22},
-                {"slack", "Slack Workspace MCP (OAuth)", "http", "https://slack.com/api", "oauth_or_token", "https://slack.com/oauth/v2/authorize", 10}
+                {"vercel", "Vercel Deploy MCP (OAuth)", "http", "https://mcp.vercel.com/", "mcp_oauth", "https://mcp.vercel.com/", 100},
+                {"stitch", "Google Stitch UI Design MCP (OAuth)", "http", "https://stitch.googleapis.com/mcp", "google_oauth", "google_oauth", 18},
+                {"google_search_console", "Google Search Console & Analytics (OAuth)", "http", "https://searchconsole.googleapis.com/$discovery/rest", "google_oauth", "google_oauth", 12},
+                {"google_drive", "Google Workspace (Drive / YouTube / Gmail)", "http", "https://www.googleapis.com/drive/v3", "google_oauth", "google_oauth", 16},
+                {"notion", "Notion Workspace MCP (OAuth)", "http", "https://mcp.notion.com/mcp", "mcp_oauth", "https://mcp.notion.com/mcp", 14},
+                {"linear", "Linear Issues MCP (OAuth)", "http", "https://mcp.linear.app/mcp", "mcp_oauth", "https://mcp.linear.app/mcp", 15},
+                {"figma", "Figma Design MCP (OAuth / Token)", "http", "https://mcp.figma.com/mcp", "mcp_oauth", "https://mcp.figma.com/mcp", 14},
+                {"canva", "Canva Design Studio MCP (OAuth)", "http", "https://mcp.canva.com/mcp", "mcp_oauth", "https://mcp.canva.com/mcp", 12},
+                {"huggingface", "HuggingFace Models & Spaces MCP (OAuth)", "http", "https://huggingface.co/mcp", "mcp_oauth", "https://huggingface.co/mcp", 18},
+                {"supabase", "Supabase Postgres & Edge MCP (OAuth)", "http", "https://mcp.supabase.com/mcp", "mcp_oauth", "https://mcp.supabase.com/mcp", 20},
+                {"stripe", "Stripe Payments & Invoices MCP (OAuth)", "http", "https://mcp.stripe.com/", "mcp_oauth", "https://mcp.stripe.com/", 16},
+                {"atlassian", "Atlassian Jira & Confluence MCP (OAuth)", "http", "https://mcp.atlassian.com/v1/mcp", "mcp_oauth", "https://mcp.atlassian.com/v1/mcp", 20},
+                {"sentry", "Sentry Crash Traces MCP (OAuth)", "http", "https://mcp.sentry.dev/mcp", "mcp_oauth", "https://mcp.sentry.dev/mcp", 14},
+                {"paypal", "PayPal Invoices & Orders MCP (OAuth)", "http", "https://mcp.paypal.com/mcp", "mcp_oauth", "https://mcp.paypal.com/mcp", 10},
+                {"cloudflare", "Cloudflare Workers & R2 MCP (OAuth)", "http", "https://bindings.mcp.cloudflare.com/mcp", "mcp_oauth", "https://bindings.mcp.cloudflare.com/mcp", 22},
+                {"neon", "Neon Serverless Postgres MCP (OAuth)", "http", "https://mcp.neon.tech/mcp", "mcp_oauth", "https://mcp.neon.tech/mcp", 14},
+                {"prisma", "Prisma Postgres MCP (OAuth)", "http", "https://mcp.prisma.io/mcp", "mcp_oauth", "https://mcp.prisma.io/mcp", 12},
+                {"netlify", "Netlify Deploy & Env MCP (OAuth)", "http", "https://netlify-mcp.netlify.app/mcp", "mcp_oauth", "https://netlify-mcp.netlify.app/mcp", 14},
+                {"posthog", "PostHog Analytics MCP (OAuth)", "http", "https://mcp.posthog.com/mcp", "mcp_oauth", "https://mcp.posthog.com/mcp", 12},
+                {"grafana", "Grafana Dashboards & Loki MCP (OAuth)", "http", "https://mcp.grafana.com/mcp", "mcp_oauth", "https://mcp.grafana.com/mcp", 16},
+                {"honeycomb", "Honeycomb Tracing & SLOs MCP (OAuth)", "http", "https://mcp.honeycomb.io/mcp", "mcp_oauth", "https://mcp.honeycomb.io/mcp", 10},
+                {"clickup", "ClickUp Tasks & Docs MCP (OAuth)", "http", "https://mcp.clickup.com/mcp", "mcp_oauth", "https://mcp.clickup.com/mcp", 14},
+                {"monday", "Monday.com Boards MCP (OAuth)", "http", "https://mcp.monday.com/mcp", "mcp_oauth", "https://mcp.monday.com/mcp", 12},
+                {"asana", "Asana Projects MCP (OAuth)", "http", "https://mcp.asana.com/sse", "mcp_oauth", "https://mcp.asana.com/sse", 12},
+                {"todoist", "Todoist Tasks MCP (OAuth)", "http", "https://ai.todoist.net/mcp", "mcp_oauth", "https://ai.todoist.net/mcp", 10},
+                {"intercom", "Intercom Conversations MCP (OAuth)", "http", "https://mcp.intercom.com/mcp", "mcp_oauth", "https://mcp.intercom.com/mcp", 10},
+                {"zapier", "Zapier 7,000+ Apps MCP (OAuth)", "http", "https://mcp.zapier.com/api/mcp/mcp", "mcp_oauth", "https://mcp.zapier.com/api/mcp/mcp", 20},
+                {"square", "Square Commerce & Orders MCP (OAuth)", "http", "https://mcp.squareup.com/sse", "mcp_oauth", "https://mcp.squareup.com/sse", 14},
+                {"webflow", "Webflow Sites & CMS MCP (OAuth)", "http", "https://mcp.webflow.com/mcp", "mcp_oauth", "https://mcp.webflow.com/mcp", 14},
+                {"apify", "Apify Actors & Scrapers MCP (OAuth)", "http", "https://mcp.apify.com/", "mcp_oauth", "https://mcp.apify.com/", 16},
+                {"tavily", "Tavily AI Web Research MCP (OAuth)", "http", "https://mcp.tavily.com/mcp/", "oauth_or_token", "https://app.tavily.com/home", 6},
+                {"slack", "Slack Workspace MCP (OAuth)", "http", "https://slack.com/api", "oauth_or_token", "https://slack.com/oauth/v2/authorize", 10},
+                {"hubspot_mcp", "HubSpot CRM MCP (OAuth)", "http", "https://mcp.hubspot.com/anthropic", "mcp_oauth", "https://mcp.hubspot.com/anthropic", 14},
+                {"box", "Box Cloud Files MCP (OAuth)", "http", "https://mcp.box.com/", "mcp_oauth", "https://mcp.box.com/", 10},
+                {"render", "Render Cloud Hosting MCP (OAuth)", "http", "https://mcp.render.com/mcp", "mcp_oauth", "https://mcp.render.com/mcp", 12}
         };
         for (Object[] p : packs) {
             ContentValues cv = new ContentValues();
@@ -1275,9 +1313,28 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             cv.put("enabled", 1);
             cv.put("tools_count", (Integer) p[6]);
             db.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+            String aType = (String) p[4];
+            if ("mcp_oauth".equals(aType) || "google_oauth".equals(aType)) {
+                db.execSQL("UPDATE mcp_servers SET command_or_url=?, auth_type=?, oauth_url=? WHERE id=? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                        new Object[]{p[3], aType, p[5], p[0]});
+            }
         }
         String legacyPlaceholder = "YOUR_" + "CLIENT_ID";
-        db.execSQL("UPDATE mcp_servers SET oauth_url='https://console.cloud.google.com/apis/credentials' WHERE oauth_url LIKE ?", new Object[]{"%" + legacyPlaceholder + "%"});
+        db.execSQL("UPDATE mcp_servers SET oauth_url='google_oauth' WHERE oauth_url LIKE ?", new Object[]{"%" + legacyPlaceholder + "%"});
+    }
+
+    public void upsertSyncedMcpServer(String sid, String name, String transport, String urlOrCmd, String authType, String oauthUrl, boolean enabled) {
+        if (sid == null || sid.trim().isEmpty() || urlOrCmd == null || urlOrCmd.trim().isEmpty()) return;
+        ContentValues cv = new ContentValues();
+        cv.put("id", sid.trim());
+        cv.put("name", (name == null || name.trim().isEmpty()) ? sid.trim() : name.trim());
+        cv.put("transport", (transport == null || transport.trim().isEmpty()) ? "http" : transport.trim());
+        cv.put("command_or_url", urlOrCmd.trim());
+        cv.put("auth_type", (authType == null || authType.trim().isEmpty()) ? "oauth_or_token" : authType.trim());
+        cv.put("oauth_url", oauthUrl == null ? "" : oauthUrl.trim());
+        cv.put("enabled", enabled ? 1 : 0);
+        cv.put("tools_count", 0);
+        getWritableDatabase().insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
     private void seedSlashCommands(SQLiteDatabase db) {

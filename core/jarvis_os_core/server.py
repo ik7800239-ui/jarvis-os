@@ -178,6 +178,10 @@ def create_server(
                 if path == "/api/mcp":
                     self._send_json(200, {"ok": True, "mcp_servers": db_inst.list_mcp_servers()})
                     return
+                if path == "/api/vault/local-sync":
+                    from .brain_sync import collect_local_device_bundle
+                    self._send_json(200, collect_local_device_bundle(db=db_inst, vault=vault_inst))
+                    return
                 if path == "/api/queue":
                     tid = (qs.get("thread_id") or [""])[0]
                     self._send_json(200, {"ok": True, "queue": db_inst.list_queue(tid)})

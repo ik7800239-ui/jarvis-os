@@ -1361,28 +1361,47 @@ def call_http_mcp(
     bearer_token: str = "",
     timeout: int = 25,
 ) -> dict[str, Any]:
-    """Streamable-HTTP / JSON-RPC 2.0 MCP client supporting Bearer/OAuth auth and SSE or JSON responses."""
+    """Streamable-HTTP / JSON-RPC 2.0 MCP client supporting Bearer/OAuth auth, session init & SSE."""
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "JarvisOS-MCP/1.0",
+        "User-Agent": "JarvisOS-MCP/1.1",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
-    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode("utf-8")
-    req = urllib.request.Request(endpoint_url, data=payload, headers=hdrs, method="POST")
-    try:
+
+    def _post(rpc_method: str, rpc_params: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": rpc_method, "params": rpc_params}).encode("utf-8")
+        req = urllib.request.Request(endpoint_url, data=payload, headers=hdrs, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            sid_hdr = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
             raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw.startswith("data:") or "\ndata:" in raw:
                 for line in raw.splitlines():
                     if line.startswith("data:"):
                         chunk = line[5:].strip()
                         if chunk and chunk != "[DONE]":
-                            return json.loads(chunk)
-            return json.loads(raw) if raw else {"ok": True}
+                            return json.loads(chunk), sid_hdr
+            return (json.loads(raw) if raw else {"ok": True}), sid_hdr
+
+    try:
+        out, sid_hdr = _post(method, params or {})
+        return out
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")[:1200]
+        if e.code in (400, 404) and method != "initialize":
+            try:
+                _, sid_hdr = _post("initialize", {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "jarvis-os", "version": "7.9.2"},
+                })
+                if sid_hdr:
+                    hdrs["Mcp-Session-Id"] = sid_hdr
+                    out2, _ = _post(method, params or {})
+                    return out2
+            except Exception:
+                pass
         return {"ok": False, "status": e.code, "error": err_body}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

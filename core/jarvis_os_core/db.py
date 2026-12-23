@@ -245,6 +245,11 @@ class JarvisDatabase:
                     """,
                     (m["id"], m["name"], tr, cmd_u, meta, 1 if m.get("enabled", True) else 0, m.get("tools_count", 0)),
                 )
+                if m.get("auth_type") in ("mcp_oauth", "google_oauth"):
+                    conn.execute(
+                        "UPDATE mcp_servers SET command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                        (cmd_u, meta, m["id"]),
+                    )
             defaults = {
                 "theme_id": "starry_night",
                 "theme_mode": "dark",
