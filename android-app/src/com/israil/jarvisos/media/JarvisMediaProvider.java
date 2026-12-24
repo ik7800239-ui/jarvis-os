@@ -109,6 +109,7 @@ public class JarvisMediaProvider extends ContentProvider {
         if (low.endsWith(".mp3")) return "audio/mpeg";
         if (low.endsWith(".wav")) return "audio/wav";
         if (low.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (low.endsWith(".deb")) return "application/vnd.debian.binary-package";
         if (low.endsWith(".zip")) return "application/zip";
         if (low.endsWith(".pdf")) return "application/pdf";
         if (low.endsWith(".html") || low.endsWith(".htm")) return "text/html";

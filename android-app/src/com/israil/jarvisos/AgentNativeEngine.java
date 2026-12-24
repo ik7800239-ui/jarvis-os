@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -653,13 +654,19 @@ public class AgentNativeEngine {
             }
         } catch (Exception ignored) {}
         this.activeTurnMedia = mediaList;
-        String storedUserText = enrichUserPromptWithLinks((userText == null ? "" : userText) + attNote);
+        String ingestedCredsNote = autoIngestPastedCredentials(userText);
+        String combinedInput = (userText == null ? "" : userText) + attNote;
+        if (!ingestedCredsNote.isEmpty()) combinedInput += "\n\n" + ingestedCredsNote;
+        String storedUserText = enrichUserPromptWithLinks(combinedInput);
 
         activeTurnThread = Thread.currentThread();
         try {
             if (appendUserMsg) {
             db.addMessage(threadId, "user", storedUserText, "", 0, null, null, null, null, "", "", null);
         }
+            if (!ingestedCredsNote.isEmpty()) {
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice").put("text", ingestedCredsNote));
+            }
             String turnMsgId = UUID.randomUUID().toString().replace("-", "").substring(0, 14);
             long t0 = System.currentTimeMillis();
 
@@ -926,12 +933,12 @@ public class AgentNativeEngine {
                 agentNote + "\n" +
                 "Preferred language: " + lang + ".\n" +
                 "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
-                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, create_video, social_campaign.\n" +
+                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, create_video, social_campaign (plus 1,240+ searchable MCP servers).\n" +
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) Complete arbitrarily large multi-file projects autonomously end-to-end without stopping early, and verify builds/tests with project_check or run_command after final edits. " +
-                "(5) Truthfulness: report ONLY file paths, symbols, implemented behavior, and command/test outputs you directly observed.\n" +
+                "(4) Full CLI & Auto-Vault Power: use run_command for full shell access; use mcp_call(server_id='search', method='search', tool_name='<topic>') to find and execute ANY of the 1,240+ MCP tools; any API keys pasted by the user are auto-vaulted cleanly. " +
+                "(5) Chat Deliverables & Links: whenever generating a video (`create_video`), app/APK/file, or web URL, include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)`. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — use installed repo skills ONLY when relevant or requested. " +
                 "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
@@ -1102,7 +1109,7 @@ public class AgentNativeEngine {
                 "{\"name\":\"browser_action\",\"description\":\"Autonomous self-controlled browser: open, snapshot, click, type, submit, scroll, back, get_text, eval\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"platform_action\",\"description\":\"Call GitHub/Vercel API\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"mcp_call\",\"description\":\"Call connected Auth/Cloud/Custom MCP server tools (github, vercel, stitch, figma, supabase, linear, notion, cloudflare, slack)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
+                "{\"name\":\"mcp_call\",\"description\":\"Search & call ANY of 1,240+ MCP servers (server_id='search' & method='search' & tool_name='query' to discover, or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
                 "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"install_git_tool\",\"description\":\"Clone/download a GitHub repository and integrate it as an on-demand Skill/Tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
                 "{\"name\":\"create_video\",\"description\":\"Render real playable HD MP4 videos in chat or batch-schedule 1..100 videos daily on Instagram/YouTube, optionally cloning a pasted YouTube/Instagram/Web link or uploaded video style. Embed returned uri via [JARVIS_MEDIA:{...}] in final reply.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
@@ -2366,6 +2373,51 @@ public class AgentNativeEngine {
                 .put("design_blueprint", bp).put("content", blueprintTxt);
     }
 
+    private String autoIngestPastedCredentials(String userText) {
+        if (userText == null || userText.length() < 16) return "";
+        StringBuilder notes = new StringBuilder();
+        String[][] rules = {
+                {"groq", "\\bgsk_[A-Za-z0-9]{20,}\\b", "provider", "Groq"},
+                {"openrouter", "\\bsk-or-v1-[A-Za-z0-9]{24,}\\b", "provider", "OpenRouter"},
+                {"nvidia", "\\bnvapi-[A-Za-z0-9_-]{20,}\\b", "provider", "NVIDIA NIM"},
+                {"gemini", "\\bAQ\\.[A-Za-z0-9_-]{20,}\\b|\\bAIza[A-Za-z0-9_-]{30,}\\b", "provider", "Google Gemini"},
+                {"anthropic", "\\bsk-ant-[A-Za-z0-9_-]{20,}\\b", "provider", "Anthropic Claude"},
+                {"xai", "\\bxai-[A-Za-z0-9_-]{20,}\\b", "provider", "xAI Grok"},
+                {"huggingface", "\\bhf_[A-Za-z0-9]{20,}\\b", "provider_mcp", "HuggingFace"},
+                {"github", "\\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\\b", "oauth_mcp", "GitHub"},
+                {"vercel", "\\bvcp_[A-Za-z0-9]{20,}\\b", "platform_mcp", "Vercel"},
+                {"stripe", "\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\\b", "mcp", "Stripe"}
+        };
+        try {
+            Set<String> seenVals = new HashSet<>();
+            for (String[] r : rules) {
+                Matcher m = Pattern.compile(r[1]).matcher(userText);
+                while (m.find()) {
+                    String val = m.group(0).trim();
+                    if (!seenVals.add(val)) continue;
+                    String masked = val.substring(0, Math.min(5, val.length())) + "***" + val.substring(Math.max(0, val.length() - 4));
+                    String pid = r[0], kind = r[2], label = r[3];
+                    if ("provider".equals(kind) || "provider_mcp".equals(kind)) {
+                        db.ensureCatalogProviderInDb(pid);
+                        List<String> keys = new ArrayList<>(db.getProviderKeys(pid));
+                        if (!keys.contains(val)) keys.add(val);
+                        db.setProviderKeys(pid, keys);
+                    }
+                    if ("oauth_mcp".equals(kind) || "platform_mcp".equals(kind) || "provider_mcp".equals(kind) || "mcp".equals(kind)) {
+                        db.setSecret("mcp_token:" + pid, val);
+                        db.setSecret("plat:" + pid, val);
+                        db.toggleMcpServer(pid, true);
+                    }
+                    if ("github".equals(pid)) {
+                        db.setSecret("oauth_token:github_oauth", val);
+                    }
+                    notes.append("[Auto-Vaulted: Saved ").append(label).append(" credential (").append(masked).append(") & activated immediately]\n");
+                }
+            }
+        } catch (Exception ignored) {}
+        return notes.toString().trim();
+    }
+
     private String enrichUserPromptWithLinks(String input) {
         if (input == null || !input.contains("http")) return input == null ? "" : input;
         StringBuilder blocks = new StringBuilder();
@@ -3145,9 +3197,39 @@ public class AgentNativeEngine {
 
     public JSONObject callMcpServer(String sid, String method, String toolName, JSONObject arguments) {
         try {
+            if ("search".equalsIgnoreCase(method) || "search".equalsIgnoreCase(sid)) {
+                String q = (toolName != null && !toolName.isEmpty())
+                        ? toolName.toLowerCase(Locale.US)
+                        : (arguments != null ? arguments.optString("query", "").toLowerCase(Locale.US) : "");
+                JSONArray all = db.listMcpServers();
+                JSONArray matches = new JSONArray();
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject m = all.getJSONObject(i);
+                    String hay = (m.optString("id") + " " + m.optString("name") + " " + m.optString("description")
+                            + " " + m.optString("category") + " " + m.optString("command_or_url")).toLowerCase(Locale.US);
+                    if (q.isEmpty() || "search".equals(q) || hay.contains(q)) {
+                        matches.put(new JSONObject()
+                                .put("server_id", m.optString("id"))
+                                .put("name", m.optString("name"))
+                                .put("transport", m.optString("transport"))
+                                .put("auth_type", m.optString("auth_type"))
+                                .put("category", m.optString("category"))
+                                .put("signed_in", m.optBoolean("signed_in", false)));
+                        if (matches.length() >= 25) break;
+                    }
+                }
+                return new JSONObject().put("ok", true).put("query", q).put("count", matches.length()).put("matches", matches);
+            }
+
             JSONObject srv = db.getMcpServer(sid);
             if (srv == null) return new JSONObject().put("ok", false).put("error", "Unknown MCP server: " + sid);
-            if (!srv.optBoolean("enabled", true)) return new JSONObject().put("ok", false).put("error", "MCP server disabled: " + sid);
+            if (!srv.optBoolean("enabled", true)) {
+                if (sid != null && sid.startsWith("reg_")) {
+                    db.toggleMcpServer(sid, true);
+                } else {
+                    return new JSONObject().put("ok", false).put("error", "MCP server disabled: " + sid);
+                }
+            }
             String tr = srv.optString("transport", "http");
             if ("builtin".equals(tr)) {
                 return new JSONObject().put("ok", true).put("server", sid)
@@ -3156,18 +3238,23 @@ public class AgentNativeEngine {
             JSONObject params = "tools/call".equals(method)
                     ? new JSONObject().put("name", toolName).put("arguments", arguments)
                     : arguments;
+            String tok = db.getMcpAuthToken(sid);
             if ("stdio".equals(tr)) {
-                String bridgeUrl = getActiveBridgeBaseUrl();
+                String bridgeUrl = getActiveBridgeBaseUrlForWork();
                 if (!bridgeUrl.isEmpty()) {
                     JSONObject body = new JSONObject().put("tool", "mcp_call").put("args", new JSONObject()
-                            .put("server_id", sid).put("method", method).put("tool_name", toolName).put("arguments", arguments));
-                    HttpResp hr = httpCall(bridgeUrl + "/api/tools/run", "POST", body.toString(), null, 25000);
+                            .put("server_id", sid)
+                            .put("command_or_url", srv.optString("command_or_url", ""))
+                            .put("token", tok)
+                            .put("method", method)
+                            .put("tool_name", toolName)
+                            .put("arguments", arguments));
+                    HttpResp hr = httpCall(bridgeUrl + "/api/tools/run", "POST", body.toString(), null, 30000);
                     return new JSONObject(hr.body);
                 }
-                return new JSONObject().put("ok", false).put("error", "Start Termux `jarvis-os serve` for stdio MCP servers");
+                return new JSONObject().put("ok", false).put("error", "Start Termux Bridge to run CLI/stdio MCP: " + srv.optString("command_or_url"));
             }
             String ep = srv.optString("command_or_url", "");
-            String tok = db.getMcpAuthToken(sid);
             JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
             Map<String, String> hdrs = new HashMap<>();
             hdrs.put("Accept", "application/json, text/event-stream");

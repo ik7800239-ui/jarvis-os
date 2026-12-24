@@ -462,3 +462,18 @@ def get_catalog_stats() -> dict[str, int]:
         "providers": len(catalog),
         "models": sum(len(p.get("models") or p.get("fallback_models") or []) for p in catalog),
     }
+
+
+@functools.lru_cache(maxsize=1)
+def load_full_mcp_catalog() -> list[dict[str, Any]]:
+    """Load the compressed 1,200+ official MCP server catalog with curated packs first."""
+    cat_path = Path(__file__).with_name("mcp_catalog.json.gz")
+    if cat_path.is_file():
+        try:
+            with gzip.open(cat_path, "rt", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list) and data:
+                return data
+        except Exception:
+            pass
+    return BUILTIN_MCP_PACKS

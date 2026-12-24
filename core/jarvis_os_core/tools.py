@@ -510,7 +510,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "mcp_call",
-        "description": "Call any connected Auth/HTTP/Stdio MCP server tool (github, vercel, stitch, figma, supabase, linear, notion, cloudflare, custom).",
+        "description": "Search & call ANY of 1,200+ MCP servers (use server_id='search' & method='search' & tool_name='query' to discover MCPs, or tools/list & tools/call across HTTP/OAuth/Stdio MCPs).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1378,27 +1378,48 @@ class ToolExecutor:
                     return {"ok": True, "schedule_id": sid}
 
             if name == "mcp_call":
-                sid = args["server_id"]
+                sid = str(args.get("server_id") or "")
+                method = args.get("method") or "tools/call"
+                if method == "search" or sid == "search":
+                    q = str(args.get("tool_name") or (args.get("arguments") or {}).get("query") or sid).lower().strip()
+                    matches = []
+                    for m in self.db.list_mcp_servers():
+                        hay = f"{m.get('id','')} {m.get('name','')} {m.get('description','')} {m.get('category','')} {m.get('command_or_url','')}".lower()
+                        if not q or q == "search" or q in hay:
+                            matches.append({
+                                "server_id": m["id"],
+                                "name": m["name"],
+                                "transport": m["transport"],
+                                "auth_type": m.get("auth_type", "none"),
+                                "category": m.get("category", "ai"),
+                                "enabled": bool(m.get("enabled")),
+                            })
+                            if len(matches) >= 25:
+                                break
+                    return {"ok": True, "query": q, "count": len(matches), "matches": matches}
+
                 mcps = {m["id"]: m for m in self.db.list_mcp_servers()}
                 srv = mcps.get(sid)
                 if not srv:
                     return {"ok": False, "error": f"Unknown MCP server: {sid}"}
                 if not srv.get("enabled"):
-                    return {"ok": False, "error": f"MCP server {sid} is disabled"}
-                method = args.get("method") or "tools/call"
+                    if sid.startswith("reg_"):
+                        self.db.toggle_mcp_server(sid, True)
+                    else:
+                        return {"ok": False, "error": f"MCP server {sid} is disabled"}
                 params: dict[str, Any] = {}
                 if method == "tools/call":
                     params = {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
                 elif args.get("arguments"):
                     params = args["arguments"]
-                if srv.get("transport") == "stdio":
-                    return call_stdio_mcp(srv["command_or_url"], method, params)
                 tok = (
                     self.vault.get_platform_secret(f"mcp:{sid}").get("token")
                     or self.vault.get_oauth_token(sid)
                     or self.vault.get_platform_secret(sid).get("token")
                     or ""
                 )
+                if srv.get("transport") == "stdio":
+                    return call_stdio_mcp(srv["command_or_url"], method, params, token=tok)
                 return call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
 
             return {"ok": False, "error": f"Unknown tool: {name}"}
@@ -1459,8 +1480,12 @@ def call_http_mcp(
         return {"ok": False, "error": str(exc)}
 
 
-def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Minimal JSON-RPC 2.0 MCP client probe for external stdio MCP servers."""
+def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None = None, token: str = "") -> dict[str, Any]:
+    """Minimal JSON-RPC 2.0 MCP client with initialize handshake for external stdio MCP servers."""
+    env = os.environ.copy()
+    if token:
+        env["MCP_TOKEN"] = token
+        env["API_KEY"] = token
     proc = subprocess.Popen(
         command_line,
         shell=True,
@@ -1468,9 +1493,17 @@ def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
     try:
         assert proc.stdin is not None and proc.stdout is not None
+        if method != "initialize":
+            init_req = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.4"}}}) + "\n"
+            proc.stdin.write(init_req)
+            proc.stdin.flush()
+            proc.stdout.readline()
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            proc.stdin.flush()
         req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}) + "\n"
         proc.stdin.write(req)
         proc.stdin.flush()

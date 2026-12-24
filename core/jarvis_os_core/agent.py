@@ -109,8 +109,11 @@ class JarvisAgent:
             f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
             f"{agent_rules}\n"
             f"Preferred reply language: {reply_lang}.\n"
-            f"You have working tools (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, create_video, social_campaign).\n"
+            f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, create_video, social_campaign) across 1,240+ MCP servers.\n"
+            f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 1,240+ built-in/HTTP/stdio MCP servers.\n"
             f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
+            f"When the user pastes API keys or tokens in chat, they are automatically saved in the local Vault & ready to use immediately. "
+            f"When giving apps, APKs, videos, or files in chat, ALWAYS include clickable `[Name](/abs/path_or_https_url)` links or `[JARVIS_MEDIA:{...}]` JSON blocks.\n"
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
@@ -118,6 +121,39 @@ class JarvisAgent:
             f"{anchor_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
         )
+
+    def _auto_ingest_pasted_credentials(self, user_text: str) -> str:
+        """Detect API keys or platform tokens pasted directly in chat, save to Vault cleanly, and return a redacted summary note."""
+        if not user_text or len(user_text) < 16:
+            return ""
+        notes: list[str] = []
+        rules = [
+            ("groq", r"\bgsk_[A-Za-z0-9]{20,}\b", "provider", "Groq"),
+            ("openrouter", r"\bsk-or-v1-[A-Za-z0-9]{24,}\b", "provider", "OpenRouter"),
+            ("nvidia", r"\bnvapi-[A-Za-z0-9_-]{20,}\b", "provider", "NVIDIA NIM"),
+            ("gemini", r"\bAQ\.[A-Za-z0-9_-]{20,}\b|\bAIza[A-Za-z0-9_-]{30,}\b", "provider", "Google Gemini"),
+            ("anthropic", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", "provider", "Anthropic Claude"),
+            ("xai", r"\bxai-[A-Za-z0-9_-]{20,}\b", "provider", "xAI Grok"),
+            ("huggingface", r"\bhf_[A-Za-z0-9]{20,}\b", "provider_mcp", "HuggingFace"),
+            ("github", r"\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b", "oauth_mcp", "GitHub"),
+            ("vercel", r"\bvcp_[A-Za-z0-9]{20,}\b", "platform_mcp", "Vercel"),
+            ("stripe", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", "mcp", "Stripe"),
+        ]
+        for pid, pat, kind, label in rules:
+            for val in dict.fromkeys(re.findall(pat, user_text)):
+                masked = val[:5] + "***" + val[-4:]
+                if kind in ("provider", "provider_mcp"):
+                    self.vault.add_provider_key(pid, val)
+                    self.db.ensure_catalog_provider_in_db(pid) if hasattr(self.db, "ensure_catalog_provider_in_db") else None
+                if kind in ("oauth_mcp", "platform_mcp", "provider_mcp", "mcp"):
+                    self.vault.set_platform_secret(f"mcp:{pid}", {"token": val})
+                    self.vault.set_platform_secret(pid, {"token": val})
+                    self.db.toggle_mcp_server(pid, True)
+                if pid == "github":
+                    self.vault.set_oauth_token("github_oauth", {"access_token": val})
+                    self.vault.set_oauth_token("github", {"access_token": val})
+                notes.append(f"[Auto-Vaulted: Saved {label} credential ({masked}) into Vault & activated immediately]")
+        return "\n".join(notes)
 
     def _enrich_turn_references(self, user_text: str) -> str:
         """Auto-inspect pasted URLs (YouTube/websites) or small local files so the agent understands them immediately."""
@@ -182,7 +218,10 @@ class JarvisAgent:
             self.db.switch_thread_model(thread_id, provider_override, model_override)
             thread = self.db.get_thread(thread_id)  # type: ignore[assignment]
 
+        ingested_note = self._auto_ingest_pasted_credentials(user_text)
         enriched_text = self._enrich_turn_references(user_text)
+        if ingested_note:
+            enriched_text = f"{enriched_text}\n\n{ingested_note}"
         self.db.add_message(thread_id, "user", enriched_text)
         self._extract_auto_memories(user_text)
         turn_msg_id = uuid.uuid4().hex[:16]

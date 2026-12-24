@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import BUILTIN_MCP_PACKS, BUILTIN_PROVIDERS, DB_PATH, load_full_provider_catalog
+from .config import BUILTIN_MCP_PACKS, BUILTIN_PROVIDERS, DB_PATH, load_full_mcp_catalog, load_full_provider_catalog
 
 
 class JarvisDatabase:
@@ -231,20 +231,36 @@ class JarvisDatabase:
                 """,
                 prov_rows,
             )
+            mcp_rows = []
+            for m in load_full_mcp_catalog():
+                tr = m.get("transport", "builtin")
+                cmd_u = m.get("command_or_url") or f"builtin://{m['id']}"
+                meta = json.dumps({
+                    "auth_type": m.get("auth_type", "none"),
+                    "oauth_url": m.get("oauth_url", ""),
+                    "category": m.get("category", "ai"),
+                    "description": m.get("description", m.get("name", "")),
+                    "icon_url": m.get("icon_url", ""),
+                    "curated": bool(m.get("curated", False)),
+                })
+                mcp_rows.append((m["id"], m["name"], tr, cmd_u, meta, 1 if m.get("enabled", True) else 0, int(m.get("tools_count", 0))))
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                mcp_rows,
+            )
             for m in BUILTIN_MCP_PACKS:
                 tr = m.get("transport", "builtin")
                 cmd_u = m.get("command_or_url") or f"builtin://{m['id']}"
                 meta = json.dumps({
                     "auth_type": m.get("auth_type", "none"),
                     "oauth_url": m.get("oauth_url", ""),
+                    "category": "builtin" if tr == "builtin" else "curated",
+                    "description": m["name"],
+                    "curated": True,
                 })
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (m["id"], m["name"], tr, cmd_u, meta, 1 if m.get("enabled", True) else 0, m.get("tools_count", 0)),
-                )
                 if m.get("auth_type") in ("mcp_oauth", "google_oauth"):
                     conn.execute(
                         "UPDATE mcp_servers SET command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
@@ -889,7 +905,7 @@ class JarvisDatabase:
 
     def list_mcp_servers(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY transport ASC, id ASC").fetchall()
+            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY enabled DESC, transport ASC, id ASC").fetchall()
         out = []
         for r in rows:
             d = dict(r)
@@ -899,6 +915,10 @@ class JarvisDatabase:
                 env = {}
             d["auth_type"] = env.get("auth_type", "oauth_or_token" if d.get("transport") == "http" else "none")
             d["oauth_url"] = env.get("oauth_url", "")
+            d["category"] = env.get("category", "builtin" if d.get("transport") == "builtin" else "ai")
+            d["description"] = env.get("description", d.get("name", ""))
+            d["icon_url"] = env.get("icon_url", "")
+            d["curated"] = bool(env.get("curated", False))
             out.append(d)
         return out
 

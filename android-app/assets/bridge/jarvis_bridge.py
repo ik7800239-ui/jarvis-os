@@ -511,6 +511,52 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             rec["proc"].stdin.flush()
             return {"ok": True}
 
+    if tool == "mcp_call":
+        sid = str(args.get("server_id") or "")
+        cmd_u = str(args.get("command_or_url") or "")
+        method = str(args.get("method") or "tools/call")
+        tok = str(args.get("token") or "")
+        tool_name = str(args.get("tool_name") or "")
+        m_args = args.get("arguments") or {}
+        if not cmd_u:
+            b = collect_local_device_bundle_standalone()
+            for m in (b.get("mcp_servers") or []):
+                if m.get("id") == sid:
+                    cmd_u = str(m.get("command_or_url") or "")
+                    break
+            if not tok:
+                tok = str((b.get("mcp_tokens") or {}).get(sid) or "")
+        if not cmd_u:
+            return {"ok": False, "error": f"Unknown stdio command for MCP: {sid}"}
+        params = {"name": tool_name, "arguments": m_args} if method == "tools/call" else m_args
+        env = os.environ.copy()
+        if tok:
+            env["MCP_TOKEN"] = tok
+            env["API_KEY"] = tok
+            env["GITHUB_PERSONAL_ACCESS_TOKEN"] = tok
+        _power_acquire(f"mcp:{sid}")
+        proc = subprocess.Popen(cmd_u, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            if method != "initialize":
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.4"}}}) + "\n")
+                proc.stdin.flush()
+                proc.stdout.readline()
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+                proc.stdin.flush()
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            return json.loads(line) if line.strip() else {"ok": False, "error": "No JSON-RPC response from stdio MCP"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            _power_release(f"mcp:{sid}")
+
     return {"ok": False, "error": f"Unsupported bridge tool: {tool}"}
 
 

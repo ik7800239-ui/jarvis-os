@@ -976,6 +976,39 @@ class JarvisCoreTests(unittest.TestCase):
             self.assertTrue(Path(res["video_path"]).is_file())
             self.assertGreater(Path(res["video_path"]).stat().st_size, 1500)
 
+    def test_1000_plus_mcp_catalog_search_and_chat_key_ingest(self) -> None:
+        from jarvis_os_core.config import load_full_mcp_catalog
+        cat = load_full_mcp_catalog()
+        self.assertGreaterEqual(len(cat), 1000)
+
+        mcps = self.db.list_mcp_servers()
+        self.assertGreaterEqual(len(mcps), 1000)
+
+        srch = self.agent.tools.execute(
+            "mcp_call",
+            {"server_id": "search", "method": "search", "tool_name": "github"},
+            "t0",
+            "m0",
+            [],
+        )
+        self.assertTrue(srch.get("ok"))
+        self.assertGreater(srch.get("count", 0), 0)
+        self.assertTrue(any(m["server_id"] == "github" for m in srch["matches"]))
+
+        fake_groq = "gsk_" + ("A1b2C3d4E5" * 3)
+        fake_gh = "ghp_" + ("X9y8Z7w6Q5" * 3)
+        fake_vc = "vcp_" + ("M4n5B6v7C8" * 3)
+        note = self.agent._auto_ingest_pasted_credentials(
+            f"Use this Groq {fake_groq}, GitHub {fake_gh}, and Vercel {fake_vc}"
+        )
+        self.assertIn("Groq credential", note)
+        self.assertIn("GitHub credential", note)
+        self.assertIn("Vercel credential", note)
+        self.assertNotIn(fake_groq, note)
+        self.assertIn(fake_groq, self.vault.get_provider_keys("groq"))
+        self.assertEqual(self.vault.get_platform_secret("mcp:github").get("token"), fake_gh)
+        self.assertEqual(self.vault.get_platform_secret("mcp:vercel").get("token"), fake_vc)
+
 
 if __name__ == "__main__":
     unittest.main()

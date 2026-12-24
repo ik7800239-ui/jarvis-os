@@ -218,7 +218,20 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         engine = rHost.engine;
         ptyManager = rHost.ptyManager;
         uiWeb.addJavascriptInterface(new JsBridge(), "JarvisBridge");
-        uiWeb.setWebViewClient(new WebViewClient());
+        uiWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                Uri u = request != null ? request.getUrl() : null;
+                if (u != null) {
+                    String us = u.toString();
+                    if (us.startsWith("http://") || us.startsWith("https://")) {
+                        launchExternalBrowserUrl(us);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
         uiWeb.setWebChromeClient(new WebChromeClient());
 
         rootFrame.addView(uiWeb, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -787,6 +800,19 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
     }
 
+    private void launchExternalBrowserUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return;
+        mainHandler.post(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception e) {
+                Toast.makeText(MainActivity.this, "No external browser found", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     @Override
     public String runBrowserAction(String op, String url, String ref, String text, String script) {
         AtomicReference<String> out = new AtomicReference<>("{\"ok\":false}");
@@ -1142,16 +1168,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void openInExternalBrowser(String url) {
-            if (url == null || url.trim().isEmpty()) return;
-            mainHandler.post(() -> {
-                try {
-                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()));
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
-                } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, "No external browser found", Toast.LENGTH_SHORT).show();
-                }
-            });
+            launchExternalBrowserUrl(url);
         }
 
         @JavascriptInterface
@@ -2588,9 +2605,14 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         @JavascriptInterface
         public void openMediaOrFile(String pathOrUri) {
             if (pathOrUri == null || pathOrUri.trim().isEmpty()) return;
+            String s0 = pathOrUri.trim();
+            if (s0.startsWith("http://") || s0.startsWith("https://")) {
+                openInExternalBrowser(s0);
+                return;
+            }
             mainHandler.post(() -> {
                 try {
-                    String s = pathOrUri.trim();
+                    String s = s0;
                     Uri uri = s.startsWith("content://") ? Uri.parse(s)
                             : com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(s);
                     String mime = getContentResolver().getType(uri);

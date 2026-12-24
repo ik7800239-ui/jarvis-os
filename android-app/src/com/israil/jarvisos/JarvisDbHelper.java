@@ -30,9 +30,11 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 5;
+    private static final int DB_VERSION = 6;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
+    private static JSONArray cachedMcpCatalog = null;
+    private static Map<String, JSONObject> cachedMcpMetaById = null;
     private final Context appCtx;
 
     public JarvisDbHelper(Context ctx) {
@@ -151,6 +153,9 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' " +
                     "WHERE key='google_oauth_client_id' AND value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' " +
                     "AND COALESCE((SELECT value FROM settings WHERE key='google_oauth_client_secret'), '')=''");
+        }
+        if (oldVersion < 6) {
+            seedMcpServers(db);
         }
     }
 
@@ -1252,7 +1257,60 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     // --- Built-in + Jarvis AI (68+ Open/OAuth/RFC7591) MCP Servers Registry ---
+    private synchronized JSONArray loadMcpCatalogFromAssets() {
+        if (cachedMcpCatalog != null) return cachedMcpCatalog;
+        JSONArray loaded = new JSONArray();
+        Map<String, JSONObject> byId = new HashMap<>();
+        try (GZIPInputStream gzis = new GZIPInputStream(appCtx.getAssets().open("mcp_catalog.json.gz"));
+             BufferedReader br = new BufferedReader(new InputStreamReader(gzis, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String ln;
+            while ((ln = br.readLine()) != null) sb.append(ln);
+            loaded = new JSONArray(sb.toString());
+            for (int i = 0; i < loaded.length(); i++) {
+                JSONObject o = loaded.optJSONObject(i);
+                if (o != null && !o.optString("id").isEmpty()) {
+                    byId.put(o.optString("id"), o);
+                }
+            }
+        } catch (Exception ignored) {}
+        cachedMcpCatalog = loaded;
+        cachedMcpMetaById = byId;
+        return cachedMcpCatalog;
+    }
+
     private void seedMcpServers(SQLiteDatabase db) {
+        JSONArray mcpCat = loadMcpCatalogFromAssets();
+        if (mcpCat.length() > 0) {
+            db.beginTransaction();
+            try {
+                for (int i = 0; i < mcpCat.length(); i++) {
+                    JSONObject m = mcpCat.optJSONObject(i);
+                    if (m == null) continue;
+                    ContentValues cv = new ContentValues();
+                    cv.put("id", m.optString("id"));
+                    cv.put("name", m.optString("name", m.optString("id")));
+                    cv.put("transport", m.optString("transport", "http"));
+                    cv.put("command_or_url", m.optString("command_or_url", ""));
+                    cv.put("auth_type", m.optString("auth_type", "none"));
+                    cv.put("oauth_url", m.optString("oauth_url", ""));
+                    cv.put("enabled", m.optBoolean("enabled", false) ? 1 : 0);
+                    cv.put("tools_count", m.optInt("tools_count", 0));
+                    db.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+                    String aType = m.optString("auth_type", "none");
+                    if (m.optBoolean("curated", false) && ("mcp_oauth".equals(aType) || "google_oauth".equals(aType))) {
+                        db.execSQL("UPDATE mcp_servers SET command_or_url=?, auth_type=?, oauth_url=? WHERE id=? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                                new Object[]{m.optString("command_or_url"), aType, m.optString("oauth_url"), m.optString("id")});
+                    }
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            String legacyPlaceholder = "YOUR_" + "CLIENT_ID";
+            db.execSQL("UPDATE mcp_servers SET oauth_url='google_oauth' WHERE oauth_url LIKE ?", new Object[]{"%" + legacyPlaceholder + "%"});
+            return;
+        }
         Object[][] packs = {
                 {"jarvis_mcp", "JarvisOS Core Control", "builtin", "builtin://jarvis_mcp", "none", "", 67},
                 {"browser_mcp", "Autonomous Browser Controller", "builtin", "builtin://browser_mcp", "none", "", 18},
@@ -1530,14 +1588,27 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONArray listMcpServers() throws JSONException {
+        loadMcpCatalogFromAssets();
         JSONArray arr = new JSONArray();
-        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM mcp_servers ORDER BY transport ASC, id ASC", null)) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM mcp_servers ORDER BY enabled DESC, transport ASC, id ASC", null)) {
             while (c.moveToNext()) {
                 JSONObject o = cursorRowToJson(c);
                 String sid = o.optString("id");
                 String tok = getMcpAuthToken(sid);
                 o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
                 o.put("signed_in", "none".equals(o.optString("auth_type")) || !tok.isEmpty());
+                JSONObject meta = cachedMcpMetaById != null ? cachedMcpMetaById.get(sid) : null;
+                if (meta != null) {
+                    o.put("category", meta.optString("category", "ai"));
+                    o.put("description", meta.optString("description", o.optString("name")));
+                    o.put("icon_url", meta.optString("icon_url", ""));
+                    o.put("curated", meta.optBoolean("curated", false));
+                } else {
+                    o.put("category", "builtin".equals(o.optString("transport")) ? "builtin" : "custom");
+                    o.put("description", o.optString("name"));
+                    o.put("icon_url", "");
+                    o.put("curated", true);
+                }
                 arr.put(o);
             }
         }
