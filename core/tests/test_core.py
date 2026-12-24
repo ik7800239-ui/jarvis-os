@@ -998,16 +998,34 @@ class JarvisCoreTests(unittest.TestCase):
         fake_groq = "gsk_" + ("A1b2C3d4E5" * 3)
         fake_gh = "ghp_" + ("X9y8Z7w6Q5" * 3)
         fake_vc = "vcp_" + ("M4n5B6v7C8" * 3)
+        fake_el = "sk_" + ("Z9x8C7v6B5" * 4)
         note = self.agent._auto_ingest_pasted_credentials(
-            f"Use this Groq {fake_groq}, GitHub {fake_gh}, and Vercel {fake_vc}"
+            f"Use this Groq {fake_groq}, GitHub {fake_gh}, Vercel {fake_vc}, ElevenLabs {fake_el}"
         )
         self.assertIn("Groq credential", note)
         self.assertIn("GitHub credential", note)
         self.assertIn("Vercel credential", note)
+        self.assertIn("ElevenLabs credential", note)
         self.assertNotIn(fake_groq, note)
+        self.assertNotIn(fake_el, note)
         self.assertIn(fake_groq, self.vault.get_provider_keys("groq"))
         self.assertEqual(self.vault.get_platform_secret("mcp:github").get("token"), fake_gh)
         self.assertEqual(self.vault.get_platform_secret("mcp:vercel").get("token"), fake_vc)
+        self.assertEqual(self.vault.get_platform_secret("mcp:elevenlabs").get("token"), fake_el)
+
+    def test_neural_voice_tts_v2_and_zero_key_pollinations(self) -> None:
+        from jarvis_os_core.voice_tts import ELEVENLABS_VOICES, generate_sec_ms_gec_v2
+        self.assertEqual(
+            generate_sec_ms_gec_v2(1700000000.0),
+            "2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2",
+        )
+        self.assertIn("K24eC7JpUgk8zMtQYrpV", ELEVENLABS_VOICES)
+        self.assertIn("7b9mYhmnp0y2qSH1FnBL", ELEVENLABS_VOICES)
+        self.assertIn("nwuvEDGFwpyogO4zlBHp", ELEVENLABS_VOICES)
+        pol = self.db.get_provider("pollinations")
+        self.assertIsNotNone(pol)
+        self.assertEqual(pol["auth_type"], "none")
+        self.assertTrue(self.agent.router._is_connected(pol))
 
 
 if __name__ == "__main__":

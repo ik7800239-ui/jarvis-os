@@ -259,7 +259,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
-                tts.setLanguage(new Locale("en", "IN"));
+                com.israil.jarvisos.media.VoiceSynthEngine.selectBestNaturalTtsVoice(tts, new Locale("hi", "IN"));
+                tts.setSpeechRate(1.04f);
             }
         });
 
@@ -284,6 +285,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         } catch (Exception ignored) {}
         uiWeb.loadUrl("file:///android_asset/ui/index.html");
         handleAuthIntent(getIntent());
+        handleSharedChatIntent(getIntent());
         handleCoderTaskIntent(getIntent());
         handleCompanionSyncIntent(getIntent());
         new Thread(() -> {
@@ -304,7 +306,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -340,6 +342,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         super.onNewIntent(intent);
         setIntent(intent);
         handleAuthIntent(intent);
+        handleSharedChatIntent(intent);
         handleCoderTaskIntent(intent);
         handleCompanionSyncIntent(intent);
     }
@@ -691,6 +694,77 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
     }
 
+    private void handleSharedChatIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data == null && Intent.ACTION_SEND.equals(intent.getAction())) {
+            try {
+                Object extraStream = intent.getExtras() != null ? intent.getExtras().get(Intent.EXTRA_STREAM) : null;
+                if (extraStream instanceof Uri) data = (Uri) extraStream;
+            } catch (Exception ignored) {}
+        }
+        if (data == null) return;
+        final Uri uri = data;
+        final String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+        final String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
+
+        boolean isDeepChat = "jarvisos".equals(scheme) && "chat".equals(host);
+        boolean isJsonFile = "content".equals(scheme) || "file".equals(scheme);
+        if (!isDeepChat && !isJsonFile) return;
+
+        new Thread(() -> {
+            try {
+                String rawJson = null;
+                if (isDeepChat) {
+                    String encoded = uri.getQueryParameter("d");
+                    if (encoded != null && !encoded.isEmpty()) {
+                        byte[] decoded;
+                        try {
+                            decoded = Base64.decode(encoded, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                        } catch (IllegalArgumentException e) {
+                            decoded = Base64.decode(encoded, Base64.DEFAULT);
+                        }
+                        rawJson = new String(decoded, StandardCharsets.UTF_8);
+                    }
+                } else {
+                    String type = getContentResolver().getType(uri);
+                    String tail = uri.toString().toLowerCase(Locale.US);
+                    if ((type == null || !type.contains("json")) && !tail.contains(".json") && !tail.contains("jarvischat")) {
+                        return;
+                    }
+                    try (InputStream is = getContentResolver().openInputStream(uri)) {
+                        if (is == null) return;
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int r, tot = 0;
+                        while ((r = is.read(buf)) != -1) {
+                            tot += r;
+                            if (tot > 2_500_000) return;
+                            bos.write(buf, 0, r);
+                        }
+                        rawJson = bos.toString(StandardCharsets.UTF_8.name());
+                    }
+                }
+                if (rawJson == null || !rawJson.trim().startsWith("{")) return;
+                JSONObject pkg = new JSONObject(rawJson);
+                if (!pkg.has("thread") || !pkg.has("messages")) return;
+                pkg.put("ok", true);
+                JSONObject res = db.upsertImportedThreadAndMessages(pkg);
+                if (res.optBoolean("ok", false)) {
+                    final String tid = res.optString("thread_id", "");
+                    final String title = res.optString("title", "Shared Chat");
+                    mainHandler.postDelayed(() -> {
+                        Toast.makeText(MainActivity.this, "Opened shared chat: " + title, Toast.LENGTH_SHORT).show();
+                        if (uiWeb != null) {
+                            uiWeb.evaluateJavascript(
+                                    "window.onSharedChatOpened && window.onSharedChatOpened(" + JSONObject.quote(tid) + "," + JSONObject.quote(title) + ");", null);
+                        }
+                    }, 450);
+                }
+            } catch (Exception ignored) {}
+        }, "jarvis-share-import").start();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -713,7 +787,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -1796,7 +1870,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -1852,7 +1926,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -2251,9 +2325,27 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void speakText(String text) {
-            if (tts != null && text != null) {
-                tts.speak(text.length() > 600 ? text.substring(0, 600) : text, TextToSpeech.QUEUE_FLUSH, null, "j_tts");
-            }
+            if (text == null || text.trim().isEmpty()) return;
+            final String capped = text.length() > 900 ? text.substring(0, 900) : text;
+            com.israil.jarvisos.media.NeuralTtsEngine.stopLivePlayback();
+            if (tts != null) try { tts.stop(); } catch (Exception ignored) {}
+            new Thread(() -> {
+                com.israil.jarvisos.media.MediaPrefsAdapter prefs = new com.israil.jarvisos.media.MediaPrefsAdapter(db);
+                boolean ok = com.israil.jarvisos.media.NeuralTtsEngine.speakLiveBlocking(
+                        MainActivity.this, prefs, capped, false, null);
+                if (!ok && tts != null) {
+                    String clean = com.israil.jarvisos.media.NeuralTtsEngine.cleanSpeechText(capped);
+                    if (!clean.isEmpty()) {
+                        tts.speak(clean.length() > 600 ? clean.substring(0, 600) : clean, TextToSpeech.QUEUE_FLUSH, null, "j_tts");
+                    }
+                }
+            }, "jarvis-neural-speak").start();
+        }
+
+        @JavascriptInterface
+        public void stopSpeaking() {
+            com.israil.jarvisos.media.NeuralTtsEngine.stopLivePlayback();
+            if (tts != null) try { tts.stop(); } catch (Exception ignored) {}
         }
 
         @JavascriptInterface
@@ -2625,6 +2717,165 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     Toast.makeText(MainActivity.this, "Cannot open file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
                 }
             });
+        }
+
+        @JavascriptInterface
+        public String setVoiceConfig(String ttsProvider, String elevenVoiceId, String edgeVoiceName, String elevenKey) {
+            try {
+                com.israil.jarvisos.media.MediaPrefsAdapter prefs = new com.israil.jarvisos.media.MediaPrefsAdapter(db);
+                if (ttsProvider != null && !ttsProvider.trim().isEmpty()) prefs.setTtsProvider(ttsProvider.trim());
+                if (elevenVoiceId != null && !elevenVoiceId.trim().isEmpty()) prefs.setElevenLabsVoiceId(elevenVoiceId.trim());
+                if (edgeVoiceName != null && !edgeVoiceName.trim().isEmpty()) prefs.setJarvisVoiceName(edgeVoiceName.trim());
+                if (elevenKey != null && !elevenKey.trim().isEmpty()) {
+                    prefs.setElevenLabsKey(elevenKey.trim());
+                    db.setSecret("mcp_token:elevenlabs", elevenKey.trim());
+                }
+                return new JSONObject().put("ok", true)
+                        .put("tts_provider", prefs.getTtsProvider())
+                        .put("elevenlabs_voice_id", prefs.getElevenLabsVoiceId())
+                        .put("jarvis_voice_name", prefs.getJarvisVoiceName())
+                        .put("has_elevenlabs_key", !prefs.getElevenLabsKey().isEmpty())
+                        .toString();
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+
+        @JavascriptInterface
+        public String shareChatExport(String threadId, String mode) {
+            try {
+                JSONObject pkg = db.exportThreadPackage(threadId);
+                if (!pkg.optBoolean("ok", false)) return "{\"ok\":false,\"error\":\"Thread not found\"}";
+                JSONObject th = pkg.optJSONObject("thread");
+                JSONArray msgs = pkg.optJSONArray("messages");
+                String title = th != null ? th.optString("title", "JarvisOS Chat") : "JarvisOS Chat";
+                String safeSlug = title.replaceAll("[^a-zA-Z0-9_-]+", "_");
+                if (safeSlug.length() > 28) safeSlug = safeSlug.substring(0, 28);
+                if (safeSlug.isEmpty()) safeSlug = "chat";
+
+                // Compact transfer payload for deep links
+                JSONArray slimMsgs = new JSONArray();
+                int startIdx = msgs != null ? Math.max(0, msgs.length() - 20) : 0;
+                if (msgs != null) {
+                    for (int i = startIdx; i < msgs.length(); i++) {
+                        JSONObject m = msgs.getJSONObject(i);
+                        slimMsgs.put(new JSONObject()
+                                .put("id", m.optString("id"))
+                                .put("role", m.optString("role", "user"))
+                                .put("content", m.optString("content", ""))
+                                .put("provider_id", m.optString("provider_id", ""))
+                                .put("model_id", m.optString("model_id", ""))
+                                .put("created_at", m.optDouble("created_at", 0)));
+                    }
+                }
+                JSONObject slimPkg = new JSONObject()
+                        .put("ok", true)
+                        .put("format", "jarvis_chat_v1")
+                        .put("thread", th)
+                        .put("messages", slimMsgs);
+                String deepB64 = Base64.encodeToString(
+                        slimPkg.toString().getBytes(StandardCharsets.UTF_8),
+                        Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                String deepUrl = deepB64.length() <= 3400
+                        ? ("jarvisos://chat?d=" + deepB64)
+                        : "https://jarvis-app-one-amber.vercel.app";
+
+                String mNorm = mode == null ? "html" : mode.trim().toLowerCase(Locale.US);
+                if ("copy_link".equals(mNorm)) {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("JarvisOS Chat Link", deepUrl));
+                    return new JSONObject().put("ok", true).put("link", deepUrl).put("message", "Open-chat link copied!").toString();
+                }
+
+                if ("json".equals(mNorm)) {
+                    File shareDir = new File(getFilesDir(), "shared_chats");
+                    if (!shareDir.exists()) shareDir.mkdirs();
+                    File outJson = new File(shareDir, safeSlug + ".jarvischat.json");
+                    try (FileOutputStream fos = new FileOutputStream(outJson)) {
+                        fos.write(pkg.toString(2).getBytes(StandardCharsets.UTF_8));
+                    }
+                    Uri uri = com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(outJson.getAbsolutePath());
+                    mainHandler.post(() -> {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("application/json");
+                        send.putExtra(Intent.EXTRA_SUBJECT, "JarvisOS Chat: " + title);
+                        send.putExtra(Intent.EXTRA_TEXT, "Open in JarvisOS (https://jarvis-app-one-amber.vercel.app) — tap the attached .jarvischat.json file.");
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(send, "Share JarvisOS Chat File"));
+                    });
+                    return new JSONObject().put("ok", true).put("path", outJson.getAbsolutePath()).toString();
+                }
+
+                if ("summary".equals(mNorm)) {
+                    StringBuilder sb = new StringBuilder("JarvisOS Chat — ").append(title).append("\n\n");
+                    if (msgs != null) {
+                        for (int i = Math.max(0, msgs.length() - 10); i < msgs.length(); i++) {
+                            JSONObject m = msgs.getJSONObject(i);
+                            String r = "user".equals(m.optString("role")) ? "You" : "Jarvis";
+                            String txt = m.optString("content", "").trim();
+                            if (txt.length() > 360) txt = txt.substring(0, 360) + "...";
+                            sb.append(r).append(": ").append(txt).append("\n\n");
+                        }
+                    }
+                    sb.append("Download / Open JarvisOS: https://jarvis-app-one-amber.vercel.app\n");
+                    if (deepUrl.startsWith("jarvisos://")) sb.append("Instant Import Link: ").append(deepUrl).append("\n");
+                    final String textOut = sb.toString();
+                    mainHandler.post(() -> {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("text/plain");
+                        send.putExtra(Intent.EXTRA_SUBJECT, "JarvisOS: " + title);
+                        send.putExtra(Intent.EXTRA_TEXT, textOut);
+                        send.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(Intent.createChooser(send, "Share Chat Summary"));
+                    });
+                    return new JSONObject().put("ok", true).toString();
+                }
+
+                // Default: self-contained HTML Starry Night chat card
+                StringBuilder html = new StringBuilder();
+                html.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
+                    .append("<title>").append(android.text.TextUtils.htmlEncode(title)).append(" — JarvisOS</title>")
+                    .append("<style>body{margin:0;padding:18px;background:#070B18;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}")
+                    .append(".hdr{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 16px;border-radius:16px;background:#111936;border:1px solid rgba(56,189,248,.3);margin-bottom:16px}")
+                    .append(".btn{display:inline-block;padding:9px 14px;border-radius:10px;background:linear-gradient(135deg,#6366F1,#06B6D4);color:#fff;text-decoration:none;font-weight:700;font-size:13px}")
+                    .append(".msg{padding:12px 14px;border-radius:14px;margin-bottom:10px;white-space:pre-wrap;word-break:break-word}")
+                    .append(".user{background:#1E293B;border:1px solid rgba(148,163,184,.25);margin-left:20px}")
+                    .append(".assistant{background:#0F172A;border:1px solid rgba(99,102,241,.35);margin-right:16px}")
+                    .append(".role{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:#38BDF8;margin-bottom:4px}</style></head><body>")
+                    .append("<div class='hdr'><div><div style='font-weight:800;font-size:17px'>").append(android.text.TextUtils.htmlEncode(title)).append("</div>")
+                    .append("<div style='font-size:12px;color:#94A3B8'>Exported from JarvisOS v7.9.5</div></div>")
+                    .append("<a class='btn' href='https://jarvis-app-one-amber.vercel.app'>Open / Get App</a></div>");
+                if (msgs != null) {
+                    for (int i = 0; i < msgs.length(); i++) {
+                        JSONObject m = msgs.getJSONObject(i);
+                        boolean isU = "user".equals(m.optString("role"));
+                        html.append("<div class='msg ").append(isU ? "user" : "assistant").append("'>")
+                            .append("<div class='role'>").append(isU ? "User" : "JarvisOS").append("</div>")
+                            .append(android.text.TextUtils.htmlEncode(m.optString("content", ""))).append("</div>");
+                    }
+                }
+                html.append("</body></html>");
+                File shareDir = new File(getFilesDir(), "shared_chats");
+                if (!shareDir.exists()) shareDir.mkdirs();
+                File outHtml = new File(shareDir, "JarvisOS_" + safeSlug + ".html");
+                try (FileOutputStream fos = new FileOutputStream(outHtml)) {
+                    fos.write(html.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                Uri uri = com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(outHtml.getAbsolutePath());
+                mainHandler.post(() -> {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/html");
+                    send.putExtra(Intent.EXTRA_SUBJECT, "JarvisOS Chat: " + title);
+                    send.putExtra(Intent.EXTRA_TEXT, "JarvisOS Chat (" + title + ") — Download APK / Open Portal: https://jarvis-app-one-amber.vercel.app");
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, "Share JarvisOS Chat"));
+                });
+                return new JSONObject().put("ok", true).put("path", outHtml.getAbsolutePath()).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
         }
 
         @JavascriptInterface

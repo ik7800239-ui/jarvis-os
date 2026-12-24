@@ -53,6 +53,7 @@
     "openExternalAuthUrl",
     "regenerateTurnAsync",
     "speakText",
+    "stopSpeaking",
     "copyText",
     "startVoiceListen",
     "toggleFloatingOverlay",
@@ -165,6 +166,8 @@
     "getRuntimeStateJson",
     "getFileContentUri",
     "exportArtifactToDownloads",
+    "setVoiceConfig",
+    "shareChatExport",
     "getSocialStateJson"
   ]);
 

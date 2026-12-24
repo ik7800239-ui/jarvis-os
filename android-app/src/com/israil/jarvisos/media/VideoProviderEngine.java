@@ -79,21 +79,23 @@ public class VideoProviderEngine {
         }
     }
 
+    public static final int MAX_SCENES = 12;
+
     public static class PreparedMedia {
         public String providerUsed = "auto3d_pro";
         public String providerLabel = "JarvisOS Media GPU Engine";
-        public final Bitmap[] sceneImages = new Bitmap[6];
-        public final ClipSampler[] sceneClips = new ClipSampler[6];
+        public final Bitmap[] sceneImages = new Bitmap[MAX_SCENES];
+        public final ClipSampler[] sceneClips = new ClipSampler[MAX_SCENES];
         public final List<File> tempFiles = new ArrayList<>();
 
         public Bitmap backdropFor(int sceneIdx, float sceneProgress) {
-            int idx = Math.max(0, Math.min(5, sceneIdx));
+            int idx = Math.max(0, Math.min(MAX_SCENES - 1, sceneIdx));
             if (sceneClips[idx] != null) {
                 Bitmap f = sceneClips[idx].sampleAt(sceneProgress);
                 if (f != null && !f.isRecycled()) return f;
             }
             if (sceneClips[0] != null) {
-                Bitmap f0 = sceneClips[0].sampleAt((sceneIdx * 0.16f) + (sceneProgress * 0.16f));
+                Bitmap f0 = sceneClips[0].sampleAt((sceneIdx * 0.10f) + (sceneProgress * 0.10f));
                 if (f0 != null && !f0.isRecycled()) return f0;
             }
             if (sceneImages[idx] != null && !sceneImages[idx].isRecycled()) {
@@ -106,7 +108,7 @@ public class VideoProviderEngine {
         }
 
         public void release() {
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < MAX_SCENES; i++) {
                 if (sceneClips[i] != null) {
                     sceneClips[i].close();
                     sceneClips[i] = null;
@@ -143,10 +145,12 @@ public class VideoProviderEngine {
             if (!prefs.getPixabayKey().isEmpty()) order.add("pixabay_stock");
             if (!prefs.getCustomVideoUrl().isEmpty()) order.add("custom_video_api");
             order.add("pollinations_motion");
+            order.add("archive_stock");
             order.add("wikimedia_stock");
         } else {
             order.add(chosen);
             if (!"pollinations_motion".equals(chosen)) order.add("pollinations_motion");
+            if (!"archive_stock".equals(chosen)) order.add("archive_stock");
             if (!"wikimedia_stock".equals(chosen)) order.add("wikimedia_stock");
         }
 
@@ -157,8 +161,11 @@ public class VideoProviderEngine {
             try {
                 boolean ok = false;
                 if ("pollinations_motion".equals(pid)) {
-                    if (cb != null) cb.onStage("Checking Pollinations AI art engine...");
+                    if (cb != null) cb.onStage("Generating studio AI visuals...");
                     ok = fillPollinationsImages(script, width, height, media);
+                } else if ("archive_stock".equals(pid)) {
+                    if (cb != null) cb.onStage("Fetching public-domain HD B-roll clips...");
+                    ok = fillArchiveClips(script, cacheDir, media);
                 } else if ("gemini_imagen".equals(pid) && hasAiStudioGemKey) {
                     if (cb != null) cb.onStage("Generating 3D AI scene frames via Gemini Imagen...");
                     ok = fillGeminiImagenFrames(prefs, script, width, height, media);
@@ -205,7 +212,8 @@ public class VideoProviderEngine {
     }
 
     private static String labelFor(String pid) {
-        if ("pollinations_motion".equals(pid)) return "Pollinations AI -> 3D Motion";
+        if ("pollinations_motion".equals(pid)) return "Pollinations AI Studio Motion";
+        if ("archive_stock".equals(pid)) return "Archive.org HD B-Roll";
         if ("gemini_imagen".equals(pid)) return "Gemini Imagen -> 3D Depth";
         if ("wikimedia_stock".equals(pid)) return "HD Stock -> 3D Camera";
         if ("pexels_stock".equals(pid)) return "Pexels HD Video";
@@ -219,32 +227,35 @@ public class VideoProviderEngine {
     private static boolean fillPollinationsImages(StoryScript script, int w, int h, PreparedMedia media) {
         int loaded = 0;
         String basePrompt = sanitizePrompt(script.title);
-        for (int i = 0; i < Math.min(6, script.scenes.size()); i++) {
+        int reqH = Math.min(1440, (int) Math.round(h * 1.14f));
+        int count = Math.min(MAX_SCENES, script.scenes.size());
+        for (int i = 0; i < count; i++) {
             StoryScript.Scene sc = script.scenes.get(i);
             String sceneHint = (sc.visualPrompt != null && !sc.visualPrompt.trim().isEmpty())
                 ? sanitizePrompt(sc.visualPrompt)
                 : sanitizePrompt(sc.subtitle + " " + sc.narration);
-            String q = sceneHint.isEmpty() ? (basePrompt + ", cinematic 3d shot") : sceneHint;
+            String q = sceneHint.isEmpty() ? (basePrompt + ", dramatic studio shot") : sceneHint;
             if (!basePrompt.isEmpty() && !q.toLowerCase(Locale.US).contains(basePrompt.toLowerCase(Locale.US))) {
                 q = basePrompt + ", " + q;
             }
-            q += ", cinematic 3d lighting volumetric depth unreal engine, no text";
-            if (q.length() > 210) q = q.substring(0, 210);
+            q += ", cinematic volumetric lighting, crisp editorial shot, rich dark contrast, zero text, zero watermark";
+            if (q.length() > 220) q = q.substring(0, 220);
             try {
                 Map<String, String> hdr = new HashMap<>();
                 hdr.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
                 String[] urls = new String[]{
                     "https://image.pollinations.ai/prompt/" + URLEncoder.encode(q, "UTF-8")
-                        + "?width=" + w + "&height=" + h + "&model=flux&nologo=true&seed=" + (1000 + i * 77 + (int) (System.currentTimeMillis() % 999)),
+                        + "?width=" + w + "&height=" + reqH + "&model=flux&nologo=true&seed=" + (1000 + i * 77 + (int) (System.currentTimeMillis() % 999)),
                     "https://image.pollinations.ai/prompt/" + URLEncoder.encode(q, "UTF-8")
-                        + "?width=" + w + "&height=" + h + "&model=turbo&nologo=true&seed=" + (500 + i * 31)
+                        + "?width=" + w + "&height=" + reqH + "&model=turbo&nologo=true&seed=" + (500 + i * 31)
                 };
                 for (String url : urls) {
                     byte[] bytes = HttpJson.downloadBytes(url, hdr, 15000, 6_000_000);
                     if (bytes != null && bytes.length > 2048) {
-                        Bitmap bmp = decodeScaledBitmap(bytes, w, h);
-                        if (bmp != null) {
-                            media.sceneImages[i] = bmp;
+                        Bitmap rawBmp = decodeScaledBitmap(bytes, w, reqH);
+                        Bitmap cleanBmp = stripBottomWatermarkCrop(rawBmp);
+                        if (cleanBmp != null) {
+                            media.sceneImages[i] = cleanBmp;
                             loaded++;
                             break;
                         }
@@ -255,13 +266,28 @@ public class VideoProviderEngine {
         return loaded > 0;
     }
 
+    private static Bitmap stripBottomWatermarkCrop(Bitmap src) {
+        if (src == null || src.isRecycled()) return null;
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int cropH = Math.max(64, (int) (h * 0.87f));
+            if (cropH >= h) return src;
+            Bitmap cropped = Bitmap.createBitmap(src, 0, 0, w, cropH);
+            if (cropped != src) src.recycle();
+            return cropped;
+        } catch (Throwable ignored) {
+            return src;
+        }
+    }
+
     private static boolean fillGeminiImagenFrames(MediaPrefsAdapter prefs, StoryScript script, int w, int h, PreparedMedia media) {
         String key = firstAiStudioKey(prefs);
         if (key.isEmpty()) return false;
         int loaded = 0;
         String aspectRatio = script.aspectMode == 0 ? "9:16" : "16:9";
         String basePrompt = sanitizePrompt(script.title);
-        for (int i = 0; i < Math.min(6, script.scenes.size()); i++) {
+        for (int i = 0; i < Math.min(MAX_SCENES, script.scenes.size()); i++) {
             StoryScript.Scene sc = script.scenes.get(i);
             String p = "Cinematic 3D Unreal Engine 5 film still, volumetric lighting, depth of field, no text: "
                 + basePrompt + ", " + sanitizePrompt(sc.visualPrompt != null && !sc.visualPrompt.isEmpty() ? sc.visualPrompt : (sc.subtitle + " " + sc.narration));
@@ -333,9 +359,51 @@ public class VideoProviderEngine {
         return downloadVideoClipsToSamplers(items, cacheDir, "pb", media);
     }
 
+    private static boolean fillArchiveClips(StoryScript script, File cacheDir, PreparedMedia media) {
+        try {
+            String topic = sanitizePrompt(script.title);
+            if (topic.isEmpty()) topic = "futuristic neon space city";
+            String qUrl = "https://archive.org/advancedsearch.php?q="
+                + URLEncoder.encode("mediatype:movies AND (" + topic + ")", "UTF-8")
+                + "&fl[]=identifier&fl[]=title&rows=6&page=1&output=json";
+            HttpJson.Resp r = HttpJson.get(qUrl, null, 12000);
+            if (!r.ok || r.body == null) return false;
+            JSONArray docs = new JSONObject(r.body).optJSONObject("response") != null
+                ? new JSONObject(r.body).getJSONObject("response").optJSONArray("docs") : null;
+            if (docs == null || docs.length() == 0) {
+                r = HttpJson.get("https://archive.org/advancedsearch.php?q=mediatype:movies%20AND%20abstract&fl[]=identifier&rows=6&output=json", null, 12000);
+                docs = (r.ok && r.body != null && new JSONObject(r.body).optJSONObject("response") != null)
+                    ? new JSONObject(r.body).getJSONObject("response").optJSONArray("docs") : null;
+            }
+            if (docs == null) return false;
+            JSONArray mp4Urls = new JSONArray();
+            for (int i = 0; i < docs.length() && mp4Urls.length() < 4; i++) {
+                String ident = docs.getJSONObject(i).optString("identifier", "");
+                if (ident.isEmpty()) continue;
+                HttpJson.Resp mr = HttpJson.get("https://archive.org/metadata/" + URLEncoder.encode(ident, "UTF-8") + "/files", null, 10000);
+                if (!mr.ok || mr.body == null) continue;
+                JSONArray files = new JSONObject(mr.body).optJSONArray("result");
+                if (files == null) continue;
+                for (int f = 0; f < files.length(); f++) {
+                    JSONObject fo = files.getJSONObject(f);
+                    String name = fo.optString("name", "");
+                    long sz = 0L;
+                    try { sz = Long.parseLong(fo.optString("size", "0")); } catch (Exception ignored) {}
+                    if (name.toLowerCase(Locale.US).endsWith(".mp4") && sz > 50_000L && sz < 16_000_000L) {
+                        mp4Urls.put(new JSONObject().put("url", "https://archive.org/download/" + ident + "/" + URLEncoder.encode(name, "UTF-8").replace("+", "%20")));
+                        break;
+                    }
+                }
+            }
+            return downloadVideoClipsToSamplers(mp4Urls, cacheDir, "ia", media);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static boolean downloadVideoClipsToSamplers(JSONArray items, File cacheDir, String prefix, PreparedMedia media) {
         int loaded = 0;
-        for (int i = 0; i < Math.min(6, items.length()); i++) {
+        for (int i = 0; i < Math.min(MAX_SCENES, items.length()); i++) {
             String url = items.optJSONObject(i).optString("url", "");
             if (url.isEmpty()) continue;
             File out = new File(cacheDir, prefix + "_" + System.currentTimeMillis() + "_" + i + ".mp4");

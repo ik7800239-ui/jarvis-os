@@ -135,6 +135,7 @@ class JarvisAgent:
             ("anthropic", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", "provider", "Anthropic Claude"),
             ("xai", r"\bxai-[A-Za-z0-9_-]{20,}\b", "provider", "xAI Grok"),
             ("huggingface", r"\bhf_[A-Za-z0-9]{20,}\b", "provider_mcp", "HuggingFace"),
+            ("elevenlabs", r"\bsk_[A-Za-z0-9]{32,}\b", "platform_mcp", "ElevenLabs"),
             ("github", r"\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b", "oauth_mcp", "GitHub"),
             ("vercel", r"\bvcp_[A-Za-z0-9]{20,}\b", "platform_mcp", "Vercel"),
             ("stripe", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", "mcp", "Stripe"),
@@ -152,6 +153,8 @@ class JarvisAgent:
                 if pid == "github":
                     self.vault.set_oauth_token("github_oauth", {"access_token": val})
                     self.vault.set_oauth_token("github", {"access_token": val})
+                if pid == "elevenlabs":
+                    self.db.set_setting("tts_provider", "auto_neural")
                 notes.append(f"[Auto-Vaulted: Saved {label} credential ({masked}) into Vault & activated immediately]")
         return "\n".join(notes)
 

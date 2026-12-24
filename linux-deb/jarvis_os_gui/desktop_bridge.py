@@ -217,6 +217,9 @@ class JarvisDesktopBridge:
             "snapshotAgyAccountAsync": self.snapshot_agy_account_async,
             "deleteAgyAccountAsync": self.delete_agy_account_async,
             "speakText": self.speak_text,
+            "stopSpeaking": self.stop_speaking,
+            "setVoiceConfig": self.set_voice_config,
+            "shareChatExport": self.share_chat_export,
             "copyText": self.copy_text,
             "startVoiceListen": self.start_voice_listen,
             "toggleFloatingOverlay": self.toggle_floating_overlay,
@@ -1343,17 +1346,111 @@ class JarvisDesktopBridge:
 
     # --- 11. Speech, Clipboard, Floating Orb & Hybrid Monetag Ads Parity ---
     def speak_text(self, text: str = "") -> None:
-        clean = str(text or "").strip()[:500]
+        clean = str(text or "").strip()[:800]
         if not clean:
             return
-        for tts_cmd in ("espeak-ng", "espeak", "spd-say"):
-            tb = shutil.which(tts_cmd)
-            if tb:
+        def _run_tts() -> None:
+            try:
+                from jarvis_os_core.voice_tts import synthesize_best_voice
+                mp3, _words, _prov = synthesize_best_voice(clean, vault=self.vault, db=self.db)
+                if len(mp3) > 512:
+                    import tempfile
+                    fd, tmp_mp3 = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".mp3")
+                    os.close(fd)
+                    Path(tmp_mp3).write_bytes(mp3)
+                    for player in (["mpg123", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], ["mpv", "--no-video", "--really-quiet"], ["cvlc", "--play-and-exit", "--quiet"]):
+                        pb = shutil.which(player[0])
+                        if pb:
+                            try:
+                                subprocess.run([pb, *player[1:], tmp_mp3], timeout=35, check=False)
+                                Path(tmp_mp3).unlink(missing_ok=True)
+                                return
+                            except Exception:
+                                pass
+                    Path(tmp_mp3).unlink(missing_ok=True)
+            except Exception:
+                pass
+            for tts_cmd in ("espeak-ng", "espeak", "spd-say"):
+                tb = shutil.which(tts_cmd)
+                if tb:
+                    try:
+                        subprocess.Popen([tb, clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        return
+                    except Exception:
+                        pass
+        self._run_bg(_run_tts)
+
+    def stop_speaking(self) -> None:
+        for proc_name in ("mpg123", "ffplay", "mpv", "espeak-ng", "espeak"):
+            if shutil.which("pkill"):
                 try:
-                    subprocess.Popen([tb, clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    return
+                    subprocess.run(["pkill", "-x", proc_name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except Exception:
                     pass
+
+    def set_voice_config(self, tts_provider: str = "auto_neural", eleven_voice_id: str = "K24eC7JpUgk8zMtQYrpV", edge_voice_name: str = "hi-IN-MadhurNeural", eleven_key: str = "") -> str:
+        if tts_provider and tts_provider.strip():
+            self.db.set_setting("tts_provider", tts_provider.strip())
+        if eleven_voice_id and eleven_voice_id.strip():
+            self.db.set_setting("elevenlabs_voice_id", eleven_voice_id.strip())
+        if edge_voice_name and edge_voice_name.strip():
+            self.db.set_setting("jarvis_voice_name", edge_voice_name.strip())
+        if eleven_key and eleven_key.strip():
+            k = eleven_key.strip()
+            self.vault.set_platform_secret("elevenlabs", {"token": k})
+            self.vault.set_platform_secret("mcp:elevenlabs", {"token": k})
+        return json.dumps({
+            "ok": True,
+            "tts_provider": self.db.get_setting("tts_provider", "auto_neural"),
+            "elevenlabs_voice_id": self.db.get_setting("elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV"),
+            "jarvis_voice_name": self.db.get_setting("jarvis_voice_name", "hi-IN-MadhurNeural"),
+        })
+
+    def share_chat_export(self, thread_id: str = "", mode: str = "html") -> str:
+        try:
+            th = self.db.get_thread(thread_id)
+            if not th:
+                return json.dumps({"ok": False, "error": "Thread not found"})
+            msgs = self.db.get_messages(thread_id)
+            title = str(th.get("title") or "JarvisOS Chat")
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", title)[:28] or "chat"
+            slim_msgs = [{
+                "id": m.get("id", ""), "role": m.get("role", "user"), "content": m.get("content", ""),
+                "provider_id": m.get("provider_id", ""), "model_id": m.get("model_id", ""), "created_at": m.get("created_at", 0)
+            } for m in msgs[-20:]]
+            pkg = {"ok": True, "format": "jarvis_chat_v1", "thread": th, "messages": slim_msgs}
+            import base64 as _b64
+            b64 = _b64.urlsafe_b64encode(json.dumps(pkg).encode("utf-8")).decode("ascii").rstrip("=")
+            deep_url = f"jarvisos://chat?d={b64}" if len(b64) <= 3400 else "https://jarvis-app-one-amber.vercel.app"
+            m_norm = (mode or "html").strip().lower()
+            if m_norm == "copy_link":
+                self.copy_text(deep_url)
+                return json.dumps({"ok": True, "link": deep_url, "message": "Open-chat link copied!"})
+            out_dir = Path.home() / "Downloads"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if m_norm == "json":
+                dst = out_dir / f"{slug}.jarvischat.json"
+                dst.write_text(json.dumps({"ok": True, "format": "jarvis_chat_v1", "thread": th, "messages": msgs}, indent=2), encoding="utf-8")
+                self.emit_callback("_desktopToast", f"Exported {dst}")
+                return json.dumps({"ok": True, "path": str(dst)})
+            if m_norm == "summary":
+                lines = [f"JarvisOS Chat — {title}\n"]
+                for m in msgs[-10:]:
+                    lines.append(f"{'You' if m.get('role') == 'user' else 'Jarvis'}: {str(m.get('content', ''))[:360]}\n")
+                lines.append("Download JarvisOS: https://jarvis-app-one-amber.vercel.app")
+                self.copy_text("\n".join(lines))
+                return json.dumps({"ok": True})
+            import html as _html
+            cards = []
+            for m in msgs:
+                is_u = m.get("role") == "user"
+                cards.append(f"<div style='padding:12px;border-radius:12px;margin:8px 0;background:{'#1E293B' if is_u else '#0F172A'}'><b>{'User' if is_u else 'JarvisOS'}</b><pre style='white-space:pre-wrap'>{_html.escape(str(m.get('content', '')))}</pre></div>")
+            dst = out_dir / f"JarvisOS_{slug}.html"
+            dst.write_text(f"<!doctype html><html><body style='background:#070B18;color:#F8FAFC;font-family:sans-serif;padding:18px'><h2>{_html.escape(title)}</h2>{''.join(cards)}</body></html>", encoding="utf-8")
+            self.emit_callback("_desktopToast", f"Saved chat HTML: {dst}")
+            return json.dumps({"ok": True, "path": str(dst)})
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
 
     def copy_text(self, text: str = "") -> None:
         val = str(text or "")

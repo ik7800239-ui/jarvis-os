@@ -114,15 +114,34 @@ public class MediaPrefsAdapter {
     }
 
     public String getTtsProvider() {
-        return db.getSetting("tts_provider", "auto");
+        String p = db.getSetting("tts_provider", "auto_neural");
+        if (p == null || p.trim().isEmpty() || "auto".equalsIgnoreCase(p.trim())) return "auto_neural";
+        return p.trim();
+    }
+
+    public void setTtsProvider(String p) {
+        db.setSetting("tts_provider", p == null ? "auto_neural" : p.trim());
     }
 
     public String getElevenLabsKey() {
         return db.getSecret("plat:elevenlabs");
     }
 
+    public void setElevenLabsKey(String key) {
+        db.setSecret("plat:elevenlabs", key == null ? "" : key.trim());
+    }
+
     public String getElevenLabsVoiceId() {
-        return db.getSetting("elevenlabs_voice_id", "21m00Tcm4TlvDq8ikWAM");
+        String v = db.getSetting("elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV");
+        if (v == null || v.trim().isEmpty() || "21m00Tcm4TlvDq8ikWAM".equals(v.trim())) {
+            return "K24eC7JpUgk8zMtQYrpV"; // Viraj AI Narration Voice (Default)
+        }
+        return v.trim();
+    }
+
+    public void setElevenLabsVoiceId(String voiceId) {
+        db.setSetting("elevenlabs_voice_id", (voiceId == null || voiceId.trim().isEmpty())
+                ? "K24eC7JpUgk8zMtQYrpV" : voiceId.trim());
     }
 
     public String getOpenAiTtsKey() {
@@ -139,7 +158,38 @@ public class MediaPrefsAdapter {
     }
 
     public String getJarvisVoiceName() {
-        return db.getSetting("jarvis_voice_name", "en-IN-Chirp3-HD-Charon");
+        String v = db.getSetting("jarvis_voice_name", "hi-IN-MadhurNeural");
+        if (v == null || v.trim().isEmpty() || v.startsWith("en-IN-Chirp3-HD-")) {
+            return "en".equals(getLang()) ? "en-IN-PrabhatNeural" : "hi-IN-MadhurNeural";
+        }
+        return v.trim();
+    }
+
+    public void setJarvisVoiceName(String name) {
+        db.setSetting("jarvis_voice_name", (name == null || name.trim().isEmpty())
+                ? "hi-IN-MadhurNeural" : name.trim());
+    }
+
+    public String getEffectiveEdgeVoice() {
+        String v = getJarvisVoiceName();
+        if (v.endsWith("Neural")) return v;
+        String elId = getElevenLabsVoiceId();
+        if ("7b9mYhmnp0y2qSH1FnBL".equals(elId)) return "hi-IN-MadhurNeural";
+        if ("nwuvEDGFwpyogO4zlBHp".equals(elId)) return "hi-IN-SwaraNeural";
+        return "en".equals(getLang()) ? "en-IN-PrabhatNeural" : "hi-IN-MadhurNeural";
+    }
+
+    public String getGeminiPrebuiltVoice() {
+        String v = db.getSetting("jarvis_voice_name", "Charon");
+        if (v != null) {
+            String low = v.trim().toLowerCase(java.util.Locale.US);
+            if (low.contains("swara") || low.contains("neerja") || low.contains("kore")) return "Kore";
+            if (low.contains("puck")) return "Puck";
+            if (low.contains("fenrir")) return "Fenrir";
+            if (low.contains("aoede")) return "Aoede";
+            if (low.contains("zephyr")) return "Zephyr";
+        }
+        return "Charon";
     }
 
     public String getVeoModel() {

@@ -1166,38 +1166,76 @@ class ToolExecutor:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 rendered_path = ""
                 if shutil.which("ffmpeg"):
+                    from .voice_tts import estimate_word_timings, synthesize_best_voice
                     fname = f"jarvis_vid_{int(time.time())}.mp4"
                     mp4_file = out_dir / fname
                     w, h = (720, 1280) if aspect == 0 else (1280, 720)
+                    scene_count = 6
+                    seg_dur = max(1.0, dur / float(scene_count))
                     with tempfile.TemporaryDirectory() as td:
                         tdp = Path(td)
-                        palettes = [
-                            ((14, 22, 52), (42, 24, 98), (34, 211, 238)),
-                            ((24, 14, 48), (108, 22, 74), (244, 114, 182)),
-                            ((8, 32, 46), (18, 72, 92), (52, 211, 153)),
-                            ((32, 16, 12), (96, 36, 18), (251, 146, 60)),
-                        ]
-                        seg_dur = dur / 4.0
+                        # 1. Human Neural Voiceover (ElevenLabs Viraj/Bunty/Laksh or Zero-Key Edge Neural v2)
+                        voice_mp3, words, _vprov = synthesize_best_voice(prompt, vault=self.vault, db=self.db)
+                        voice_path = tdp / "voice.mp3"
+                        has_voice = len(voice_mp3) > 512
+                        if has_voice:
+                            voice_path.write_bytes(voice_mp3)
+                        if not words:
+                            words = estimate_word_timings(prompt, dur)
+
+                        # 2. Pollinations AI images cropped bottom 13% to strip watermark, else dark studio gradients
                         clip_paths = []
                         pw, ph = w // 2, h // 2
-                        for si, (c_top, c_bot, c_acc) in enumerate(palettes):
-                            ppm_p = tdp / f"s_{si}.ppm"
-                            rows_b = bytearray(f"P6\n{pw} {ph}\n255\n".encode("ascii"))
-                            cy, cx = int(ph * (0.35 + 0.08 * si)), int(pw * (0.35 + 0.1 * (si % 3)))
-                            for py in range(ph):
-                                t_y = py / float(max(1, ph - 1))
-                                r0 = int(c_top[0] * (1 - t_y) + c_bot[0] * t_y)
-                                g0 = int(c_top[1] * (1 - t_y) + c_bot[1] * t_y)
-                                b0 = int(c_top[2] * (1 - t_y) + c_bot[2] * t_y)
-                                for px in range(pw):
-                                    dist = math.hypot(px - cx, py - cy)
-                                    glow = max(0.0, 1.0 - dist / (pw * 0.65))
-                                    rows_b.append(min(255, int(r0 + c_acc[0] * 0.42 * glow)))
-                                    rows_b.append(min(255, int(g0 + c_acc[1] * 0.42 * glow)))
-                                    rows_b.append(min(255, int(b0 + c_acc[2] * 0.42 * glow)))
-                            ppm_p.write_bytes(bytes(rows_b))
-                            clip_paths.append(ppm_p)
+                        palettes = [
+                            ((11, 16, 32), (30, 27, 75), (34, 211, 238)),
+                            ((16, 20, 44), (49, 46, 129), (99, 102, 241)),
+                            ((8, 28, 44), (15, 52, 96), (56, 189, 248)),
+                            ((24, 14, 38), (88, 28, 135), (244, 114, 182)),
+                            ((12, 28, 36), (17, 68, 72), (52, 211, 153)),
+                            ((15, 23, 42), (30, 41, 59), (251, 146, 60)),
+                        ]
+                        for si in range(scene_count):
+                            got_ai = False
+                            raw_img = tdp / f"ai_{si}.jpg"
+                            crop_img = tdp / f"s_{si}.jpg"
+                            try:
+                                q_enc = urllib.parse.quote(f"{prompt}, shot {si + 1}, dark editorial studio photography, zero text, zero watermark")
+                                req_h = min(1440, int(h * 1.14))
+                                iu = f"https://image.pollinations.ai/prompt/{q_enc}?width={w}&height={req_h}&model=flux&nologo=true&seed={1000 + si * 77}"
+                                r_img = urllib.request.Request(iu, headers={"User-Agent": "Mozilla/5.0 JarvisOS/7.9.5"})
+                                with urllib.request.urlopen(r_img, timeout=4) as resp:
+                                    b = resp.read()
+                                    if len(b) > 2048:
+                                        raw_img.write_bytes(b)
+                                        cp_res = subprocess.run(
+                                            ["ffmpeg", "-y", "-i", str(raw_img), "-vf", f"crop=iw:ih*0.87:0:0,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}", "-q:v", "2", str(crop_img)],
+                                            capture_output=True, timeout=15,
+                                        )
+                                        if cp_res.returncode == 0 and crop_img.is_file():
+                                            clip_paths.append(crop_img)
+                                            got_ai = True
+                            except Exception:
+                                pass
+                            if not got_ai:
+                                c_top, c_bot, c_acc = palettes[si % len(palettes)]
+                                ppm_p = tdp / f"s_{si}.ppm"
+                                rows_b = bytearray(f"P6\n{pw} {ph}\n255\n".encode("ascii"))
+                                cy, cx = int(ph * (0.35 + 0.06 * si)), int(pw * (0.38 + 0.1 * (si % 3)))
+                                for py in range(ph):
+                                    t_y = py / float(max(1, ph - 1))
+                                    r0 = int(c_top[0] * (1 - t_y) + c_bot[0] * t_y)
+                                    g0 = int(c_top[1] * (1 - t_y) + c_bot[1] * t_y)
+                                    b0 = int(c_top[2] * (1 - t_y) + c_bot[2] * t_y)
+                                    for px in range(pw):
+                                        dist = math.hypot(px - cx, py - cy)
+                                        glow = max(0.0, 1.0 - dist / (pw * 0.62))
+                                        rows_b.append(min(255, int(r0 + c_acc[0] * 0.36 * glow)))
+                                        rows_b.append(min(255, int(g0 + c_acc[1] * 0.36 * glow)))
+                                        rows_b.append(min(255, int(b0 + c_acc[2] * 0.36 * glow)))
+                                ppm_p.write_bytes(bytes(rows_b))
+                                clip_paths.append(ppm_p)
 
+                        # 3. Studio warm pad + sub-bass BGM WAV
                         wav_p = tdp / "bgm.wav"
                         sr_rate = 22050
                         chords = [(220.0, 277.18, 329.63), (196.0, 246.94, 293.66), (174.61, 220.0, 261.63), (164.81, 207.65, 246.94)]
@@ -1205,10 +1243,11 @@ class ToolExecutor:
                         pcm = bytearray()
                         for k in range(total_smp):
                             t = k / float(sr_rate)
-                            ch = chords[int(t / seg_dur) % len(chords)]
-                            val = sum(math.sin(2.0 * math.pi * f * t) for f in ch) / 3.0
-                            env = 0.28 * min(1.0, t * 2.0, max(0.0, (dur - t) * 1.5))
-                            pcm.extend(struct.pack("<h", max(-32000, min(32000, int(val * env * 22000)))))
+                            ch = chords[int(t / max(0.8, seg_dur)) % len(chords)]
+                            pad = sum(math.sin(2.0 * math.pi * f * t) + 0.25 * math.sin(4.0 * math.pi * f * t) for f in ch) / (len(ch) * 1.25)
+                            sub = 0.4 * math.sin(2.0 * math.pi * (ch[0] * 0.5) * t)
+                            env = (0.14 if has_voice else 0.28) * min(1.0, t * 2.5, max(0.0, (dur - t) * 1.6))
+                            pcm.extend(struct.pack("<h", max(-32000, min(32000, int((pad * 0.7 + sub * 0.3) * env * 22000)))))
                         with wave.open(str(wav_p), "wb") as wf:
                             wf.setnchannels(1)
                             wf.setsampwidth(2)
@@ -1218,14 +1257,24 @@ class ToolExecutor:
                         list_txt = tdp / "clips.txt"
                         list_txt.write_text("".join(f"file '{cp}'\nduration {seg_dur:.2f}\n" for cp in clip_paths) + f"file '{clip_paths[-1]}'\n")
                         clean_lbl = re.sub(r"[^a-zA-Z0-9 .,!?-]", " ", prompt)[:48].strip() or "JarvisOS Video"
-                        vf_expr = f"scale={w}:{h},zoompan=z='min(zoom+0.0012,1.14)':d=1:s={w}x{h}:fps=24"
-                        ff_cmd = [
-                            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
-                            "-i", str(wav_p), "-t", str(dur), "-vf", vf_expr,
-                            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                            "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
-                        ]
-                        subprocess.run(ff_cmd, capture_output=True, timeout=60)
+                        vf_expr = f"scale={w}:{h},zoompan=z='min(zoom+0.0014,1.14)':d=1:s={w}x{h}:fps=24"
+                        if has_voice:
+                            ff_cmd = [
+                                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
+                                "-i", str(voice_path), "-i", str(wav_p),
+                                "-filter_complex", "[1:a]volume=1.0[va];[2:a]volume=0.28[ba];[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                                "-map", "0:v", "-map", "[aout]", "-t", str(dur), "-vf", vf_expr,
+                                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                                "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
+                            ]
+                        else:
+                            ff_cmd = [
+                                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
+                                "-i", str(wav_p), "-t", str(dur), "-vf", vf_expr,
+                                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                                "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
+                            ]
+                        subprocess.run(ff_cmd, capture_output=True, timeout=75)
                     if mp4_file.is_file():
                         rendered_path = str(mp4_file)
                         edited_files.append(rendered_path)
@@ -1467,7 +1516,7 @@ def call_http_mcp(
                 _, sid_hdr = _post("initialize", {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "jarvis-os", "version": "7.9.4"},
+                    "clientInfo": {"name": "jarvis-os", "version": "7.9.5"},
                 })
                 if sid_hdr:
                     hdrs["Mcp-Session-Id"] = sid_hdr
@@ -1498,7 +1547,7 @@ def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None
     try:
         assert proc.stdin is not None and proc.stdout is not None
         if method != "initialize":
-            init_req = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.4"}}}) + "\n"
+            init_req = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.5"}}}) + "\n"
             proc.stdin.write(init_req)
             proc.stdin.flush()
             proc.stdout.readline()

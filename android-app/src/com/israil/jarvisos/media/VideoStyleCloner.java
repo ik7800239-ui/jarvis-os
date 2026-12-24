@@ -17,24 +17,28 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
- * Universal Preview Video Style Cloner for JarvisOS.
- * Inspects ANY reference video file or link (Instagram Reel, YouTube Shorts/Watch, TikTok, or Web)
- * by extracting real video keyframes, color palette, aspect, cut speed, captions, and Vision AI
- * style blueprints so generated videos mirror the preview clip's aesthetic and pacing cleanly.
+ * Universal Preview Video Visual Style Cloner for JarvisOS.
+ * Inspects ANY reference video file or link (Instagram Reel, YouTube Shorts/Watch, TikTok, Web)
+ * by extracting up to 10 keyframes, measuring cut cadence, color grading, transition style, and layout archetype.
+ * STRICT RULE: Clones ONLY visual style, pacing, typography, and colors—NEVER clones speaker voice!
+ * Voiceover always uses the user's selected Jarvis studio voice (Viraj/Bunty/Laksh or Edge Neural v2).
  */
 public class VideoStyleCloner {
 
     public static class StyleBlueprint {
-        public String styleArchetype = "clean_cinematic"; // clean_cinematic | kinetic_karaoke | faceless_dark | cartoon_story | tech_hud | news_alert | minimal_aesthetic
-        public String captionStyle = "center_pop";        // center_pop | lower_third | top_hook | minimal | none
+        public String styleArchetype = "viral_kinetic"; // app_promo | viral_kinetic | dark_suspense | desi_banter | warm_story | clean_cinematic | tech_hud | news_alert | minimal_aesthetic
+        public String captionStyle = "center_pop";      // center_pop | lower_third | top_hook | minimal | none
+        public String transitionStyle = "zoom_punch";   // whip_left | zoom_punch | cross_dissolve
         public boolean showTopHeader = false;
         public boolean showEqualizer = false;
         public boolean showParticles = true;
-        public String motionStyle = "smooth_drift";       // fast_cut | ken_burns | smooth_drift | pulse_beat
+        public boolean darkMode = true;
+        public boolean visualCloneOnly = true;
+        public float cutCadenceSec = 2.0f;
+        public String motionStyle = "fast_cut";         // fast_cut | ken_burns | smooth_drift | pulse_beat
         public int colorBgTop = Color.parseColor("#0B1020");
         public int colorBgBottom = Color.parseColor("#1E1B4B");
         public int colorAccent = Color.parseColor("#22D3EE");
@@ -42,7 +46,7 @@ public class VideoStyleCloner {
         public int suggestedTheme = StoryScript.THEME_3D_CITY;
         public int suggestedFormat = StoryScript.FORMAT_STORY;
         public int suggestedBgm = 2;
-        public float cutEnergy = 0.14f;
+        public float cutEnergy = 0.16f;
         public String summaryContext = "";
         public final List<byte[]> referenceFrames = new ArrayList<>();
     }
@@ -66,6 +70,7 @@ public class VideoStyleCloner {
         bp.suggestedTheme = prefs != null ? prefs.getTheme() : StoryScript.THEME_3D_CITY;
         bp.suggestedFormat = prefs != null ? prefs.getContentFormat() : StoryScript.FORMAT_STORY;
         bp.suggestedBgm = prefs != null ? prefs.getBgm() : 2;
+        bp.visualCloneOnly = true;
         out.blueprint = bp;
 
         String cleanTopic = topicPrompt == null ? "" : topicPrompt.trim();
@@ -75,7 +80,7 @@ public class VideoStyleCloner {
         String motionHint = "";
 
         if (extraFrames != null && !extraFrames.isEmpty()) {
-            for (int i = 0; i < Math.min(6, extraFrames.size()); i++) {
+            for (int i = 0; i < Math.min(10, extraFrames.size()); i++) {
                 byte[] f = extraFrames.get(i);
                 if (f != null && f.length > 0) bp.referenceFrames.add(f);
             }
@@ -97,7 +102,7 @@ public class VideoStyleCloner {
                 String bridge = eng != null ? eng.getActiveBridgeBaseUrl() : "";
                 if (!bridge.isEmpty()) {
                     JSONObject insp = eng.bridgePostAt(bridge, "/api/media/inspect_url",
-                            new JSONObject().put("url", refUrl).put("max_frames", 6), 22000);
+                            new JSONObject().put("url", refUrl).put("max_frames", 10), 22000);
                     if (insp != null && insp.optBoolean("ok", false)) {
                         gotBridgeMedia = true;
                         refTitle = insp.optString("title", "");
@@ -107,15 +112,15 @@ public class VideoStyleCloner {
                             refContext.append("Description/Hook: ").append(insp.optString("description")).append("\n");
                         }
                         if (!insp.optString("transcript", "").isEmpty()) {
-                            refContext.append("Spoken Script/Captions: ").append(insp.optString("transcript")).append("\n");
+                            refContext.append("Spoken Hook Context: ").append(insp.optString("transcript")).append("\n");
                         }
                         JSONArray frs = insp.optJSONArray("frames");
                         if (frs != null) {
-                            for (int i = 0; i < Math.min(6, frs.length()); i++) {
+                            for (int i = 0; i < Math.min(10, frs.length()); i++) {
                                 String b64 = frs.optString(i, "");
                                 if (!b64.isEmpty()) {
                                     byte[] raw = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
-                                    if (raw != null && raw.length > 0 && bp.referenceFrames.size() < 6) {
+                                    if (raw != null && raw.length > 0 && bp.referenceFrames.size() < 10) {
                                         bp.referenceFrames.add(raw);
                                     }
                                 }
@@ -160,47 +165,50 @@ public class VideoStyleCloner {
             }
         }
 
-        // 3. Extract pixel palette & frame cut delta metrics directly from frames
+        // 3. Extract pixel palette, darkMode, cut count & frame transition speed from frames
         analyzeFramePixelsAndMotion(bp, motionHint);
         bp.summaryContext = refContext.toString();
 
-        // 4. Ask Vision/Text AI to generate a cloned style blueprint + 4..6 custom paced scenes
         int durSec = prefs != null ? prefs.getDurationSec() : 16;
+        int sceneCount = Math.max(6, Math.min(8, Math.round(durSec / Math.max(1.6f, bp.cutCadenceSec))));
         String langName = (prefs != null && "en".equalsIgnoreCase(prefs.getLang()))
                 ? "English"
-                : "Hindi / natural crisp Hinglish";
+                : "Hindi / natural conversational Hinglish";
         String userGoal = cleanTopic.isEmpty()
-                ? (refTitle.isEmpty() ? "Create an original high-retention video mirroring the exact visual mood and pacing of the preview" : refTitle)
+                ? (refTitle.isEmpty() ? "Create a high-retention studio promo reel mirroring the visual editing cadence, transitions, and color grade of the preview" : refTitle)
                 : cleanTopic;
 
         if (AiProviderClient.hasAnyRemoteProvider(prefs)) {
             try {
-                String prompt = "You are JarvisOS Master Video Director & Style Cloner.\n"
-                        + "Inspect the attached preview video frames and metadata carefully, then design a NEW ~"
-                        + durSec + "s video script in " + langName + " matching the EXACT visual mood, editing speed, "
-                        + "caption style, and framing aesthetic of the preview.\n"
-                        + "Target Topic / User Instruction: " + userGoal + "\n"
+                String prompt = "You are JarvisOS Master Film Editor & Visual Style Cloner.\n"
+                        + "Inspect the attached preview video frames and metadata ONLY for EDITING STYLE, SHOT CADENCE (" + String.format(java.util.Locale.US, "%.1fs", bp.cutCadenceSec) + " cuts), "
+                        + "COLOR GRADING, LAYOUT, and TYPOGRAPHY PLACEMENT.\n"
+                        + "CRITICAL RULE: Do NOT imitate or clone any speaker voice/identity from the preview clip. Write crisp original voiceover lines for Jarvis Studio Voiceover in " + langName + ".\n"
+                        + "Target Duration: ~" + durSec + "s across " + sceneCount + " fast brisk shots.\n"
+                        + "User Request / Goal: " + userGoal + "\n"
                         + (refContext.length() > 0 ? ("\nReference Metadata:\n" + trimStr(refContext.toString(), 2000) + "\n") : "")
                         + "\nReturn STRICT JSON ONLY (no markdown):\n"
                         + "{\n"
                         + "  \"title\": \"catchy short title\",\n"
-                        + "  \"style_archetype\": \"clean_cinematic|kinetic_karaoke|faceless_dark|cartoon_story|tech_hud|news_alert|minimal_aesthetic\",\n"
+                        + "  \"style_archetype\": \"app_promo|viral_kinetic|dark_suspense|desi_banter|warm_story|clean_cinematic|tech_hud|news_alert|minimal_aesthetic\",\n"
                         + "  \"caption_style\": \"center_pop|lower_third|top_hook|minimal|none\",\n"
+                        + "  \"transition_style\": \"whip_left|zoom_punch|cross_dissolve\",\n"
                         + "  \"show_top_header\": false,\n"
                         + "  \"show_equalizer\": false,\n"
                         + "  \"show_particles\": true,\n"
                         + "  \"motion_style\": \"fast_cut|ken_burns|smooth_drift|pulse_beat\",\n"
-                        + "  \"bgm_mood\": 1,\n"
-                        + "  \"theme\": 0,\n"
+                        + "  \"cut_cadence_sec\": 2.0,\n"
+                        + "  \"bgm_mood\": 2,\n"
+                        + "  \"theme\": 5,\n"
                         + "  \"contentFormat\": 0,\n"
                         + "  \"bg_hex_top\": \"#0B1020\",\n"
                         + "  \"bg_hex_bottom\": \"#1E1B4B\",\n"
                         + "  \"accent_hex\": \"#22D3EE\",\n"
                         + "  \"scenes\": [\n"
-                        + "    {\"badge\":\"HOOK\",\"duration_weight\":0.22,\"narration\":\"spoken voiceover line\",\"subtitle\":\"2-5 bold words\",\"visual\":\"detailed English photoreal/3D scene prompt matching the reference look, camera & lighting, zero text\"}\n"
+                        + "    {\"badge\":\"HOOK\",\"duration_weight\":0.16,\"narration\":\"short punchy spoken line\",\"subtitle\":\"3-5 bold words\",\"visual\":\"vivid English photoreal/3D scene prompt matching reference mood & camera framing, zero text\"}\n"
                         + "  ]\n"
                         + "}\n"
-                        + "Include 4 to 6 scenes suited to the reference video's rhythm. Use clean original wording (never clone trademarks verbatim).";
+                        + "Return 6 to 8 fast visual cuts (~1.2s to ~2.5s each).";
 
                 String raw = AiProviderClient.generateVisionOrText(prefs, prompt, bp.referenceFrames, 28000);
                 if (raw != null && !raw.trim().isEmpty()) {
@@ -224,7 +232,7 @@ public class VideoStyleCloner {
             } catch (Exception ignored) {}
         }
 
-        // Fallback if AI offline or malformed: preserve cloned palette/caption/motion blueprint cleanly!
+        // Fallback preserving cloned palette/transition/cadence blueprint
         String fallbackTopic = userGoal + (refTitle.isEmpty() ? "" : (" (" + refTitle + ")"));
         StoryScript fallback = null;
         if (AiProviderClient.hasAnyRemoteProvider(prefs)) {
@@ -253,9 +261,9 @@ public class VideoStyleCloner {
             ctxSb.append(")\n");
 
             long durUs = Math.max(1_000_000L, durMs * 1000L);
-            double[] pcts = {0.06, 0.24, 0.42, 0.60, 0.78, 0.92};
+            double[] pcts = {0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.94};
             for (double p : pcts) {
-                if (bp.referenceFrames.size() >= 6) break;
+                if (bp.referenceFrames.size() >= 10) break;
                 Bitmap b = mmr.getFrameAtTime((long) (durUs * p), MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
                 if (b != null) {
                     byte[] jpg = compressFrame(b, 512, 74);
@@ -275,6 +283,7 @@ public class VideoStyleCloner {
             List<int[]> frameThumbs = new ArrayList<>();
             long topR = 0, topG = 0, topB = 0, topN = 0;
             long botR = 0, botG = 0, botB = 0, botN = 0;
+            long lumaSum = 0, lumaN = 0;
             int bestAccent = Color.parseColor("#22D3EE");
             float bestSatScore = -1f;
 
@@ -293,6 +302,8 @@ public class VideoStyleCloner {
                     for (int x = 0; x < 24; x++) {
                         int c = px[y * 24 + x];
                         int r = Color.red(c), g = Color.green(c), b = Color.blue(c);
+                        lumaSum += (r * 30 + g * 59 + b * 11) / 100;
+                        lumaN++;
                         if (y < 8) { topR += r; topG += g; topB += b; topN++; }
                         else if (y >= 16) { botR += r; botG += g; botB += b; botN++; }
                         Color.colorToHSV(c, hsv);
@@ -305,8 +316,9 @@ public class VideoStyleCloner {
                 }
             }
 
+            if (lumaN > 0) bp.darkMode = (lumaSum / lumaN) < 120;
+
             if (topN > 0 && botN > 0) {
-                // Slightly deepen background colors so white overlay text retains high legibility
                 bp.colorBgTop = Color.rgb(
                         (int) Math.min(220, (topR / topN) * 0.72),
                         (int) Math.min(220, (topG / topN) * 0.72),
@@ -320,6 +332,7 @@ public class VideoStyleCloner {
 
             if (frameThumbs.size() >= 2) {
                 double diffSum = 0;
+                int sharpCuts = 0;
                 for (int i = 1; i < frameThumbs.size(); i++) {
                     int[] a = frameThumbs.get(i - 1);
                     int[] b = frameThumbs.get(i);
@@ -329,18 +342,26 @@ public class VideoStyleCloner {
                                 + Math.abs(Color.green(a[k]) - Color.green(b[k]))
                                 + Math.abs(Color.blue(a[k]) - Color.blue(b[k]));
                     }
-                    diffSum += d / (a.length * 765.0);
+                    double frameDelta = d / (a.length * 765.0);
+                    diffSum += frameDelta;
+                    if (frameDelta > 0.21) sharpCuts++;
                 }
                 bp.cutEnergy = (float) (diffSum / (frameThumbs.size() - 1));
-                if ("fast_cut".equals(motionHint) || bp.cutEnergy > 0.21f) {
+                if ("fast_cut".equals(motionHint) || sharpCuts >= 3 || bp.cutEnergy > 0.20f) {
                     bp.motionStyle = "fast_cut";
+                    bp.transitionStyle = "whip_left";
+                    bp.cutCadenceSec = 1.6f;
                     bp.captionStyle = "center_pop";
                     bp.showTopHeader = false;
                 } else if (bp.cutEnergy > 0.12f) {
                     bp.motionStyle = "pulse_beat";
+                    bp.transitionStyle = "zoom_punch";
+                    bp.cutCadenceSec = 2.0f;
                     bp.captionStyle = "center_pop";
                 } else {
                     bp.motionStyle = "ken_burns";
+                    bp.transitionStyle = "cross_dissolve";
+                    bp.cutCadenceSec = 2.4f;
                 }
             }
         } catch (Throwable ignored) {}
@@ -350,6 +371,10 @@ public class VideoStyleCloner {
         if (j == null || bp == null) return;
         bp.styleArchetype = j.optString("style_archetype", bp.styleArchetype);
         bp.captionStyle = j.optString("caption_style", bp.captionStyle);
+        bp.transitionStyle = j.optString("transition_style", bp.transitionStyle);
+        if (j.has("cut_cadence_sec")) {
+            bp.cutCadenceSec = Math.max(1.0f, Math.min(3.5f, (float) j.optDouble("cut_cadence_sec", bp.cutCadenceSec)));
+        }
         if (j.has("show_top_header")) bp.showTopHeader = j.optBoolean("show_top_header", bp.showTopHeader);
         if (j.has("show_equalizer")) bp.showEqualizer = j.optBoolean("show_equalizer", bp.showEqualizer);
         if (j.has("show_particles")) bp.showParticles = j.optBoolean("show_particles", bp.showParticles);

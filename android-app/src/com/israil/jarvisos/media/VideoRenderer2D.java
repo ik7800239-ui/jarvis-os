@@ -134,6 +134,10 @@ public class VideoRenderer2D {
 
         Bitmap frameBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(frameBmp);
+        Bitmap prevSceneFrame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas prevCanvas = new Canvas(prevSceneFrame);
+        boolean hasPrevSceneFrame = false;
+        int lastSceneIdx = 0;
 
         try {
             MediaCodec.BufferInfo vInfo = new MediaCodec.BufferInfo();
@@ -147,7 +151,7 @@ public class VideoRenderer2D {
             int frameIdx = 0;
 
             while (!vOutputDone || !aOutputDone) {
-                // 1. Render and push one 3D GPU frame per loop iteration
+                // 1. Render and push one 3D GPU frame per loop iteration with real scene-cut transition blending
                 if (!vInputDone) {
                     if (frameIdx >= totalFrames) {
                         vEnc.signalEndOfInputStream();
@@ -155,17 +159,26 @@ public class VideoRenderer2D {
                     } else {
                         float tSec = frameIdx / (float) FPS;
                         int sIdx = findSceneIndex(tSec, audio.sceneStartSec);
+                        if (sIdx != lastSceneIdx && frameIdx > 0) {
+                            prevCanvas.drawBitmap(frameBmp, 0, 0, null);
+                            hasPrevSceneFrame = true;
+                            lastSceneIdx = sIdx;
+                        }
                         float sProg = Math.max(0f, Math.min(1f, (tSec - audio.sceneStartSec[sIdx]) / Math.max(0.1f, audio.sceneDurSec[sIdx])));
                         float energy = audio.frameEnergy[Math.min(frameIdx, audio.frameEnergy.length - 1)];
 
-                        sceneEngine.drawFrame(canvas, width, height, script, sIdx, sProg, tSec, energy, preparedMedia.backdropFor(sIdx, sProg));
+                        sceneEngine.drawFrame(
+                                canvas, width, height, script, sIdx, sProg, tSec, energy,
+                                preparedMedia.backdropFor(sIdx, sProg),
+                                (sIdx > 0 && hasPrevSceneFrame) ? prevSceneFrame : null,
+                                audio.timelineWords);
                         long ptsNs = (frameIdx * 1_000_000_000L) / FPS;
                         eglInput.uploadBitmapAndSwap(frameBmp, ptsNs, energy);
                         frameIdx++;
 
                         if (cb != null && frameIdx % 10 == 0) {
                             int pct = 22 + (int) ((frameIdx / (float) totalFrames) * 68f);
-                            cb.onProgress(pct, "Rendering 3D GPU frame " + frameIdx + " / " + totalFrames);
+                            cb.onProgress(pct, "Rendering Studio frame " + frameIdx + " / " + totalFrames);
                         }
                     }
                 }
@@ -259,6 +272,7 @@ public class VideoRenderer2D {
         } finally {
             preparedMedia.release();
             frameBmp.recycle();
+            try { prevSceneFrame.recycle(); } catch (Exception ignored) {}
             try { eglInput.release(); } catch (Exception ignored) {}
             try { vEnc.stop(); vEnc.release(); } catch (Exception ignored) {}
             try { aEnc.stop(); aEnc.release(); } catch (Exception ignored) {}

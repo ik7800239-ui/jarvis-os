@@ -30,7 +30,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 6;
+    private static final int DB_VERSION = 7;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -157,6 +157,21 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 6) {
             seedMcpServers(db);
         }
+        if (oldVersion < 7) {
+            try {
+                seedProvider(db, "pollinations", "Pollinations Free AI (Zero-Key)", "Pollinations", "#06B6D4", "openai", "none",
+                        "https://text.pollinations.ai/openai",
+                        "https://text.pollinations.ai/models",
+                        "openai", 95,
+                        new String[]{"openai", "openai-fast", "mistral"});
+                setDefaultSetting(db, "tts_provider", "auto_neural");
+                setDefaultSetting(db, "elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV");
+                setDefaultSetting(db, "jarvis_voice_name", "hi-IN-MadhurNeural");
+                db.execSQL("UPDATE settings SET value='auto_neural' WHERE key='tts_provider' AND (value='' OR value='auto')");
+                db.execSQL("UPDATE settings SET value='K24eC7JpUgk8zMtQYrpV' WHERE key='elevenlabs_voice_id' AND (value='' OR value='21m00Tcm4TlvDq8ikWAM')");
+                db.execSQL("UPDATE settings SET value='hi-IN-MadhurNeural' WHERE key='jarvis_voice_name' AND (value='' OR value LIKE 'en-IN-Chirp3%')");
+            } catch (Exception ignored) {}
+        }
     }
 
     private void seedDefaults() {
@@ -272,6 +287,16 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                     "http://127.0.0.1:11434/api/tags",
                     "qwen2.5-coder:7b", 13,
                     new String[]{"qwen2.5-coder:7b"});
+
+            seedProvider(db, "pollinations", "Pollinations Free AI (Zero-Key)", "Pollinations", "#06B6D4", "openai", "none",
+                    "https://text.pollinations.ai/openai",
+                    "https://text.pollinations.ai/models",
+                    "openai", 95,
+                    new String[]{"openai", "openai-fast", "mistral"});
+
+            setDefaultSetting(db, "tts_provider", "auto_neural");
+            setDefaultSetting(db, "elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV");
+            setDefaultSetting(db, "jarvis_voice_name", "hi-IN-MadhurNeural");
 
             setDefaultSetting(db, "theme_id", "starry_night");
             setDefaultSetting(db, "ai_reply_language", "english");
@@ -551,6 +576,17 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         }
         db.update("threads", tv, "id=?", new String[]{tid});
         return cursorJsonFromValues(mid, tid, role, content, thought, thoughtMs, toolCalls, toolResults, editedFiles, steps, providerId, modelId, now, tokensIn, tokensOut);
+    }
+
+    public JSONObject exportThreadPackage(String tid) throws JSONException {
+        JSONObject th = getThread(tid);
+        if (th == null) return new JSONObject().put("ok", false);
+        JSONArray msgs = getMessages(tid);
+        return new JSONObject()
+                .put("ok", true)
+                .put("format", "jarvis_chat_v1")
+                .put("thread", th)
+                .put("messages", msgs);
     }
 
     public JSONObject upsertImportedThreadAndMessages(JSONObject exp) throws JSONException {
@@ -850,7 +886,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 cfg.put("keys_count", keys.size());
                 cfg.put("oauth_connected", !oauthTok.isEmpty());
                 boolean isLocal = "local".equals(cfg.optString("auth_type"));
-                cfg.put("connected", !keys.isEmpty() || !oauthTok.isEmpty() || (isLocal && "connected".equals(lastSt)));
+                boolean isNoAuth = "none".equals(cfg.optString("auth_type"));
+                cfg.put("connected", !keys.isEmpty() || !oauthTok.isEmpty() || isNoAuth || (isLocal && "connected".equals(lastSt)));
                 arr.put(cfg);
             }
         }

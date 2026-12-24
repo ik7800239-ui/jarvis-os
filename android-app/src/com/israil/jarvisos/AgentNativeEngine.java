@@ -322,7 +322,8 @@ public class AgentNativeEngine {
             JSONObject prov = db.getProvider(providerId);
             if (prov == null) return out.put("ok", false).put("message", "Unknown provider");
             String auth = pickKey(providerId);
-            if (auth.isEmpty() && !"local".equals(prov.optString("auth_type"))) {
+            String authType = prov.optString("auth_type");
+            if (auth.isEmpty() && !"local".equals(authType) && !"none".equals(authType)) {
                 return out.put("ok", false).put("message", "Not connected — add API key or Sign In")
                         .put("models", prov.optJSONArray("models"));
             }
@@ -968,7 +969,7 @@ public class AgentNativeEngine {
 
         // Build ordered ek-ke-baad-ek cascade across ALL models of ALL connected providers
         JSONObject prefObj = (!isAuto) ? db.getProvider(prefProv) : null;
-        boolean prefConnected = prefObj != null && (prefObj.optBoolean("connected", false) || "local".equals(prefObj.optString("auth_type")));
+        boolean prefConnected = prefObj != null && (prefObj.optBoolean("connected", false) || "local".equals(prefObj.optString("auth_type")) || "none".equals(prefObj.optString("auth_type")));
         if (!isAuto && !prefConnected && !autoSwitch) {
             throw new IllegalStateException("Selected provider '" + prefProv + "' is not connected yet (no API key or OAuth). Add its key in Settings -> API Providers or turn ON Auto Switch / Auto Mode.");
         }
@@ -1128,7 +1129,8 @@ public class AgentNativeEngine {
         String proto = prov.optString("protocol", "openai");
         String base = prov.getString("base_url").replaceAll("/+$", "");
         String auth = pickKey(pid);
-        if (auth.isEmpty() && !"local".equals(prov.optString("auth_type"))) {
+        String authType = prov.optString("auth_type");
+        if (auth.isEmpty() && !"local".equals(authType) && !"none".equals(authType)) {
             throw new IllegalStateException("No API key/OAuth token");
         }
         String token = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
@@ -2384,6 +2386,7 @@ public class AgentNativeEngine {
                 {"anthropic", "\\bsk-ant-[A-Za-z0-9_-]{20,}\\b", "provider", "Anthropic Claude"},
                 {"xai", "\\bxai-[A-Za-z0-9_-]{20,}\\b", "provider", "xAI Grok"},
                 {"huggingface", "\\bhf_[A-Za-z0-9]{20,}\\b", "provider_mcp", "HuggingFace"},
+                {"elevenlabs", "\\bsk_[A-Za-z0-9]{32,}\\b", "platform_mcp", "ElevenLabs"},
                 {"github", "\\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\\b", "oauth_mcp", "GitHub"},
                 {"vercel", "\\bvcp_[A-Za-z0-9]{20,}\\b", "platform_mcp", "Vercel"},
                 {"stripe", "\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\\b", "mcp", "Stripe"}
@@ -2410,6 +2413,9 @@ public class AgentNativeEngine {
                     }
                     if ("github".equals(pid)) {
                         db.setSecret("oauth_token:github_oauth", val);
+                    }
+                    if ("elevenlabs".equals(pid)) {
+                        db.setSetting("tts_provider", "auto_neural");
                     }
                     notes.append("[Auto-Vaulted: Saved ").append(label).append(" credential (").append(masked).append(") & activated immediately]\n");
                 }
@@ -2748,7 +2754,7 @@ public class AgentNativeEngine {
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version"))) {
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version"))) {
                     if (ensureOldTermuxBridgeUpgraded(b)) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
@@ -2958,7 +2964,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.4".equals(bVer)) {
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.5".equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3265,7 +3271,7 @@ public class AgentNativeEngine {
                     JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
                             .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                     .put("capabilities", new JSONObject())
-                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.4")));
+                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.5")));
                     HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
                     if (!ir.mcpSessionId.isEmpty()) {
                         hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
@@ -3343,7 +3349,7 @@ public class AgentNativeEngine {
                 JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
                         .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                 .put("capabilities", new JSONObject())
-                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.4")));
+                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.5")));
                 HttpResp ir = httpCall(ep, "POST", initRpc.toString(), null, 6000);
                 if (ir.code >= 200 && ir.code < 300) {
                     db.toggleMcpServer(sid, true);

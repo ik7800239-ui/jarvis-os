@@ -498,6 +498,7 @@
         <span id="hdrWsIcon" style="display:inline-flex"></span>
         <span>jarvis-os</span>
       </div>
+      <button class="hdr-icon" id="btnShareChatHdr" title="Share & Sign In" onclick="openShareChatSheet()"></button>
       <button class="hdr-icon" id="btnNewChatHdr" title="New Session" onclick="createNewThread()"></button>
     </header>
 
@@ -1059,6 +1060,7 @@ function hydrateStaticIcons() {
     icSocial: ico("instagram", 13, "#F472B6"),
     icQueuePill: ico("queue", 14, "#CBD5E1"),
     icStartAgy: agentSvg("antigravity", 16),
+    btnShareChatHdr: ico("share", 19, "#38BDF8"),
     btnNewChatHdr: ico("newchat", 20, "#FFFFFF"),
     btnQueueAdd: ico("queue", 17, "#CBD5E1"),
     btnPlus: ico("plus", 18, "#E2E8F0"),
@@ -2902,15 +2904,48 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "jarvis_voice") {
+    const tProv = state.settings.tts_provider || "auto_neural";
+    const elVid = state.settings.elevenlabs_voice_id || "K24eC7JpUgk8zMtQYrpV";
+    const edgeV = state.settings.jarvis_voice_name || "hi-IN-MadhurNeural";
+    const elevenVoices = [
+      ["K24eC7JpUgk8zMtQYrpV", "Viraj AI Narration", "Deep cinema & suspense Hindi/Hinglish (Default)"],
+      ["7b9mYhmnp0y2qSH1FnBL", "Bunty AI Characters", "Energetic desi promo, comedy & banter"],
+      ["nwuvEDGFwpyogO4zlBHp", "Laksh AI Storyteller", "Warm emotional Hindi narrative"]
+    ];
+    const edgeVoices = [
+      ["hi-IN-MadhurNeural", "Madhur (Hindi Male Neural)"],
+      ["hi-IN-SwaraNeural", "Swara (Hindi Female Neural)"],
+      ["en-IN-PrabhatNeural", "Prabhat (Indian English Male)"],
+      ["en-IN-NeerjaExpressiveNeural", "Neerja Expressive (Indian English)"]
+    ];
     html += `<div class="sub-card">
       <div class="s-row" style="padding:8px 0">
-        <span class="s-name">Jarvis Voice Mode</span>
+        <span class="s-name">Jarvis Neural Voice Mode</span>
         <label class="switch"><input type="checkbox" ${state.settings.jarvis_voice_enabled !== "0" ? "checked" : ""} onchange="toggleSettingFlag('jarvis_voice_enabled',this.checked)"><span class="slider"></span></label>
       </div>
       <div style="font-size:12px;color:var(--muted);margin:6px 0 10px">Mic Permission: <b>${perm.mic_granted ? 'Granted' : 'Off'}</b> • Floating Orb Overlay: <b>${perm.overlay_granted ? 'Granted' : 'Off'}</b></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn-ind" onclick="callBridge('speakText','JarvisOS voice active, bhai.')">Test Voice TTS</button>
-        <button class="btn-ghost" onclick="startVoiceMic()">Test Mic Listen</button>
+      <div style="font-weight:700;font-size:13px;margin:8px 0 6px">ElevenLabs Studio Hindi/Hinglish Voice Persona</div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+        ${elevenVoices.map(([vid, lbl, desc]) => `
+          <button class="${elVid===vid ? 'btn-ind' : 'btn-ghost'}" style="justify-content:space-between;text-align:left;padding:10px 12px"
+            onclick="selectJarvisVoiceUi('${esc(tProv)}','${vid}','${esc(edgeV)}')">
+            <span><b>${lbl}</b><br><span style="font-size:11px;opacity:.85">${desc} • <code>${vid}</code></span></span>
+            <span>${elVid===vid ? 'Active' : 'Select'}</span>
+          </button>`).join("")}
+      </div>
+      <div style="font-weight:700;font-size:13px;margin:10px 0 6px">Free Zero-Key Edge Neural v2 Voice (Automatic Fallback)</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+        ${edgeVoices.map(([ev, elbl]) =>
+          `<button class="${edgeV===ev ? 'btn-ind' : 'btn-ghost'}" style="font-size:12px;padding:7px 10px"
+            onclick="selectJarvisVoiceUi('${esc(tProv)}','${esc(elVid)}','${ev}')">${elbl}</button>`
+        ).join("")}
+      </div>
+      <div style="font-weight:700;font-size:13px;margin:10px 0 6px">Optional ElevenLabs API Key (<code>sk_...</code>)</div>
+      <input id="elKeyIn" class="field" type="password" placeholder="Paste ElevenLabs sk_... key (or paste directly in Chat)" />
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <button class="btn-ind" onclick="saveAndTestVoiceUi()">Save Key &amp; Test Voice</button>
+        <button class="btn-ghost" onclick="callBridge('speakText','Namaste bhai, JarvisOS studio human voice ab active hai.')">Test Live Voice</button>
+        <button class="btn-ghost" onclick="startVoiceMic()">Test Mic</button>
         <button class="btn-ghost" onclick="triggerFloatingOverlay()">Floating Orb</button>
       </div>
     </div>`;
@@ -3726,6 +3761,59 @@ window.onExternalAuthCompleted = function(prov, ok, msg) {
   const el = document.getElementById("gSignMsg");
   if (el && msg) el.textContent = msg;
 };
+
+window.onSharedChatOpened = function(tid, title) {
+  boot();
+  if (tid) {
+    switchView("chat");
+    selectThread(tid);
+    showToast("Opened shared chat: " + (title || "Chat"));
+  }
+};
+
+function selectJarvisVoiceUi(prov, elVid, edgeV) {
+  state.settings.tts_provider = prov || "auto_neural";
+  state.settings.elevenlabs_voice_id = elVid || "K24eC7JpUgk8zMtQYrpV";
+  state.settings.jarvis_voice_name = edgeV || "hi-IN-MadhurNeural";
+  callBridge("setVoiceConfig", state.settings.tts_provider, state.settings.elevenlabs_voice_id, state.settings.jarvis_voice_name, "");
+  openDetail("jarvis_voice", "Jarvis Voice");
+}
+
+function saveAndTestVoiceUi() {
+  const key = (document.getElementById("elKeyIn") ? document.getElementById("elKeyIn").value : "").trim();
+  const r = callBridge("setVoiceConfig", "auto_neural",
+    state.settings.elevenlabs_voice_id || "K24eC7JpUgk8zMtQYrpV",
+    state.settings.jarvis_voice_name || "hi-IN-MadhurNeural", key);
+  if (key && document.getElementById("elKeyIn")) document.getElementById("elKeyIn").value = "";
+  showToast(key ? "ElevenLabs Key saved & active!" : "Voice settings updated!");
+  callBridge("speakText", "Namaste bhai, Viraj studio voice ab bilkul ready hai.");
+}
+
+function openShareChatSheet() {
+  const activeAc = (state.saved_accounts || []).find(a => a.is_active);
+  const agy = state.agyStatus || {};
+  const signedLbl = agy.connected ? agy.email : (activeAc ? activeAc.email : "");
+  const tid = state.currentThreadId || (state.threads[0] && state.threads[0].id) || "";
+  document.getElementById("sheetTitle").textContent = "Sign In & Share Hub";
+  document.getElementById("sheetBody").innerHTML = `
+    <div class="sub-card" style="margin-bottom:10px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="min-width:0">
+          <b>${signedLbl ? esc(signedLbl) : "Zero-Key Ready on Any Phone"}</b>
+          <div style="font-size:12px;color:var(--muted)">${signedLbl ? "Google Account Signed In" : "Instant free chat active. Sign in with Google anytime:"}</div>
+        </div>
+        <button class="btn-ind" onclick="document.getElementById('bottomSheet').classList.remove('open');startGoogleOAuthFlowUi('youtube')">${signedLbl ? "Switch Google" : "Sign In Google"}</button>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <button class="btn-ind" style="grid-column:span 2" onclick="document.getElementById('bottomSheet').classList.remove('open');callBridge('shareChatExport','${esc(tid)}','html')">${ico("share",16,"#FFFFFF")} <span>Share Chat Card (HTML)</span></button>
+      <button class="btn-ghost" onclick="document.getElementById('bottomSheet').classList.remove('open');callBridge('shareChatExport','${esc(tid)}','summary')">Share Summary &amp; Link</button>
+      <button class="btn-ghost" onclick="document.getElementById('bottomSheet').classList.remove('open');callBridge('shareChatExport','${esc(tid)}','json')">Export .jarvischat File</button>
+      <button class="btn-ghost" style="grid-column:span 2" onclick="var r=JSON.parse(callBridge('shareChatExport','${esc(tid)}','copy_link')||'{}');showToast(r.message||'Copied!');document.getElementById('bottomSheet').classList.remove('open')">Copy Instant Open-Chat Link</button>
+      <button class="btn-ghost" style="grid-column:span 2;border-color:rgba(34,211,238,.4);color:#22D3EE" onclick="copyText('https://jarvis-app-one-amber.vercel.app');showToast('App Portal URL copied!')">Share JarvisOS APK Portal Link</button>
+    </div>`;
+  document.getElementById("bottomSheet").classList.add("open");
+}
 
 function saveAgentTok(aid) {
   const inp = document.getElementById("agin-" + aid);

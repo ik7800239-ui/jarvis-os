@@ -16,6 +16,9 @@ import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Procedural 3D perspective animation, AI depth parallax, and thumbnail rendering engine for JarvisOS Media.
@@ -53,6 +56,22 @@ public class SceneEngine2D {
         float audioEnergy,
         Bitmap customBackdrop
     ) {
+        drawFrame(c, w, h, script, sceneIdx, sceneProgress, globalTimeSec, audioEnergy, customBackdrop, null, null);
+    }
+
+    public void drawFrame(
+        Canvas c,
+        int w,
+        int h,
+        StoryScript script,
+        int sceneIdx,
+        float sceneProgress,
+        float globalTimeSec,
+        float audioEnergy,
+        Bitmap customBackdrop,
+        Bitmap prevSceneFrame,
+        List<EdgeTtsV2.WordTiming> timelineWords
+    ) {
         if (script == null || script.scenes.isEmpty()) return;
         int idx = Math.max(0, Math.min(sceneIdx, script.scenes.size() - 1));
         StoryScript.Scene scene = script.scenes.get(idx);
@@ -61,13 +80,27 @@ public class SceneEngine2D {
         float energy = Math.max(0f, Math.min(1f, audioEnergy));
         VideoStyleCloner.StyleBlueprint bp = script.blueprint;
 
+        String trStyle = bp != null ? bp.transitionStyle : "zoom_punch";
+        float trDur = 0.26f;
+        float sceneElapsed = Math.max(0f, sceneProgress * Math.max(1.2f, bp != null ? bp.cutCadenceSec : 2.0f));
+        float trT = (idx > 0 && prevSceneFrame != null && !prevSceneFrame.isRecycled() && sceneElapsed < trDur)
+                ? Math.max(0f, Math.min(1f, sceneElapsed / trDur)) : 1f;
+        float ease = 1f - (1f - trT) * (1f - trT) * (1f - trT);
+
+        c.save();
+        if (trT < 1f && "whip_left".equals(trStyle)) {
+            c.translate(w * (1f - ease), 0f);
+        } else if (trT < 1f && "zoom_punch".equals(trStyle)) {
+            float sc = 1.15f - 0.15f * ease;
+            c.scale(sc, sc, w * 0.5f, h * 0.5f);
+        }
+
         boolean hasCustomMedia = customBackdrop != null && !customBackdrop.isRecycled()
             && customBackdrop.getWidth() > 0 && customBackdrop.getHeight() > 0;
 
         if (hasCustomMedia) {
             drawKenBurnsBackdrop(c, w, h, customBackdrop, sceneProgress, idx, bp);
         } else {
-            // 1. Draw rich procedural background per theme
             switch (script.theme) {
                 case StoryScript.THEME_CYBER:
                     drawCyberBackground(c, w, h, scale, globalTimeSec, idx, energy);
@@ -90,41 +123,62 @@ public class SceneEngine2D {
                     break;
             }
             if (bp != null) {
-                // Blend cloned reference palette smoothly into procedural canvas
                 paint.reset();
                 paint.setShader(new LinearGradient(0, 0, 0, h,
-                        Color.argb(120, Color.red(bp.colorBgTop), Color.green(bp.colorBgTop), Color.blue(bp.colorBgTop)),
-                        Color.argb(145, Color.red(bp.colorBgBottom), Color.green(bp.colorBgBottom), Color.blue(bp.colorBgBottom)),
+                        Color.argb(128, Color.red(bp.colorBgTop), Color.green(bp.colorBgTop), Color.blue(bp.colorBgTop)),
+                        Color.argb(156, Color.red(bp.colorBgBottom), Color.green(bp.colorBgBottom), Color.blue(bp.colorBgBottom)),
                         Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, w, h, paint);
                 paint.setShader(null);
             }
 
-            // 2. Draw animated hero character / centerpiece (skip heavy character for clean minimal style)
             boolean drawHero = bp == null || !"minimal_aesthetic".equals(bp.styleArchetype);
             if (drawHero) {
                 float cx = w * 0.5f;
-                float cy = (h > w) ? h * 0.48f : h * 0.49f;
-                if (script.theme == StoryScript.THEME_COSMIC) {
+                float cy = (h > w) ? h * 0.44f : h * 0.46f;
+                boolean useGlassPromo = bp != null && ("app_promo".equals(bp.styleArchetype)
+                        || "viral_kinetic".equals(bp.styleArchetype)
+                        || "dark_suspense".equals(bp.styleArchetype)
+                        || "tech_hud".equals(bp.styleArchetype));
+                if (useGlassPromo || script.theme == StoryScript.THEME_KINETIC
+                        || script.theme == StoryScript.THEME_3D_POLY
+                        || script.theme == StoryScript.THEME_3D_CITY) {
+                    int acc = bp != null ? bp.colorAccent : Color.parseColor("#22D3EE");
+                    drawGlassStudioCard(c, w, h, cx, cy, scale, globalTimeSec, sceneProgress, scene, acc, energy);
+                } else if (script.theme == StoryScript.THEME_COSMIC) {
                     drawRocketAndAstronaut(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
                 } else if (script.theme == StoryScript.THEME_CYBER) {
                     drawCyberAvatar(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-                } else if (script.theme == StoryScript.THEME_KINETIC) {
-                    drawKineticEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-                } else if (script.theme == StoryScript.THEME_3D_POLY) {
-                    draw3DPolyCrystal(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-                } else if (script.theme == StoryScript.THEME_3D_CITY) {
-                    draw3DCineEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
                 } else {
                     drawCartoonHero(c, cx, cy, scale, globalTimeSec, scene.mood, energy, sceneProgress);
                 }
             }
         }
 
-        // 3. Conditional particles, content overlay, equalizer & header obeying cloned StyleBlueprint
+        c.restore();
+
+        // Blend outgoing previous scene cleanly for real cut transitions (whip_left | zoom_punch | cross_dissolve)
+        if (trT < 1f) {
+            paint.reset();
+            paint.setFilterBitmap(true);
+            if ("whip_left".equals(trStyle)) {
+                c.save();
+                c.translate(-w * ease, 0f);
+                paint.setAlpha((int) Math.max(0, Math.min(255, (1f - ease * 0.4f) * 255f)));
+                c.drawBitmap(prevSceneFrame, 0f, 0f, paint);
+                c.restore();
+            } else {
+                paint.setAlpha((int) Math.max(0, Math.min(255, (1f - ease) * 235f)));
+                c.drawBitmap(prevSceneFrame, 0f, 0f, paint);
+            }
+            paint.setAlpha(255);
+        }
+
+        drawCinemaVignette(c, w, h);
+
         boolean showParticles = (bp == null) || bp.showParticles;
-        boolean showEqualizer = (bp == null) || bp.showEqualizer;
-        boolean showHeader = (bp == null) || bp.showTopHeader;
+        boolean showEqualizer = (bp != null) && bp.showEqualizer;
+        boolean showHeader = (bp != null) && bp.showTopHeader;
 
         if (showParticles) {
             draw3DDepthParticles(c, w, h, scale, globalTimeSec, energy, script.theme);
@@ -136,23 +190,22 @@ public class SceneEngine2D {
             drawEqualizerBars(c, w, h, scale, globalTimeSec, energy, script.theme);
         }
 
+        int accentCol = bp != null ? bp.colorAccent : Color.parseColor("#22D3EE");
         if (showHeader) {
             drawTopOverlay(c, w, h, scale, script.title, scene.badge, sceneProgress, idx, script.scenes.size());
+        } else {
+            drawTopProgressHairline(c, w, scale, sceneProgress, idx, script.scenes.size(), accentCol);
         }
 
-        // 5. Dynamic cloned caption style (center_pop | top_hook | minimal | lower_third | none)
-        String capMode = bp != null ? bp.captionStyle : "lower_third";
-        int accentCol = bp != null ? bp.colorAccent : Color.parseColor("#7C3AED");
+        String capMode = bp != null ? bp.captionStyle : "center_pop";
         if (!"none".equals(capMode)) {
-            drawStyledCaption(c, w, h, scale, scene.subtitle, sceneProgress, capMode, accentCol);
+            if (!drawKaraokeCaption(c, w, h, scale, globalTimeSec, timelineWords, capMode, accentCol)) {
+                drawStyledCaption(c, w, h, scale, scene.subtitle, sceneProgress, capMode, accentCol);
+            }
         }
 
-        // 6. Fast-cut flash vs smooth fade-in polish
-        if (bp != null && "fast_cut".equals(bp.motionStyle) && sceneProgress < 0.06f) {
-            int flashA = (int) ((1f - sceneProgress / 0.06f) * 95f);
-            c.drawColor(Color.argb(Math.max(0, Math.min(255, flashA)), 255, 255, 255));
-        } else if (sceneProgress < 0.08f) {
-            int alpha = (int) ((1f - sceneProgress / 0.08f) * 140f);
+        if (idx == 0 && sceneProgress < 0.06f) {
+            int alpha = (int) ((1f - sceneProgress / 0.06f) * 120f);
             c.drawColor(Color.argb(Math.max(0, Math.min(255, alpha)), 6, 9, 18));
         }
     }
@@ -1173,5 +1226,192 @@ public class SceneEngine2D {
         c.drawOval(rect, paint);
         c.restore();
         paint.setStyle(Paint.Style.FILL);
+    }
+
+    private void drawCinemaVignette(Canvas c, int w, int h) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new RadialGradient(
+                w * 0.5f, h * 0.48f, Math.max(w, h) * 0.68f,
+                new int[]{Color.TRANSPARENT, Color.argb(42, 3, 6, 14), Color.argb(145, 2, 4, 10)},
+                new float[]{0.35f, 0.72f, 1.0f},
+                Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+    }
+
+    private void drawTopProgressHairline(Canvas c, int w, float s, float p, int idx, int total, int accentCol) {
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setColor(Color.argb(95, 255, 255, 255));
+        c.drawRect(0, 0, w, 4f * s, paint);
+        paint.setColor(accentCol);
+        float overall = (idx + p) / Math.max(1f, (float) total);
+        c.drawRect(0, 0, w * Math.max(0.02f, Math.min(1f, overall)), 5f * s, paint);
+    }
+
+    private void drawGlassStudioCard(
+        Canvas c, int w, int h, float cx, float cy, float s, float t, float p,
+        StoryScript.Scene scene, int accentCol, float energy
+    ) {
+        float cardW = Math.min(w * 0.84f, 520f * s);
+        float cardH = (h > w) ? 310f * s : 240f * s;
+        float bobY = (float) Math.sin(t * 2.2) * 8f * s;
+        float tiltDeg = (float) Math.sin(t * 1.4) * 2.4f;
+
+        c.save();
+        cam3d.save();
+        cam3d.rotateY((p - 0.5f) * 9f);
+        cam3d.rotateX(3.5f);
+        cam3d.getMatrix(camMatrix);
+        cam3d.restore();
+        camMatrix.preTranslate(-cx, -(cy + bobY));
+        camMatrix.postTranslate(cx, cy + bobY);
+        c.concat(camMatrix);
+        c.rotate(tiltDeg, cx, cy + bobY);
+
+        // Ambient glow behind card
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setShader(new RadialGradient(
+                cx, cy + bobY, cardW * 0.68f,
+                Color.argb((int) (105 + energy * 45), Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)),
+                Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy + bobY, cardW * 0.68f, paint);
+        paint.setShader(null);
+
+        // Frosted glass panel
+        rect.set(cx - cardW * 0.5f, cy - cardH * 0.5f + bobY, cx + cardW * 0.5f, cy + cardH * 0.5f + bobY);
+        paint.setShader(new LinearGradient(
+                rect.left, rect.top, rect.right, rect.bottom,
+                Color.argb(225, 16, 23, 42), Color.argb(235, 9, 13, 28),
+                Shader.TileMode.CLAMP));
+        c.drawRoundRect(rect, 32f * s, 32f * s, paint);
+        paint.setShader(null);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.6f * s);
+        paint.setColor(Color.argb(190, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
+        c.drawRoundRect(rect, 32f * s, 32f * s, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        // Subtle pill tag from scene badge
+        String badge = (scene.badge == null || scene.badge.trim().isEmpty()) ? "HIGHLIGHT" : scene.badge.trim().toUpperCase(Locale.US);
+        float pillW = Math.min(cardW - 48f * s, (badge.length() * 14f + 44f) * s);
+        RectF pill = new RectF(cx - pillW * 0.5f, rect.top + 30f * s, cx + pillW * 0.5f, rect.top + 68f * s);
+        paint.setColor(Color.argb(52, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
+        c.drawRoundRect(pill, 19f * s, 19f * s, paint);
+
+        textPaint.reset();
+        textPaint.setAntiAlias(true);
+        textPaint.setColor(accentCol);
+        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        textPaint.setTextSize(19f * s);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        c.drawText(badge, cx, pill.centerY() + 7f * s, textPaint);
+
+        // Bold Hero Title / Subtitle inside glass showcase
+        String headline = (scene.subtitle != null && !scene.subtitle.trim().isEmpty()) ? scene.subtitle.trim() : scene.narration;
+        if (headline != null && !headline.isEmpty()) {
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            textPaint.setTextSize(34f * s);
+            float boxW = cardW - 56f * s;
+            StaticLayout sl = StaticLayout.Builder
+                    .obtain(headline, 0, Math.min(headline.length(), 84), textPaint, (int) Math.max(80f, boxW))
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setLineSpacing(6f * s, 1.0f)
+                    .build();
+            c.save();
+            c.translate(cx - boxW * 0.5f, rect.centerY() - sl.getHeight() * 0.42f + 10f * s);
+            sl.draw(c);
+            c.restore();
+        }
+        c.restore();
+    }
+
+    private boolean drawKaraokeCaption(
+        Canvas c, int w, int h, float s, float tSec,
+        List<EdgeTtsV2.WordTiming> words, String capMode, int accentCol
+    ) {
+        if (words == null || words.isEmpty()) return false;
+        int activeIdx = -1;
+        for (int i = 0; i < words.size(); i++) {
+            EdgeTtsV2.WordTiming wt = words.get(i);
+            if (tSec >= wt.startSec - 0.04f && tSec <= wt.endSec + 0.08f) {
+                activeIdx = i;
+                break;
+            }
+            if (wt.startSec <= tSec) activeIdx = i;
+        }
+        if (activeIdx < 0) return false;
+
+        int winSize = 4;
+        int start = (activeIdx / winSize) * winSize;
+        int end = Math.min(words.size(), start + winSize);
+        if (start >= end) return false;
+
+        float fontSize = ("center_pop".equals(capMode) || "viral_kinetic".equals(capMode)) ? 42f * s : 33f * s;
+        float boxY = "top_hook".equals(capMode) ? h * 0.16f : ("lower_third".equals(capMode) ? h * 0.81f : h * 0.68f);
+
+        textPaint.reset();
+        textPaint.setAntiAlias(true);
+        textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        textPaint.setTextSize(fontSize);
+
+        float spaceW = textPaint.measureText(" ");
+        float totalW = 0f;
+        float[] ww = new float[end - start];
+        for (int i = start; i < end; i++) {
+            ww[i - start] = textPaint.measureText(words.get(i).word.toUpperCase(Locale.US));
+            totalW += ww[i - start];
+            if (i + 1 < end) totalW += spaceW;
+        }
+
+        // Scale down if 4 words exceed 86% width
+        float maxRowW = w * 0.86f;
+        if (totalW > maxRowW && totalW > 0f) {
+            float shrink = maxRowW / totalW;
+            textPaint.setTextSize(fontSize * shrink);
+            spaceW = textPaint.measureText(" ");
+            totalW = 0f;
+            for (int i = start; i < end; i++) {
+                ww[i - start] = textPaint.measureText(words.get(i).word.toUpperCase(Locale.US));
+                totalW += ww[i - start];
+                if (i + 1 < end) totalW += spaceW;
+            }
+        }
+
+        // Frosted pill behind phrase
+        float padX = 24f * s;
+        float padY = 16f * s;
+        rect.set((w - totalW) * 0.5f - padX, boxY - fontSize - padY * 0.6f, (w + totalW) * 0.5f + padX, boxY + padY * 0.9f);
+        paint.reset();
+        paint.setAntiAlias(true);
+        paint.setColor(Color.argb(185, 8, 12, 24));
+        c.drawRoundRect(rect, 22f * s, 22f * s, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.8f * s);
+        paint.setColor(Color.argb(120, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
+        c.drawRoundRect(rect, 22f * s, 22f * s, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        float x = (w - totalW) * 0.5f;
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        for (int i = start; i < end; i++) {
+            boolean isSpoken = (i == activeIdx);
+            String wordUpper = words.get(i).word.toUpperCase(Locale.US);
+            textPaint.setColor(isSpoken ? accentCol : Color.WHITE);
+            textPaint.setShadowLayer(isSpoken ? 14f * s : 6f * s, 0f, 3f * s, Color.BLACK);
+            float wWidth = ww[i - start];
+            c.save();
+            if (isSpoken) c.scale(1.10f, 1.10f, x + wWidth * 0.5f, boxY - fontSize * 0.3f);
+            c.drawText(wordUpper, x, boxY, textPaint);
+            c.restore();
+            x += wWidth + spaceW;
+        }
+        return true;
     }
 }

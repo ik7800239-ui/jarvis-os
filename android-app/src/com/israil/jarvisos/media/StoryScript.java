@@ -105,6 +105,7 @@ public class StoryScript {
                     .put("badge", sc.badge)
                     .put("narration", sc.narration)
                     .put("subtitle", sc.subtitle)
+                    .put("duration_weight", sc.durationWeight)
                     .put("visual", sc.visualPrompt == null ? "" : sc.visualPrompt));
             }
             obj.put("scenes", arr);
@@ -137,12 +138,12 @@ public class StoryScript {
         script.bgmMood = prefs.getBgm();
         script.durationSec = prefs.getDurationSec();
         JSONArray arr = parsed.getJSONArray("scenes");
-        for (int i = 0; i < Math.min(6, arr.length()); i++) {
+        for (int i = 0; i < Math.min(12, arr.length()); i++) {
             JSONObject sc = arr.getJSONObject(i);
             String narr = sc.getString("narration");
             float dw = (float) sc.optDouble("duration_weight", 1.0);
             script.scenes.add(new Scene(
-                sc.optString("badge", "SCENE " + (i + 1)),
+                sc.optString("badge", "SHOT " + (i + 1)),
                 narr,
                 sc.optString("subtitle", narr),
                 sc.optString("visual", ""),
@@ -301,14 +302,14 @@ public class StoryScript {
     public static StoryScript generateWithGeminiTopic(MediaPrefsAdapter prefs, String topic, int theme) {
         try {
             String langName = "en".equals(prefs.getLang()) ? "English" : "Hindi / natural Hinglish (spoken cleanly, Devanagari or crisp Roman Hindi)";
-            int wordsPerScene = Math.max(12, Math.min(26, prefs.getDurationSec() / 2));
-            String prompt = "You are a top viral Shorts/Reels director inspired by OpenMontage storytelling. "
-                + "Write a completely original, high-retention 4-scene cinematic video script in " + langName
+            int wordsPerScene = Math.max(8, Math.min(18, prefs.getDurationSec() / 3));
+            String prompt = "You are a top viral Shorts/Reels director and ad film editor. "
+                + "Write a completely original, high-retention 6-scene fast-cut promo video script in " + langName
                 + " (~" + prefs.getDurationSec() + " seconds total, ~" + wordsPerScene + " words per scene) specifically tailored to:\n" + topic
-                + "\nStructure: Scene 1 = Pattern-Interrupt Hook, Scene 2 = Core Twist/Insight, Scene 3 = Visual Proof/Action, Scene 4 = Memorable Payoff/CTA. "
+                + "\nStructure: Shot 1 = Hook, Shot 2 = Problem/Twist, Shot 3 = Feature Reveal, Shot 4 = Proof/Action, Shot 5 = Benefit Climax, Shot 6 = Sharp CTA. "
                 + "Return STRICT JSON only: "
-                + "{\"title\":\"short catchy title\",\"scenes\":[{\"badge\":\"SCENE 1\",\"narration\":\"engaging spoken line\",\"subtitle\":\"bold 3-5 word caption\",\"visual\":\"detailed English photoreal/3D image prompt with camera lighting & subject, zero text inside image\"}]} "
-                + "with exactly 4 scenes. NEVER output generic filler.";
+                + "{\"title\":\"short catchy title\",\"scenes\":[{\"badge\":\"HOOK\",\"duration_weight\":1.0,\"narration\":\"engaging natural spoken line\",\"subtitle\":\"bold 3-5 word caption\",\"visual\":\"detailed English photoreal/3D image prompt with camera lighting & subject, zero text inside image\"}]} "
+                + "with 6 fast brisk scenes. NEVER output generic filler.";
 
             String raw = AiProviderClient.generateTextSimple(prefs, prompt, 24000);
             if (raw != null && !raw.trim().isEmpty()) {

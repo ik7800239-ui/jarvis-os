@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Bundle;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.ByteBuffer;
@@ -12,13 +13,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Generates per-scene voiceover PCM (44100 Hz mono) 100% offline via Android TextToSpeech,
- * with melodic synth cue fallback if device TTS data is unavailable.
+ * Generates per-scene voiceover PCM (44100 Hz mono) + exact word timings for karaoke captions.
+ * Primary: ElevenLabs Studio (Viraj/Bunty/Laksh) & Free Microsoft Edge Online Neural v2.
+ * Offline Fallback: Natural high-quality Indian/Hindi local Android voice (never raw chimes when TTS works).
  */
 public class VoiceSynthEngine {
 
@@ -27,6 +30,8 @@ public class VoiceSynthEngine {
     public static class SceneAudio {
         public short[] samples44k;
         public float durationSec;
+        public final List<EdgeTtsV2.WordTiming> words = new ArrayList<>();
+        public String provider = "edge_neural";
     }
 
     public static List<SceneAudio> synthesizeScenes(Context ctx, MediaPrefsAdapter prefs, StoryScript script) {
@@ -36,26 +41,23 @@ public class VoiceSynthEngine {
 
         TextToSpeechWrapper tts = null;
         try {
-            boolean skipNeuralThisRun = false;
             for (int i = 0; i < script.scenes.size(); i++) {
                 StoryScript.Scene sc = script.scenes.get(i);
                 short[] pcm = null;
+                List<EdgeTtsV2.WordTiming> wordList = new ArrayList<>();
+                String usedProvider = "offline_tts";
 
-                // 1. Primary: Natural Neural HD Voice (ElevenLabs / OpenAI / Gemini AI Studio TTS -> 44.1kHz)
-                if (!skipNeuralThisRun) {
-                    try {
-                        short[] neural24k = NeuralTtsEngine.synthesize24kPcm(ctx, prefs, sc.narration);
-                        if (neural24k != null && neural24k.length >= 2400) {
-                            pcm = resampleMono(neural24k, NeuralTtsEngine.SAMPLE_RATE, TARGET_RATE);
-                        } else {
-                            skipNeuralThisRun = true;
-                        }
-                    } catch (Exception ignored) {
-                        skipNeuralThisRun = true;
+                // 1. Primary: ElevenLabs Studio / Edge Online Neural v2 / Gemini HD -> 44.1kHz + word timings
+                try {
+                    NeuralTtsEngine.SynthResult neural = NeuralTtsEngine.synthesizeWithWords(ctx, prefs, sc.narration);
+                    if (neural != null && neural.pcm24k != null && neural.pcm24k.length >= 2400) {
+                        pcm = resampleMono(neural.pcm24k, NeuralTtsEngine.SAMPLE_RATE, TARGET_RATE);
+                        wordList.addAll(neural.words);
+                        usedProvider = neural.provider != null ? neural.provider : "edge_neural";
                     }
-                }
+                } catch (Exception ignored) {}
 
-                // 2. Offline Fallback ONLY if Neural HD TTS is unavailable
+                // 2. Offline Fallback ONLY if Neural TTS could not synthesize
                 if (pcm == null || pcm.length < TARGET_RATE / 2) {
                     if (tts == null) tts = new TextToSpeechWrapper(ctx, prefs);
                     if (tts.isReady()) {
@@ -69,17 +71,25 @@ public class VoiceSynthEngine {
                 }
 
                 if (pcm == null || pcm.length < TARGET_RATE / 2) {
-                    float estSec = Math.max(3.2f, Math.min(7.5f, sc.narration.length() / 11f));
-                    pcm = generateChimeCue(estSec, i);
+                    float estSec = Math.max(1.8f, Math.min(4.8f, sc.narration.length() / 13f));
+                    pcm = new short[(int) (estSec * TARGET_RATE)];
+                    usedProvider = "silent_caption";
                 }
 
-                int tail = (int) (0.35f * TARGET_RATE);
+                if (wordList.isEmpty()) {
+                    float speechDur = pcm.length / (float) TARGET_RATE;
+                    wordList.addAll(NeuralTtsEngine.estimateWordTimings(sc.narration, speechDur));
+                }
+
+                int tail = (int) (0.22f * TARGET_RATE);
                 short[] padded = new short[pcm.length + tail];
                 System.arraycopy(pcm, 0, padded, 0, pcm.length);
 
                 SceneAudio sa = new SceneAudio();
                 sa.samples44k = padded;
                 sa.durationSec = padded.length / (float) TARGET_RATE;
+                sa.words.addAll(wordList);
+                sa.provider = usedProvider;
                 out.add(sa);
             }
         } finally {
@@ -88,19 +98,38 @@ public class VoiceSynthEngine {
         return out;
     }
 
-    private static short[] generateChimeCue(float sec, int sceneIdx) {
-        int n = (int) (sec * TARGET_RATE);
-        short[] out = new short[n];
-        double[] freqs = {523.25, 587.33, 659.25, 783.99};
-        double f0 = freqs[sceneIdx % freqs.length];
-        double f1 = freqs[(sceneIdx + 2) % freqs.length];
-        for (int i = 0; i < n; i++) {
-            double t = i / (double) TARGET_RATE;
-            double env = t < 0.05 ? (t / 0.05) : Math.exp(-(t - 0.05) * 3.2);
-            double wave = 0.55 * Math.sin(2 * Math.PI * f0 * t) + 0.35 * Math.sin(2 * Math.PI * f1 * t);
-            out[i] = (short) (wave * env * 7500);
-        }
-        return out;
+    public static void selectBestNaturalTtsVoice(TextToSpeech tts, Locale preferredLocale) {
+        if (tts == null) return;
+        try {
+            int res = tts.setLanguage(preferredLocale);
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts.setLanguage(new Locale("en", "IN"));
+            }
+            Set<Voice> voices = tts.getVoices();
+            if (voices == null || voices.isEmpty()) return;
+            Voice best = null;
+            int bestScore = -1;
+            String wantLang = preferredLocale != null ? preferredLocale.getLanguage() : "hi";
+            for (Voice v : voices) {
+                if (v == null || v.getLocale() == null) continue;
+                String name = v.getName() != null ? v.getName().toLowerCase(Locale.US) : "";
+                String lang = v.getLocale().getLanguage();
+                if (!lang.equals(wantLang) && !"hi".equals(lang) && !"en".equals(lang)) continue;
+                Set<String> feats = v.getFeatures();
+                boolean notInstalled = feats != null && feats.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
+                if (notInstalled) continue;
+                int score = v.getQuality();
+                if (lang.equals(wantLang)) score += 300;
+                if ("IN".equalsIgnoreCase(v.getLocale().getCountry())) score += 200;
+                if (name.contains("local") || !v.isNetworkConnectionRequired()) score += 80;
+                if (name.contains("hid") || name.contains("in-x")) score += 60;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = v;
+                }
+            }
+            if (best != null) tts.setVoice(best);
+        } catch (Exception ignored) {}
     }
 
     public static short[] readWavAs44kMono(File wavFile) {
@@ -176,13 +205,10 @@ public class VoiceSynthEngine {
             AtomicBoolean ok = new AtomicBoolean(false);
             tts = new TextToSpeech(ctx.getApplicationContext(), status -> {
                 if (status == TextToSpeech.SUCCESS) {
-                    Locale loc = "en".equals(prefs.getLang()) ? Locale.US : new Locale("hi", "IN");
-                    int res = tts.setLanguage(loc);
-                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts.setLanguage(Locale.US);
-                    }
-                    tts.setSpeechRate(prefs.getTtsSpeedPct() / 100f);
-                    tts.setPitch(prefs.getTtsPitchPct() / 100f);
+                    Locale loc = "en".equals(prefs.getLang()) ? new Locale("en", "IN") : new Locale("hi", "IN");
+                    selectBestNaturalTtsVoice(tts, loc);
+                    tts.setSpeechRate(Math.max(0.88f, Math.min(1.25f, prefs.getTtsSpeedPct() / 100f)));
+                    tts.setPitch(Math.max(0.88f, Math.min(1.15f, prefs.getTtsPitchPct() / 100f)));
                     ok.set(true);
                 }
                 initLatch.countDown();

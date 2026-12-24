@@ -116,6 +116,8 @@ class ProviderClient:
             return "api_key", keys[0]
         if provider.get("auth_type") == "local":
             return "local", "ollama"
+        if provider.get("auth_type") == "none":
+            return "no_auth", ""
         return "none", ""
 
     def _http_json(
@@ -167,7 +169,7 @@ class ProviderClient:
             raise ProviderError(f"Unknown provider: {provider_id}")
         auth_kind, token = self._resolve_auth(provider)
         fallback = provider.get("fallback_models", [])
-        if auth_kind == "none" and provider.get("auth_type") != "local":
+        if auth_kind == "none" and provider.get("auth_type") not in ("local", "none"):
             return {"ok": False, "source": "fallback", "models": fallback, "message": "Not connected yet (add API key or Sign In)"}
 
         proto = provider.get("protocol", "openai")
@@ -535,6 +537,8 @@ class FailoverRouter:
 
     def _is_connected(self, prov: dict[str, Any]) -> bool:
         pid = prov["id"]
+        if prov.get("auth_type") == "none":
+            return True
         if prov.get("auth_type") == "local":
             # Only treat Ollama as auto-connected if its last status succeeded
             return "connected" in str(prov.get("last_status", "")).lower()

@@ -237,6 +237,23 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
         ],
         "priority": 13,
     },
+    {
+        "id": "pollinations",
+        "name": "Pollinations Free AI (Zero-Key)",
+        "short": "Pollinations",
+        "color": "#06B6D4",
+        "logo": "pollinations",
+        "protocol": "openai",
+        "auth_type": "none",
+        "base_url": "https://text.pollinations.ai/openai",
+        "models_url": "https://text.pollinations.ai/models",
+        "default_model": "openai",
+        "fallback_models": [
+            {"id": "openai", "name": "OpenAI GPT Zero-Key", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "openai-fast", "name": "OpenAI Fast Zero-Key", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+        ],
+        "priority": 95,
+    },
 ]
 
 # 44 Built-in Themes matching complete Light & Dark palette variety
@@ -450,7 +467,12 @@ def load_full_provider_catalog() -> list[dict[str, Any]]:
             with gzip.open(cat_path, "rt", encoding="utf-8") as fh:
                 data = json.load(fh)
             if isinstance(data, list) and data:
-                return data
+                by_id = {str(item.get("id") or ""): item for item in data if isinstance(item, dict) and item.get("id")}
+                merged = list(data)
+                for bp in BUILTIN_PROVIDERS:
+                    if bp.get("id") and bp["id"] not in by_id:
+                        merged.append(bp)
+                return merged
         except Exception:
             pass
     return BUILTIN_PROVIDERS
