@@ -61,11 +61,13 @@ class TestDesktopParity(unittest.TestCase):
 
     def test_external_auth_always_uses_external_browser(self) -> None:
         opened: list[str] = []
-        with patch("jarvis_os_gui.desktop_bridge.open_url_in_external_browser", side_effect=lambda u: opened.append(u) or True):
+        with patch("jarvis_os_gui.desktop_bridge.open_url_in_external_browser", side_effect=lambda u: opened.append(u) or True), \
+             patch("jarvis_os_gui.desktop_bridge.wait_google_pkce_callback", return_value={"ok": True, "email": "test@example.com"}):
             self.bridge.dispatch("openExternalAuthUrl", ["https://accounts.google.com/o/oauth2/v2/auth", "google_oauth"])
             self.bridge.dispatch("openOAuthUrl", ["https://github.com/login/device"])
             self.bridge.dispatch("openInExternalBrowser", ["https://vercel.com"])
             res = json.loads(self.bridge.dispatch("startGooglePkceExternalAuth", ["test-client-id.apps.googleusercontent.com"]))
+            threading.Event().wait(0.05)
         self.assertTrue(res["ok"])
         self.assertEqual(len(opened), 4)
         self.assertTrue(any("accounts.google.com" in u for u in opened))
@@ -299,6 +301,29 @@ class TestDesktopParity(unittest.TestCase):
         bundle = collect_local_device_bundle(db=self.db, vault=self.vault)
         self.assertTrue(bundle["ok"])
         self.assertIn("gsk_unit_test_abc", bundle["provider_keys"].get("groq", []))
+
+        # Verify companion sync & bridge client parity methods work safely
+        comp_res = json.loads(self.bridge.dispatch("syncGoogleFromCompanion", []))
+        self.assertTrue(comp_res["ok"])
+        with patch("jarvis_os_gui.desktop_bridge.open_url_in_external_browser", return_value=True), \
+             patch("jarvis_os_gui.desktop_bridge.wait_google_pkce_callback", return_value={"ok": True, "email": "test@example.com"}):
+            relay_res = json.loads(self.bridge.dispatch("startJarvisAiGoogleSignIn", ["youtube"]))
+            self.assertTrue(relay_res["ok"])
+            self.assertEqual(relay_res["mode"], "loopback_pkce")
+            threading.Event().wait(0.05)
+
+        # Verify /api/integrations/google + collect_local_device_bundle_standalone in Termux Bridge
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "jarvis_bridge_mod",
+            str(ROOT_DIR / "android-app" / "assets" / "bridge" / "jarvis_bridge.py"),
+        )
+        assert spec and spec.loader
+        jb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(jb)
+        jb_bundle = jb.collect_local_device_bundle_standalone()
+        self.assertTrue(jb_bundle["ok"])
+        self.assertIn("oauth_tokens", jb_bundle)
 
 
 if __name__ == "__main__":

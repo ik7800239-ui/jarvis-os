@@ -1394,7 +1394,7 @@ def call_http_mcp(
                 _, sid_hdr = _post("initialize", {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "jarvis-os", "version": "7.9.2"},
+                    "clientInfo": {"name": "jarvis-os", "version": "7.9.3"},
                 })
                 if sid_hdr:
                     hdrs["Mcp-Session-Id"] = sid_hdr

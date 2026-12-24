@@ -1439,28 +1439,54 @@ def collect_local_device_bundle_standalone() -> dict[str, Any]:
             if k not in arr:
                 arr.append(k)
 
-    # Decrypt ~/.jarvis-os/vault.json using SecretVault XOR scheme if present
-    vpath = Path(os.environ.get("JARVIS_OS_HOME", home / ".jarvis-os")) / "vault.json"
-    if vpath.is_file():
+    def _xor_vault_load() -> dict[str, Any]:
+        vpath = Path(os.environ.get("JARVIS_OS_HOME", home / ".jarvis-os")) / "vault.json"
+        if not vpath.is_file():
+            return {"providers": {}, "oauth": {}, "platforms": {}}
         try:
             wrapper = json.loads(vpath.read_text(encoding="utf-8"))
             if "enc" in wrapper:
                 pad = hashlib.sha256(f"{os.getuid()}:{home}:jarvis-os-local-vault-v1".encode("utf-8")).digest()
                 raw = base64.urlsafe_b64decode(wrapper["enc"].encode("ascii"))
                 dec = bytes(b ^ pad[i % len(pad)] for i, b in enumerate(raw))
-                vd = json.loads(dec.decode("utf-8"))
-            else:
-                vd = wrapper
-            for pid, keys in (vd.get("providers") or {}).items():
-                for k in (keys or []):
-                    _add_prov(pid, k)
-            for pl, ps in (vd.get("platforms") or {}).items():
-                if isinstance(ps, dict):
-                    tok = ps.get("token") or ps.get("api_key") or ps.get("access_key") or ""
-                    if tok:
-                        platforms[pl] = json.dumps(ps) if len(ps) > 1 else str(tok)
-            if (vd.get("oauth") or {}).get("google_oauth"):
-                oauth_tokens["google_oauth"] = vd["oauth"]["google_oauth"]
+                return json.loads(dec.decode("utf-8"))
+            return wrapper
+        except Exception:
+            return {"providers": {}, "oauth": {}, "platforms": {}}
+
+    vd = _xor_vault_load()
+    for pid, keys in (vd.get("providers") or {}).items():
+        for k in (keys or []):
+            _add_prov(pid, k)
+    for pl, ps in (vd.get("platforms") or {}).items():
+        if isinstance(ps, dict):
+            tok = ps.get("token") or ps.get("api_key") or ps.get("access_key") or ""
+            if tok:
+                platforms[pl] = json.dumps(ps) if len(ps) > 1 else str(tok)
+    if (vd.get("oauth") or {}).get("google_oauth"):
+        oauth_tokens["google_oauth"] = vd["oauth"]["google_oauth"]
+
+    # Also read jarvis-core/data/google_oauth.json & ~/.gemini/oauth_creds.json if present
+    jc_gauth = home / "projects" / "jarvis-core" / "data" / "google_oauth.json"
+    if jc_gauth.is_file() and "google_oauth" not in oauth_tokens:
+        try:
+            gf = json.loads(jc_gauth.read_text(encoding="utf-8"))
+            if gf.get("accessToken") or gf.get("refreshToken"):
+                oauth_tokens["google_oauth"] = {
+                    "access_token": str(gf.get("accessToken") or ""),
+                    "refresh_token": str(gf.get("refreshToken") or ""),
+                    "client_id": str(gf.get("clientId") or ""),
+                    "email": str(gf.get("email") or ""),
+                    "name": str(gf.get("name") or ""),
+                }
+        except Exception:
+            pass
+    gem_oauth = home / ".gemini" / "oauth_creds.json"
+    if gem_oauth.is_file() and "google_oauth" not in oauth_tokens:
+        try:
+            go = json.loads(gem_oauth.read_text(encoding="utf-8"))
+            if go.get("access_token") or go.get("refresh_token"):
+                oauth_tokens["google_oauth"] = go
         except Exception:
             pass
 
@@ -1516,6 +1542,14 @@ def collect_local_device_bundle_standalone() -> dict[str, Any]:
                     aks = jd["client"][0].get("api_key") or []
                     if aks and aks[0].get("current_key"):
                         platforms["firebase"] = str(aks[0]["current_key"])
+                    for c_item in (jd.get("client") or []):
+                        pkg_n = (((c_item.get("client_info") or {}).get("android_client_info") or {}).get("package_name") or "")
+                        if pkg_n == "com.israil.jarvisos":
+                            for oc in (c_item.get("oauth_client") or []):
+                                if oc.get("client_type") == 1 and oc.get("client_id"):
+                                    settings_out["google_oauth_android_client_id"] = str(oc["client_id"])
+                                    settings_out["google_oauth_client_id"] = str(oc["client_id"])
+                                    break
             except Exception:
                 pass
 
@@ -1544,7 +1578,7 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
             pass
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.2"}}}).encode("utf-8")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.3"}}}).encode("utf-8")
         req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
         with urllib.request.urlopen(req, timeout=6) as r:
             if r.status < 300:
@@ -1641,7 +1675,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.2", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.3", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            return
+        if path == "/api/integrations/google":
+            b = collect_local_device_bundle_standalone()
+            go = (b.get("oauth_tokens") or {}).get("google_oauth") or {}
+            self._send(200, {
+                "ok": True,
+                "connected": bool(go.get("access_token") or go.get("refresh_token")),
+                "email": go.get("email", ""),
+                "name": go.get("name", ""),
+                "channel_name": go.get("channel_name", ""),
+                "client_id": go.get("client_id", ""),
+            })
             return
         if path == "/api/vault/local-sync":
             self._send(200, collect_local_device_bundle_standalone())
@@ -1744,6 +1790,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "message": (f"Instagram signed in as @{u}!" if u else "Instagram session verified") if ok else ("Enter 2FA / Email verification code from Instagram & tap Login again." if needs_code else err_t),
                 "error": "" if ok else err_t,
             })
+            return
+
+        if path == "/api/integrations/google":
+            home = Path.home()
+            vpath = Path(os.environ.get("JARVIS_OS_HOME", home / ".jarvis-os")) / "vault.json"
+            vpath.parent.mkdir(parents=True, exist_ok=True)
+            pad = hashlib.sha256(f"{os.getuid()}:{home}:jarvis-os-local-vault-v1".encode("utf-8")).digest()
+            vd: dict[str, Any] = {"providers": {}, "oauth": {}, "platforms": {}}
+            if vpath.is_file():
+                try:
+                    w = json.loads(vpath.read_text(encoding="utf-8"))
+                    vd = json.loads(bytes(b ^ pad[i % len(pad)] for i, b in enumerate(base64.urlsafe_b64decode(w["enc"].encode("ascii")))).decode("utf-8")) if "enc" in w else w
+                except Exception:
+                    pass
+            tok_acc = str(body.get("accessToken") or body.get("access_token") or "").strip()
+            tok_ref = str(body.get("refreshToken") or body.get("refresh_token") or "").strip()
+            tok_cid = str(body.get("clientId") or body.get("client_id") or "").strip()
+            prev = (vd.get("oauth") or {}).get("google_oauth") or {}
+            merged = {
+                **prev,
+                "access_token": tok_acc or str(prev.get("access_token") or ""),
+                "refresh_token": tok_ref or str(prev.get("refresh_token") or ""),
+                "client_id": tok_cid or str(prev.get("client_id") or ""),
+                "email": str(body.get("email") or prev.get("email") or ""),
+                "name": str(body.get("name") or prev.get("name") or ""),
+                "channel_name": str(body.get("channelName") or body.get("channel_name") or prev.get("channel_name") or ""),
+                "scope": str(body.get("scope") or prev.get("scope") or ""),
+                "obtained_at": time.time(),
+            }
+            vd.setdefault("oauth", {})["google_oauth"] = merged
+            raw_b = json.dumps(vd, ensure_ascii=False).encode("utf-8")
+            enc_s = base64.urlsafe_b64encode(bytes(b ^ pad[i % len(pad)] for i, b in enumerate(raw_b))).decode("ascii")
+            vpath.write_text(json.dumps({"v": 1, "enc": enc_s}, indent=2), encoding="utf-8")
+            try:
+                os.chmod(vpath, 0o600)
+            except OSError:
+                pass
+            jc_dir = home / "projects" / "jarvis-core" / "data"
+            if jc_dir.is_dir():
+                try:
+                    gf = jc_dir / "google_oauth.json"
+                    gcur = json.loads(gf.read_text(encoding="utf-8")) if gf.is_file() else {}
+                    gcur.update({
+                        "connected": bool(merged["access_token"] or merged["refresh_token"]),
+                        "email": merged["email"],
+                        "name": merged["name"],
+                        "clientId": merged["client_id"],
+                        "accessToken": merged["access_token"],
+                        "refreshToken": merged["refresh_token"],
+                        "scope": merged["scope"],
+                        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+                    gf.write_text(json.dumps(gcur, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+            self._send(200, {"ok": True, "connected": bool(merged["access_token"] or merged["refresh_token"]), "email": merged["email"]})
             return
 
         if path == "/api/mcp/oauth/prepare":

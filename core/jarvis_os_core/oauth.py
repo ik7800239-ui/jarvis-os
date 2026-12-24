@@ -148,6 +148,26 @@ def detect_local_google_client() -> dict[str, str]:
     return {"client_id": "113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com", "client_secret": "", "project_id": "useful-matter-516602-e4", "source": "installed_default"}
 
 
+class _ReusableOAuthHTTPServer(http.server.HTTPServer):
+    allow_reuse_address = True
+
+
+_ACTIVE_OAUTH_SERVER_LOCK = threading.Lock()
+_ACTIVE_OAUTH_SERVER: http.server.HTTPServer | None = None
+
+
+def stop_active_google_oauth_server() -> None:
+    global _ACTIVE_OAUTH_SERVER
+    with _ACTIVE_OAUTH_SERVER_LOCK:
+        srv = _ACTIVE_OAUTH_SERVER
+        _ACTIVE_OAUTH_SERVER = None
+    if srv is not None:
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+
+
 def wait_google_pkce_callback(
     vault: SecretVault,
     client_id: str,
@@ -221,9 +241,12 @@ def wait_google_pkce_callback(
                 raw_e = he.read().decode("utf-8", errors="replace")[:400]
                 try:
                     ej = json.loads(raw_e)
-                    result["error"] = ej.get("error_description") or ej.get("error") or raw_e
+                    err_txt = ej.get("error_description") or ej.get("error") or raw_e
                 except Exception:
-                    result["error"] = raw_e
+                    err_txt = raw_e
+                if "client_secret" in str(err_txt).lower():
+                    err_txt += " — Paste Client Secret from Google Cloud Console in Settings (or sync from JARVIS AI)."
+                result["error"] = err_txt
             except Exception as exc:
                 result["error"] = str(exc)
             done_evt.set()
@@ -231,10 +254,30 @@ def wait_google_pkce_callback(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = http.server.HTTPServer(("127.0.0.1", port), CallbackHandler)
-    t = threading.Thread(target=lambda: server.handle_request(), daemon=True)
+    stop_active_google_oauth_server()
+    server = _ReusableOAuthHTTPServer(("127.0.0.1", port), CallbackHandler)
+    server.timeout = 0.4
+    with _ACTIVE_OAUTH_SERVER_LOCK:
+        _ACTIVE_OAUTH_SERVER = server
+    deadline = time.time() + timeout_sec
+
+    def _serve() -> None:
+        while not done_evt.is_set() and time.time() < deadline:
+            with _ACTIVE_OAUTH_SERVER_LOCK:
+                if _ACTIVE_OAUTH_SERVER is not server:
+                    break
+            try:
+                server.handle_request()
+            except Exception:
+                break
+        done_evt.set()
+
+    t = threading.Thread(target=_serve, daemon=True)
     t.start()
     done_evt.wait(timeout_sec)
+    with _ACTIVE_OAUTH_SERVER_LOCK:
+        if _ACTIVE_OAUTH_SERVER is server:
+            _ACTIVE_OAUTH_SERVER = None
     try:
         server.server_close()
     except Exception:
@@ -292,7 +335,7 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
     import urllib.error
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.2"}}}).encode("utf-8")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.3"}}}).encode("utf-8")
         req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
         with urllib.request.urlopen(req, timeout=6) as r:
             if r.status < 300:

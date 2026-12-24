@@ -5,7 +5,9 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.text.Html;
 import android.util.Base64;
@@ -493,9 +495,13 @@ public class AgentNativeEngine {
 
     public String refreshGoogleOAuthAccessToken(String provId) {
         try {
-            String rt = db.getSecret("oauth_refresh:" + (provId == null || provId.isEmpty() ? "google_oauth" : provId));
+            String pid = (provId == null || provId.isEmpty()) ? "google_oauth" : provId;
+            String rt = db.getSecret("oauth_refresh:" + pid);
             if (rt.isEmpty()) return "";
-            String cid = db.getSetting("google_oauth_client_id", "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com");
+            String cid = db.getSecret("oauth_client:" + pid).trim();
+            if (cid.isEmpty()) {
+                cid = db.getSetting("google_oauth_client_id", "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com");
+            }
             URL url = new URL("https://oauth2.googleapis.com/token");
             HttpURLConnection c = (HttpURLConnection) url.openConnection();
             c.setRequestMethod("POST");
@@ -503,10 +509,18 @@ public class AgentNativeEngine {
             c.setConnectTimeout(12000);
             c.setReadTimeout(12000);
             c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-            String body = "client_id=" + URLEncoder.encode(cid, "UTF-8")
-                    + "&refresh_token=" + URLEncoder.encode(rt, "UTF-8")
-                    + "&grant_type=refresh_token";
-            try (OutputStream os = c.getOutputStream()) { os.write(body.getBytes(StandardCharsets.UTF_8)); }
+            StringBuilder body = new StringBuilder();
+            body.append("client_id=").append(URLEncoder.encode(cid, "UTF-8"));
+            String androidCid = db.getSetting("google_oauth_android_client_id", "");
+            boolean isAndroidClient = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com".equals(cid)
+                    || (!androidCid.isEmpty() && androidCid.equals(cid));
+            String csec = isAndroidClient ? "" : db.getSetting("google_oauth_client_secret", "").trim();
+            if (!csec.isEmpty()) {
+                body.append("&client_secret=").append(URLEncoder.encode(csec, "UTF-8"));
+            }
+            body.append("&refresh_token=").append(URLEncoder.encode(rt, "UTF-8"))
+                    .append("&grant_type=refresh_token");
+            try (OutputStream os = c.getOutputStream()) { os.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
             if (c.getResponseCode() < 400) {
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
@@ -514,7 +528,10 @@ public class AgentNativeEngine {
                 }
                 String tok = new JSONObject(sb.toString()).optString("access_token", "");
                 if (!tok.isEmpty()) {
-                    db.setSecret("oauth_token:" + (provId == null || provId.isEmpty() ? "google_oauth" : provId), tok);
+                    db.setSecret("oauth_token:" + pid, tok);
+                    db.setSecret("mcp_token:google_drive", tok);
+                    db.setSecret("mcp_token:google_search_console", tok);
+                    db.setSecret("mcp_token:stitch", tok);
                     return tok;
                 }
             }
@@ -2580,7 +2597,7 @@ public class AgentNativeEngine {
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.2".equals(h.optString("bridge_version"))) {
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version"))) {
                     if (ensureOldTermuxBridgeUpgraded(b)) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
@@ -2790,7 +2807,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.2".equals(bVer)) {
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.3".equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3062,7 +3079,7 @@ public class AgentNativeEngine {
                     JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
                             .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                     .put("capabilities", new JSONObject())
-                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.2")));
+                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.3")));
                     HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
                     if (!ir.mcpSessionId.isEmpty()) {
                         hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
@@ -3140,7 +3157,7 @@ public class AgentNativeEngine {
                 JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
                         .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                 .put("capabilities", new JSONObject())
-                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.2")));
+                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.3")));
                 HttpResp ir = httpCall(ep, "POST", initRpc.toString(), null, 6000);
                 if (ir.code >= 200 && ir.code < 300) {
                     db.toggleMcpServer(sid, true);
@@ -3284,13 +3301,66 @@ public class AgentNativeEngine {
     }
 
     /**
+     * Query JARVIS AI (com.example.jarvis) signature-verified auth provider for an already-authenticated
+     * Google/YouTube OAuth token pair (works even when Termux Bridge is offline).
+     */
+    public JSONObject syncGoogleFromCompanionApp() {
+        JSONObject out = new JSONObject();
+        try {
+            boolean installed = isPackageInstalled("com.example.jarvis");
+            PackageManager pm = ctx.getPackageManager();
+            boolean hasProvider = pm.resolveContentProvider("com.example.jarvis.auth.provider", 0) != null;
+            out.put("installed", installed).put("has_provider", hasProvider).put("synced", false);
+            if (!installed || !hasProvider) {
+                return out.put("ok", true);
+            }
+            if (pm.checkSignatures(ctx.getPackageName(), "com.example.jarvis") != PackageManager.SIGNATURE_MATCH) {
+                return out.put("ok", false).put("error", "Signature mismatch with com.example.jarvis");
+            }
+            Uri uri = Uri.parse("content://com.example.jarvis.auth.provider");
+            Bundle b = ctx.getContentResolver().call(uri, "get_google_auth", null, null);
+            if (b != null) {
+                boolean conn = b.getBoolean("connected", false);
+                String acc = b.getString("access_token", "");
+                String ref = b.getString("refresh_token", "");
+                String cid = b.getString("client_id", "");
+                String email = b.getString("email", "");
+                String name = b.getString("name", "");
+                String channel = b.getString("channel_name", "");
+                if (conn && (!acc.isEmpty() || !ref.isEmpty())) {
+                    if (!acc.isEmpty()) {
+                        db.setSecret("oauth_token:google_oauth", acc);
+                        db.setSecret("mcp_token:google_drive", acc);
+                        db.setSecret("mcp_token:google_search_console", acc);
+                        db.setSecret("mcp_token:stitch", acc);
+                    }
+                    if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
+                    if (!cid.isEmpty()) db.setSecret("oauth_client:google_oauth", cid);
+                    db.ensureCatalogProviderInDb("google_oauth");
+                    String acctEmail = !email.isEmpty() ? email : (!channel.isEmpty() ? channel : "YouTube / Google (JARVIS AI)");
+                    String acctName = !name.isEmpty() ? name : (!channel.isEmpty() ? channel : acctEmail);
+                    db.upsertSavedAccount(acctEmail, acctName, "google", "Google + YouTube (JARVIS AI)", acc, true);
+                    out.put("synced", true).put("email", acctEmail).put("name", acctName).put("channel_name", channel);
+                }
+            }
+            out.put("ok", true);
+        } catch (Exception e) {
+            try { out.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /**
      * Runtime sync of user's saved Google JSONs, API keys, Deploy tokens & MCPs from device storage and Bridge.
      */
     public JSONObject syncLocalDeviceVault(boolean allowBridge) {
         JSONObject rep = new JSONObject();
         int provCount = 0, platCount = 0, mcpCount = 0;
         boolean gClientSynced = false;
+        boolean companionGoogleSynced = false;
         try {
+            JSONObject comp = syncGoogleFromCompanionApp();
+            companionGoogleSynced = comp.optBoolean("synced", false);
             File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (dl != null && dl.isDirectory()) {
                 File[] files = dl.listFiles();
@@ -3305,7 +3375,9 @@ public class AgentNativeEngine {
                             if (n.startsWith("client_secret_")) {
                                 JSONObject sec = j.has("installed") ? j.optJSONObject("installed") : j.optJSONObject("web");
                                 if (sec != null && !sec.optString("client_id", "").isEmpty()) {
-                                    db.setSetting("google_oauth_client_id", sec.optString("client_id"));
+                                    if (db.getSetting("google_oauth_android_client_id", "").isEmpty()) {
+                                        db.setSetting("google_oauth_client_id", sec.optString("client_id"));
+                                    }
                                     if (!sec.optString("client_secret", "").isEmpty()) {
                                         db.setSetting("google_oauth_client_secret", sec.optString("client_secret"));
                                     }
@@ -3320,6 +3392,28 @@ public class AgentNativeEngine {
                                         if (!fbKey.isEmpty()) {
                                             db.setSecret("plat:firebase", fbKey);
                                             platCount++;
+                                        }
+                                    }
+                                    for (int ci = 0; ci < cl.length(); ci++) {
+                                        JSONObject cObj = cl.optJSONObject(ci);
+                                        if (cObj == null) continue;
+                                        JSONObject ciObj = cObj.optJSONObject("client_info");
+                                        JSONObject andInfo = ciObj != null ? ciObj.optJSONObject("android_client_info") : null;
+                                        String pkgName = andInfo != null ? andInfo.optString("package_name", "") : "";
+                                        if ("com.israil.jarvisos".equals(pkgName)) {
+                                            JSONArray ocs = cObj.optJSONArray("oauth_client");
+                                            if (ocs != null) {
+                                                for (int oi = 0; oi < ocs.length(); oi++) {
+                                                    JSONObject oc = ocs.optJSONObject(oi);
+                                                    if (oc != null && oc.optInt("client_type", 0) == 1 && !oc.optString("client_id", "").isEmpty()) {
+                                                        String ocId = oc.optString("client_id");
+                                                        db.setSetting("google_oauth_android_client_id", ocId);
+                                                        db.setSetting("google_oauth_client_id", ocId);
+                                                        gClientSynced = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3383,11 +3477,16 @@ public class AgentNativeEngine {
                             if (otoks != null && otoks.has("google_oauth")) {
                                 JSONObject go = otoks.optJSONObject("google_oauth");
                                 if (go != null && !go.optString("access_token", "").isEmpty()) {
-                                    db.setSecret("oauth_token:google_oauth", go.optString("access_token"));
+                                    String accTok = go.optString("access_token");
+                                    db.setSecret("oauth_token:google_oauth", accTok);
+                                    db.setSecret("mcp_token:google_drive", accTok);
+                                    db.setSecret("mcp_token:google_search_console", accTok);
+                                    db.setSecret("mcp_token:stitch", accTok);
                                     if (!go.optString("refresh_token", "").isEmpty()) db.setSecret("oauth_refresh:google_oauth", go.optString("refresh_token"));
+                                    if (!go.optString("client_id", "").isEmpty()) db.setSecret("oauth_client:google_oauth", go.optString("client_id"));
                                     db.ensureCatalogProviderInDb("google_oauth");
                                     if (!go.optString("email", "").isEmpty()) {
-                                        db.upsertSavedAccount(go.optString("email"), go.optString("name", go.optString("email")), "google", "Google OAuth", go.optString("access_token"), true);
+                                        db.upsertSavedAccount(go.optString("email"), go.optString("name", go.optString("email")), "google", "Google OAuth", accTok, true);
                                     }
                                 }
                             }
@@ -3415,7 +3514,8 @@ public class AgentNativeEngine {
                 }
             }
             rep.put("ok", true).put("providers_synced", provCount).put("platforms_synced", platCount)
-                    .put("mcp_synced", mcpCount).put("google_client_synced", gClientSynced);
+                    .put("mcp_synced", mcpCount).put("google_client_synced", gClientSynced)
+                    .put("companion_google_synced", companionGoogleSynced);
         } catch (Exception e) {
             try { rep.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
         }

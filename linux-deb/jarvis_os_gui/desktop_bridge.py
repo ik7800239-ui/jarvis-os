@@ -190,6 +190,8 @@ class JarvisDesktopBridge:
             "requestAllFilesAccess": self.request_all_files_access,
             "getPermissionStatus": self.get_permission_status,
             "startGooglePkceExternalAuth": self.start_google_pkce_external_auth,
+            "startJarvisAiGoogleSignIn": self.start_jarvis_ai_google_sign_in,
+            "syncGoogleFromCompanion": self.sync_google_from_companion,
             "openOAuthUrl": lambda url="": self.open_external_auth_url(url, "google_oauth"),
             "openExternalAuthUrl": self.open_external_auth_url,
             "startGithubDeviceAuthAsync": self.start_github_device_auth_async,
@@ -978,14 +980,36 @@ class JarvisDesktopBridge:
         if clean_url:
             open_url_in_external_browser(clean_url)
 
+    def sync_google_from_companion(self) -> str:
+        from jarvis_os_core.oauth import import_local_cli_oauth
+        imported = import_local_cli_oauth(self.vault)
+        go = self.vault.get_oauth_token("google_oauth") or {}
+        synced = bool(go.get("access_token") or go.get("refresh_token"))
+        if synced and go.get("email"):
+            self.db.upsert_saved_account(go["email"], go.get("name") or go["email"], provider="google", plan_label="Google OAuth", secret_ref=str(go.get("access_token") or ""), activate=True)
+        return json.dumps({
+            "ok": True,
+            "synced": synced,
+            "installed": False,
+            "email": go.get("email", ""),
+            "name": go.get("name", ""),
+            "imported": imported,
+        }, ensure_ascii=False)
+
+    def start_jarvis_ai_google_sign_in(self, scope_mode: str = "youtube") -> str:
+        # On Linux Desktop (.deb), launch standard Chrome loopback PKCE Google Sign-In
+        return self.start_google_pkce_external_auth("", str(scope_mode or "youtube"))
+
     def start_google_pkce_external_auth(self, client_id: str = "", scope_mode: str = "youtube") -> str:
+        raw_sm = str(scope_mode or "youtube").strip().lower()
+        clean_sm = raw_sm.replace("_loopback", "") if raw_sm.endswith("_loopback") else raw_sm
         cid = (str(client_id or "").strip() or self.db.get_setting("google_oauth_client_id", "") or detect_local_google_client().get("client_id", "")).strip()
         if not cid:
             return json.dumps({"ok": False, "error": "Enter Google OAuth Client ID first or drop client_secret_*.json in Downloads."})
         try:
             self.db.set_setting("google_oauth_client_id", cid)
             csec = self.db.get_setting("google_oauth_client_secret", "") or detect_local_google_client().get("client_secret", "")
-            auth_info = build_google_pkce_auth_url(cid, redirect_uri="http://127.0.0.1:48123/oauth2callback", scope_mode=str(scope_mode or "youtube"))
+            auth_info = build_google_pkce_auth_url(cid, redirect_uri="http://127.0.0.1:48123/oauth2callback", scope_mode=clean_sm or "youtube")
             open_url_in_external_browser(auth_info["auth_url"])
 
             def _wait_cb() -> None:
@@ -1649,7 +1673,9 @@ class JarvisDesktopBridge:
                 pass
 
     def shutdown(self) -> None:
+        from jarvis_os_core.oauth import stop_active_google_oauth_server
         self._social_stop.set()
+        stop_active_google_oauth_server()
         for sid in list(self._pty_threads):
             self._pty_threads[sid] = False
         self.pty_mgr.close_all()

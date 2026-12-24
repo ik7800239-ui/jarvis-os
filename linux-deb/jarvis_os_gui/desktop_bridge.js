@@ -148,6 +148,8 @@
     "deleteSlashCommand",
     "getPermissionStatus",
     "startGooglePkceExternalAuth",
+    "startJarvisAiGoogleSignIn",
+    "syncGoogleFromCompanion",
     "sendPtyInput",
     "wakeTermuxServeIntent",
     "getAntigemSessionsJson",

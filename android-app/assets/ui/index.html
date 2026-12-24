@@ -2699,14 +2699,15 @@ function openDetail(id, title) {
       <button class="btn-ghost" style="flex:1" onclick="startAgyGoogleSignIn(true)">${agy.connected ? "Add Agy Account" : "Continue to Google Antigravity"}</button>
     </div>
     <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px">
-      <b>Google OAuth (Chrome Loopback PKCE + YouTube &amp; Workspace)</b>
-      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">Uses Chrome loopback (<code>127.0.0.1:48123</code>) with your Installed Google OAuth Client — never <code>com.example.jarvis</code> mismatch!</div>
+      <b>Google OAuth (YouTube &amp; Workspace)</b>
+      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">Sign in with <b>1-Tap via JARVIS AI</b> (secret-less Android OAuth, auto-synced back to JarvisOS) OR use Chrome Loopback (<code>127.0.0.1:48123</code>) with your Installed Client + Secret or <code>com.israil.jarvisos</code> <code>google-services.json</code>.</div>
       <input id="gOauthCidIn" class="field" placeholder="Google OAuth Client ID" value="${esc(state.settings.google_oauth_client_id || '')}" />
-      <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (if required by your Google Cloud app)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
+      <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (required by Desktop Client IDs)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn-ind" style="flex:1" onclick="startGoogleOAuthFlowUi('youtube')">Sign In Google + YouTube</button>
-        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('basic')">Basic Sign-In</button>
-        <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Device APIs &amp; JSONs</button>
+        <button class="btn-ghost" onclick="syncGoogleCompanionUi()">Sync JARVIS AI Auth</button>
+        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('youtube_loopback')">Loopback PKCE</button>
+        <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Vault &amp; JSONs</button>
       </div>
     </div>
     <div id="gSignMsg" style="font-size:12px;color:var(--cyan);margin-top:7px"></div></div>`;
@@ -3124,11 +3125,30 @@ function startGoogleOAuthFlowUi(scopeMode) {
     callBridge("saveSetting", "google_oauth_client_id", cid);
   }
   const msgEl = document.getElementById("gSignMsg");
-  if (msgEl) msgEl.textContent = "Opening Google Sign-In in Chrome (Loopback PKCE)...";
+  if (msgEl) msgEl.textContent = "Opening Google Sign-In in Chrome...";
   const raw = callBridge("startGooglePkceExternalAuth", cid, scopeMode || "youtube");
   try {
     const r = JSON.parse(raw || "{}");
-    if (msgEl) msgEl.textContent = r.ok ? `Chrome opened (${r.redirect_uri || "127.0.0.1:48123"}) — select your Google account.` : (r.error || "Failed to launch Google Sign-In");
+    if (msgEl) msgEl.textContent = r.ok ? (r.message || `Chrome opened (${r.redirect_uri || r.mode || "OAuth"}) — select your Google account.`) : (r.error || "Failed to launch Google Sign-In");
+  } catch (e) {}
+}
+
+function syncGoogleCompanionUi() {
+  const msgEl = document.getElementById("gSignMsg");
+  if (msgEl) msgEl.textContent = "Checking JARVIS AI / local Google OAuth session...";
+  try {
+    const r = JSON.parse(callBridge("syncGoogleFromCompanion") || "{}");
+    if (r.synced) {
+      const m = `Synced Google + YouTube (${r.email || r.channel_name || "Connected"})!`;
+      if (msgEl) msgEl.textContent = m;
+      showToast(m);
+      return;
+    }
+    const hint = r.installed
+      ? (r.has_provider ? "Not signed into Google in JARVIS AI yet — tap Sign In Google + YouTube." : "Update JARVIS AI (v6.8.0) or sign in inside JARVIS AI first.")
+      : "No active companion Google session found — tap Sign In Google + YouTube.";
+    if (msgEl) msgEl.textContent = hint;
+    showToast(hint);
   } catch (e) {}
 }
 
@@ -4380,7 +4400,21 @@ window.onIgAuthSaved = function(res) {
   refreshSocialView();
 };
 function connectYtGoogleUi() {
-  callBridge("startGooglePkceExternalAuth", state.settings.google_oauth_client_id || "", "youtube");
+  const msgEl = document.getElementById("instaRepoMsg");
+  if (msgEl) msgEl.textContent = "Checking JARVIS AI / Google OAuth...";
+  try {
+    const s = JSON.parse(callBridge("syncGoogleFromCompanion") || "{}");
+    if (s.synced) {
+      showToast("YouTube + Google synced from JARVIS AI: " + (s.email || s.channel_name || "Connected"));
+      refreshSocialView();
+      return;
+    }
+  } catch (e) {}
+  const res = callBridge("startGooglePkceExternalAuth", state.settings.google_oauth_client_id || "", "youtube");
+  try {
+    const r = JSON.parse(res || "{}");
+    if (msgEl && r.message) msgEl.textContent = r.message;
+  } catch (e) {}
 }
 function readSelectedSocPlatforms() {
   const out = [];
