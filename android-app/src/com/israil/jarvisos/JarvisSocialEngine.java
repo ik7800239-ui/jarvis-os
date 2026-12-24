@@ -101,7 +101,7 @@ public class JarvisSocialEngine {
             if (!p.isEmpty()) db.setSecret("ig_password", p);
             if (!s.isEmpty()) db.setSecret("ig_sessionid", s);
 
-            String bridge = engine.getActiveBridgeBaseUrl();
+            String bridge = engine.getActiveBridgeBaseUrlForWork();
             if (!bridge.isEmpty()) {
                 JSONObject body = new JSONObject()
                         .put("username", !u.isEmpty() ? u : db.getSecret("ig_username"))
@@ -134,39 +134,26 @@ public class JarvisSocialEngine {
     public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db,
                                                      String topicPrompt, String referenceUrl,
                                                      int aspect, int durationSec) throws Exception {
+        return renderSingleStyledVideo(ctx, db, null, topicPrompt, referenceUrl, aspect, durationSec);
+    }
+
+    public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
+                                                     String topicPrompt, String referenceUrl,
+                                                     int aspect, int durationSec) throws Exception {
         MediaPrefsAdapter prefs = new MediaPrefsAdapter(db);
         if (aspect == 0 || aspect == 1) prefs.setAspect(aspect);
         if (durationSec >= 8) prefs.setDurationSec(durationSec);
 
-        StringBuilder richTopic = new StringBuilder();
-        if (topicPrompt != null && !topicPrompt.trim().isEmpty()) {
-            richTopic.append(topicPrompt.trim());
-        } else {
-            richTopic.append("Viral cinematic tech & creator short");
-        }
-        String refTitle = "";
-        if (referenceUrl != null && !referenceUrl.trim().isEmpty() && referenceUrl.trim().startsWith("http")) {
-            JSONObject refInfo = MediaLinkAnalyzer.analyzeUrlSmart(referenceUrl.trim(), 12000);
-            if (refInfo.optBoolean("success", false)) {
-                refTitle = refInfo.optString("title", "");
-                richTopic.append("\n\nStyle/Content Blueprint from Reference Link (").append(refInfo.optString("kind", "link"))
-                        .append("):\n").append(refInfo.optString("summary", ""));
-            }
-        }
         MediaLinkAnalyzer.PendingAttachment clip = MediaLinkAnalyzer.consumePendingAttachment();
-        if (clip != null) {
-            richTopic.append("\n\nAttached Reference Clip (").append(clip.name).append(", ")
-                    .append(Math.max(1, clip.durationMs / 1000)).append("s, ")
-                    .append(clip.width).append("x").append(clip.height).append("): recreate pacing, energy, and visual hook in original style.");
-        }
+        String localVidPath = (clip != null && "video".equals(clip.kind) && clip.localPath != null && !clip.localPath.isEmpty())
+                ? clip.localPath : MediaLinkAnalyzer.getLastAttachedVideoPath();
+        java.util.List<byte[]> extraFrames = (clip != null && clip.frames != null && !clip.frames.isEmpty())
+                ? clip.frames : MediaLinkAnalyzer.getLastAttachedFrames();
 
-        int theme = prefs.getTheme();
-        StoryScript script = StoryScript.generateWithGeminiTopic(prefs, richTopic.toString(), theme);
-        if (script == null) {
-            prefs.nextEpisodeIndex(4);
-            script = StoryScript.generateForContentFormat(prefs, prefs.getContentFormat(),
-                    (topicPrompt != null && !topicPrompt.isEmpty()) ? topicPrompt : refTitle);
-        }
+        com.israil.jarvisos.media.VideoStyleCloner.CloneResult cloned =
+                com.israil.jarvisos.media.VideoStyleCloner.cloneAndBuildScript(
+                        ctx, prefs, engine, topicPrompt, referenceUrl, localVidPath, extraFrames);
+        StoryScript script = cloned.script;
         VideoRenderer2D.RenderResult rr = VideoRenderer2D.render(ctx, prefs, script, null);
         Uri contentVideoUri = JarvisMediaProvider.uriForVaultFile(rr.mp4File.getName());
         Uri contentThumbUri = JarvisMediaProvider.uriForVaultFile(rr.thumbFile.getName());
@@ -176,6 +163,9 @@ public class JarvisSocialEngine {
                 .put("kind", "video")
                 .put("title", script.title)
                 .put("caption", script.fullCaption())
+                .put("style_archetype", cloned.blueprint != null ? cloned.blueprint.styleArchetype : "clean_cinematic")
+                .put("caption_style", cloned.blueprint != null ? cloned.blueprint.captionStyle : "center_pop")
+                .put("motion_style", cloned.blueprint != null ? cloned.blueprint.motionStyle : "smooth_drift")
                 .put("duration_sec", Math.round(rr.durationSec))
                 .put("video_path", rr.mp4File.getAbsolutePath())
                 .put("video_uri", contentVideoUri.toString())
@@ -245,7 +235,7 @@ public class JarvisSocialEngine {
             if (i < immediateRenderCount) {
                 if (cb != null) cb.onStep(i + 1, count, "Rendering Day #" + (i + 1) + " HD MP4...");
                 try {
-                    JSONObject rr = renderSingleStyledVideo(ctx, db, varAngle + (refSummary.isEmpty() ? "" : ("\nStyle: " + refSummary)), "", aspect, durationSec);
+                    JSONObject rr = renderSingleStyledVideo(ctx, db, engine, varAngle + (refSummary.isEmpty() ? "" : ("\nStyle: " + refSummary)), referenceUrl, aspect, durationSec);
                     if (rr.optBoolean("ok", false)) {
                         videoPath = rr.optString("video_path", "");
                         videoUri = rr.optString("video_uri", "");
@@ -309,7 +299,7 @@ public class JarvisSocialEngine {
         String caption = post.optString("caption", title + "\n#JarvisOS #Shorts #Reels");
 
         if (vPath.isEmpty() || !new File(vPath).isFile()) {
-            JSONObject rr = renderSingleStyledVideo(ctx, db,
+            JSONObject rr = renderSingleStyledVideo(ctx, db, engine,
                     post.optString("topic", title),
                     post.optString("source_ref", ""),
                     post.optInt("aspect", 0),
@@ -376,7 +366,7 @@ public class JarvisSocialEngine {
                                                              File mp4, String caption) {
         JSONObject out = new JSONObject();
         try {
-            String bridge = engine != null ? engine.getActiveBridgeBaseUrl() : "";
+            String bridge = engine != null ? engine.getActiveBridgeBaseUrlForWork() : "";
             if (!bridge.isEmpty()) {
                 // Stage raw MP4 bytes onto the Bridge so Termux/Linux Python Instagram-CLI-python (instagrapi) has direct local file access!
                 String remotePath = stageVideoToBridge(bridge, mp4);
@@ -455,7 +445,7 @@ public class JarvisSocialEngine {
                 }
             }
             // Fallback to Bridge YouTube cookie / AutoSocial uploader if signed in via cookies.json
-            String bridge = engine != null ? engine.getActiveBridgeBaseUrl() : "";
+            String bridge = engine != null ? engine.getActiveBridgeBaseUrlForWork() : "";
             if (!bridge.isEmpty()) {
                 String remotePath = stageVideoToBridge(bridge, mp4);
                 if (!remotePath.isEmpty()) {

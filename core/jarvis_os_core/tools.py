@@ -1153,6 +1153,7 @@ class ToolExecutor:
 
             if name == "create_video":
                 from .social_automation import build_batch_schedule_items
+                import math, struct, tempfile, wave
                 prompt = str(args.get("prompt") or "JarvisOS Creator Short").strip()
                 ref_url = str(args.get("reference_url") or "").strip()
                 count = max(1, min(100, int(args.get("count") or 1)))
@@ -1160,20 +1161,71 @@ class ToolExecutor:
                 dtime = str(args.get("schedule_time") or self.db.get_setting("social_schedule_time", "19:00"))
                 plats = str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube"))
                 aspect = int(args.get("aspect") or 0)
-                dur = int(args.get("duration_sec") or 16)
+                dur = max(6, min(30, int(args.get("duration_sec") or 16)))
                 out_dir = Path(os.environ.get("JARVIS_OS_HOME", Path.home() / ".jarvis-os")) / "media_vault"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 rendered_path = ""
                 if shutil.which("ffmpeg"):
                     fname = f"jarvis_vid_{int(time.time())}.mp4"
                     mp4_file = out_dir / fname
-                    size_str = "720x1280" if aspect == 0 else "1280x720"
-                    ff_cmd = [
-                        "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c=0x0B1020:s={size_str}:d={min(dur, 16)}",
-                        "-f", "lavfi", "-i", f"anullsrc=r=44100:cl=mono", "-t", str(min(dur, 16)),
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(mp4_file),
-                    ]
-                    subprocess.run(ff_cmd, capture_output=True, timeout=45)
+                    w, h = (720, 1280) if aspect == 0 else (1280, 720)
+                    with tempfile.TemporaryDirectory() as td:
+                        tdp = Path(td)
+                        palettes = [
+                            ((14, 22, 52), (42, 24, 98), (34, 211, 238)),
+                            ((24, 14, 48), (108, 22, 74), (244, 114, 182)),
+                            ((8, 32, 46), (18, 72, 92), (52, 211, 153)),
+                            ((32, 16, 12), (96, 36, 18), (251, 146, 60)),
+                        ]
+                        seg_dur = dur / 4.0
+                        clip_paths = []
+                        pw, ph = w // 2, h // 2
+                        for si, (c_top, c_bot, c_acc) in enumerate(palettes):
+                            ppm_p = tdp / f"s_{si}.ppm"
+                            rows_b = bytearray(f"P6\n{pw} {ph}\n255\n".encode("ascii"))
+                            cy, cx = int(ph * (0.35 + 0.08 * si)), int(pw * (0.35 + 0.1 * (si % 3)))
+                            for py in range(ph):
+                                t_y = py / float(max(1, ph - 1))
+                                r0 = int(c_top[0] * (1 - t_y) + c_bot[0] * t_y)
+                                g0 = int(c_top[1] * (1 - t_y) + c_bot[1] * t_y)
+                                b0 = int(c_top[2] * (1 - t_y) + c_bot[2] * t_y)
+                                for px in range(pw):
+                                    dist = math.hypot(px - cx, py - cy)
+                                    glow = max(0.0, 1.0 - dist / (pw * 0.65))
+                                    rows_b.append(min(255, int(r0 + c_acc[0] * 0.42 * glow)))
+                                    rows_b.append(min(255, int(g0 + c_acc[1] * 0.42 * glow)))
+                                    rows_b.append(min(255, int(b0 + c_acc[2] * 0.42 * glow)))
+                            ppm_p.write_bytes(bytes(rows_b))
+                            clip_paths.append(ppm_p)
+
+                        wav_p = tdp / "bgm.wav"
+                        sr_rate = 22050
+                        chords = [(220.0, 277.18, 329.63), (196.0, 246.94, 293.66), (174.61, 220.0, 261.63), (164.81, 207.65, 246.94)]
+                        total_smp = int(dur * sr_rate)
+                        pcm = bytearray()
+                        for k in range(total_smp):
+                            t = k / float(sr_rate)
+                            ch = chords[int(t / seg_dur) % len(chords)]
+                            val = sum(math.sin(2.0 * math.pi * f * t) for f in ch) / 3.0
+                            env = 0.28 * min(1.0, t * 2.0, max(0.0, (dur - t) * 1.5))
+                            pcm.extend(struct.pack("<h", max(-32000, min(32000, int(val * env * 22000)))))
+                        with wave.open(str(wav_p), "wb") as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(sr_rate)
+                            wf.writeframes(bytes(pcm))
+
+                        list_txt = tdp / "clips.txt"
+                        list_txt.write_text("".join(f"file '{cp}'\nduration {seg_dur:.2f}\n" for cp in clip_paths) + f"file '{clip_paths[-1]}'\n")
+                        clean_lbl = re.sub(r"[^a-zA-Z0-9 .,!?-]", " ", prompt)[:48].strip() or "JarvisOS Video"
+                        vf_expr = f"scale={w}:{h},zoompan=z='min(zoom+0.0012,1.14)':d=1:s={w}x{h}:fps=24"
+                        ff_cmd = [
+                            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
+                            "-i", str(wav_p), "-t", str(dur), "-vf", vf_expr,
+                            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
+                        ]
+                        subprocess.run(ff_cmd, capture_output=True, timeout=60)
                     if mp4_file.is_file():
                         rendered_path = str(mp4_file)
                         edited_files.append(rendered_path)
@@ -1394,7 +1446,7 @@ def call_http_mcp(
                 _, sid_hdr = _post("initialize", {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "jarvis-os", "version": "7.9.3"},
+                    "clientInfo": {"name": "jarvis-os", "version": "7.9.4"},
                 })
                 if sid_hdr:
                     hdrs["Mcp-Session-Id"] = sid_hdr

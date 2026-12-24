@@ -493,6 +493,65 @@ public class AgentNativeEngine {
         return "";
     }
 
+    public String quickVisionCompletion(String prompt, List<byte[]> jpegFrames, int timeoutMs) {
+        if (jpegFrames == null || jpegFrames.isEmpty()) {
+            return quickTextCompletion(prompt, timeoutMs);
+        }
+        List<JSONObject> prevMedia = this.activeTurnMedia;
+        try {
+            List<JSONObject> vis = new ArrayList<>();
+            for (int i = 0; i < Math.min(4, jpegFrames.size()); i++) {
+                byte[] fr = jpegFrames.get(i);
+                if (fr == null || fr.length == 0) continue;
+                vis.add(new JSONObject()
+                        .put("kind", "image")
+                        .put("mime", "image/jpeg")
+                        .put("data", Base64.encodeToString(fr, Base64.NO_WRAP)));
+            }
+            if (vis.isEmpty()) return quickTextCompletion(prompt, timeoutMs);
+            this.activeTurnMedia = vis;
+
+            JSONArray all = db.listProviders();
+            List<String[]> candidates = new ArrayList<>();
+            String prefPid = db.getSetting("active_provider", "auto");
+            String prefMid = db.getSetting("active_model", "auto");
+            if (!"auto".equals(prefPid) && !"antigravity".equals(prefPid)) {
+                JSONObject p = db.getProvider(prefPid);
+                if (p != null && p.optBoolean("connected", false)) {
+                    String m = (!"auto".equals(prefMid) && !prefMid.isEmpty()) ? prefMid : p.optString("default_model", "");
+                    if (!m.isEmpty()) candidates.add(new String[]{prefPid, m});
+                }
+            }
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject p = all.getJSONObject(i);
+                String pid = p.getString("id");
+                if ("antigravity".equals(pid) || !p.optBoolean("enabled", true) || !p.optBoolean("connected", false)) continue;
+                // Prefer vision-capable providers (Gemini / OpenRouter / OpenAI / Anthropic) first
+                if ("gemini".equals(pid) || "google_oauth".equals(pid) || "openrouter".equals(pid) || "openai".equals(pid) || "anthropic".equals(pid)) {
+                    JSONArray ms = p.optJSONArray("models");
+                    if (ms != null && ms.length() > 0) {
+                        String mid = ms.getJSONObject(0).optString("id", "");
+                        if (!mid.isEmpty()) candidates.add(new String[]{pid, mid});
+                    }
+                }
+            }
+            JSONArray msgs = new JSONArray().put(new JSONObject().put("role", "user").put("content", prompt));
+            for (String[] pair : candidates) {
+                try {
+                    JSONObject prov = db.getProvider(pair[0]);
+                    if (prov == null) continue;
+                    JSONObject res = callProviderOnce(prov, pair[1], msgs, "Analyze attached video keyframes accurately. Return STRICT JSON only.", false);
+                    String txt = res.optString("content", "").trim();
+                    if (!txt.isEmpty()) return txt;
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+        } finally {
+            this.activeTurnMedia = prevMedia != null ? prevMedia : new ArrayList<>();
+        }
+        return "";
+    }
+
     public String refreshGoogleOAuthAccessToken(String provId) {
         try {
             String pid = (provId == null || provId.isEmpty()) ? "google_oauth" : provId;
@@ -1522,7 +1581,7 @@ public class AgentNativeEngine {
      * file read/write/edit/list/grep and shell commands enjoy full Linux/Termux filesystem & binary access.
      */
     private JSONObject tryBridgeTool(String toolName, JSONObject argsObj, int readTimeoutMs) {
-        String activeBridge = getActiveBridgeBaseUrl();
+        String activeBridge = getActiveBridgeBaseUrlForWork();
         if (activeBridge.isEmpty()) return null;
         String[] urls = { activeBridge };
         for (String bridgeUrl : urls) {
@@ -1826,7 +1885,7 @@ public class AgentNativeEngine {
                     }
                     return bRes.toString();
                 } else {
-                    JSONObject r = JarvisSocialEngine.renderSingleStyledVideo(ctx, db, prompt, refUrl, aspect, dur);
+                    JSONObject r = JarvisSocialEngine.renderSingleStyledVideo(ctx, db, this, prompt, refUrl, aspect, dur);
                     String vp = r.optString("video_path", "");
                     if (!vp.isEmpty() && !editedFiles.contains(vp)) editedFiles.add(vp);
                     return r.toString();
@@ -2557,13 +2616,18 @@ public class AgentNativeEngine {
         return live;
     }
 
-    public List<String> listLiveBridgeUrls() {
+        public List<String> listLiveBridgeUrls() {
+        return listLiveBridgeUrls(false);
+    }
+
+    public List<String> listLiveBridgeUrls(boolean allowWake) {
         long now = System.currentTimeMillis();
         if (now - cachedLiveBridgesAt < 25_000L && !cachedLiveBridges.isEmpty()) {
             return new ArrayList<>(cachedLiveBridges);
         }
         List<String> live = probeBridgeCandidates(850, 1200, 1400);
-        if (live.isEmpty() && isPackageInstalled("com.termux")) {
+        boolean alwaysAlive = "always_alive".equals(db.getSetting("background_mode", "smart_on_demand"));
+        if (live.isEmpty() && (allowWake || alwaysAlive) && isPackageInstalled("com.termux")) {
             trySilentWakeTermuxBridge();
             try { Thread.sleep(700); } catch (Exception ignored) {}
             live = probeBridgeCandidates(1100, 1500, 1700);
@@ -2576,8 +2640,16 @@ public class AgentNativeEngine {
     }
 
     public String getActiveBridgeBaseUrl() {
+        return getActiveBridgeBaseUrl(false);
+    }
+
+    public String getActiveBridgeBaseUrlForWork() {
+        return getActiveBridgeBaseUrl(true);
+    }
+
+    public String getActiveBridgeBaseUrl(boolean allowWake) {
         String cfg = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
-        List<String> live = listLiveBridgeUrls();
+        List<String> live = listLiveBridgeUrls(allowWake);
         if (live.isEmpty()) return "";
         String chosen = live.get(0);
         if (chosen.startsWith("http://127.0.0.1:") && !chosen.equals(cfg)) {
@@ -2586,18 +2658,45 @@ public class AgentNativeEngine {
         return chosen;
     }
 
+    public void acquireBridgeWakeLock(String tag) {
+        try {
+            List<String> live = listLiveBridgeUrls(false);
+            for (String b : live) {
+                if (b.startsWith("http://127.0.0.1:")) {
+                    bridgePostAt(b, "/api/power/acquire", new JSONObject().put("tag", tag == null ? "jarvis" : tag), 900);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public void releaseBridgeWakeLockIfIdle() {
+        try {
+            if ("1".equals(db.getSetting("termux_keep_wakelock", "0"))) return;
+            List<String> live = probeBridgeCandidates(350, 450, 500);
+            for (String b : live) {
+                if (b.startsWith("http://127.0.0.1:")) {
+                    bridgePostAt(b, "/api/power/release", new JSONObject().put("all", true), 900);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
     public String getActiveAgyBridgeUrl() {
+        return getActiveAgyBridgeUrl(false);
+    }
+
+    public String getActiveAgyBridgeUrl(boolean allowWake) {
         long now = System.currentTimeMillis();
         if (!cachedActiveAgyUrl.isEmpty() && now - cachedActiveAgyAt < 30_000L) {
             return cachedActiveAgyUrl;
         }
-        List<String> live = listLiveBridgeUrls();
+        List<String> live = listLiveBridgeUrls(allowWake);
         if (live.isEmpty()) return "";
         String fallback = "";
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version"))) {
+                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version"))) {
                     if (ensureOldTermuxBridgeUpgraded(b)) {
                         try { Thread.sleep(900); } catch (Exception ignored) {}
                     }
@@ -2807,7 +2906,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.3".equals(bVer)) {
+                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.4".equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3079,7 +3178,7 @@ public class AgentNativeEngine {
                     JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
                             .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                     .put("capabilities", new JSONObject())
-                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.3")));
+                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.4")));
                     HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
                     if (!ir.mcpSessionId.isEmpty()) {
                         hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
@@ -3157,7 +3256,7 @@ public class AgentNativeEngine {
                 JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
                         .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                 .put("capabilities", new JSONObject())
-                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.3")));
+                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.4")));
                 HttpResp ir = httpCall(ep, "POST", initRpc.toString(), null, 6000);
                 if (ir.code >= 200 && ir.code < 300) {
                     db.toggleMcpServer(sid, true);
@@ -3332,6 +3431,7 @@ public class AgentNativeEngine {
                         db.setSecret("oauth_token:google_oauth", acc);
                         db.setSecret("mcp_token:google_drive", acc);
                         db.setSecret("mcp_token:google_search_console", acc);
+                        db.setSecret("mcp_token:google_analytics", acc);
                         db.setSecret("mcp_token:stitch", acc);
                     }
                     if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
@@ -3374,13 +3474,12 @@ public class AgentNativeEngine {
                             JSONObject j = new JSONObject(txt);
                             if (n.startsWith("client_secret_")) {
                                 JSONObject sec = j.has("installed") ? j.optJSONObject("installed") : j.optJSONObject("web");
-                                if (sec != null && !sec.optString("client_id", "").isEmpty()) {
+                                if (sec != null && !sec.optString("client_id", "").isEmpty()
+                                        && !sec.optString("client_secret", "").isEmpty()) {
                                     if (db.getSetting("google_oauth_android_client_id", "").isEmpty()) {
                                         db.setSetting("google_oauth_client_id", sec.optString("client_id"));
                                     }
-                                    if (!sec.optString("client_secret", "").isEmpty()) {
-                                        db.setSetting("google_oauth_client_secret", sec.optString("client_secret"));
-                                    }
+                                    db.setSetting("google_oauth_client_secret", sec.optString("client_secret"));
                                     gClientSynced = true;
                                 }
                             } else if (n.startsWith("google-services") && j.optJSONArray("client") != null) {
@@ -3481,6 +3580,7 @@ public class AgentNativeEngine {
                                     db.setSecret("oauth_token:google_oauth", accTok);
                                     db.setSecret("mcp_token:google_drive", accTok);
                                     db.setSecret("mcp_token:google_search_console", accTok);
+                                    db.setSecret("mcp_token:google_analytics", accTok);
                                     db.setSecret("mcp_token:stitch", accTok);
                                     if (!go.optString("refresh_token", "").isEmpty()) db.setSecret("oauth_refresh:google_oauth", go.optString("refresh_token"));
                                     if (!go.optString("client_id", "").isEmpty()) db.setSecret("oauth_client:google_oauth", go.optString("client_id"));
@@ -3669,7 +3769,8 @@ public class AgentNativeEngine {
     }
 
     private JSONObject bridgePostJson(String path, JSONObject body, int timeoutMs) throws Exception {
-        return bridgePostAt(getActiveAgyBridgeUrl(), path, body, timeoutMs);
+        boolean needWake = path != null && (path.startsWith("/api/agy/run") || path.startsWith("/api/agy/login"));
+        return bridgePostAt(getActiveAgyBridgeUrl(needWake), path, body, timeoutMs);
     }
 
     public JSONObject bridgeGetAt(String baseUrl, String path, int timeoutMs) throws Exception {
@@ -3701,7 +3802,7 @@ public class AgentNativeEngine {
 
     public String getAgyStatusJson(boolean forceRefresh) {
         try {
-            String activeB = getActiveAgyBridgeUrl();
+            String activeB = getActiveAgyBridgeUrl(forceRefresh);
             if (activeB.isEmpty()) {
                 return new JSONObject().put("ok", false).put("installed", false).put("connected", false)
                         .put("error", "Termux / AntiGem Bridge offline on port 18765-18769. Tap Start Antigravity or Connect Termux to auto-start silently.").toString();
@@ -3815,7 +3916,7 @@ public class AgentNativeEngine {
     private JSONObject tryRunViaAntigravityBridge(String threadId, String storedUserText, String activeModel,
                                                  String turnMsgId, long t0, TurnProgressListener progressListener) {
         try {
-            String activeB = getActiveAgyBridgeUrl();
+            String activeB = getActiveAgyBridgeUrl(true);
             if (activeB.isEmpty()) return null;
             JSONObject st = bridgeGetJson("/api/agy/status", 6000);
             if (!st.optBoolean("installed", false) || !st.optBoolean("connected", false)) {

@@ -53,18 +53,24 @@ public class StoryScript {
         public String narration;
         public String subtitle;
         public String visualPrompt = "";
+        public float durationWeight = 1.0f;
         public int mood;
 
         public Scene(String badge, String narration, String subtitle, int mood) {
-            this(badge, narration, subtitle, "", mood);
+            this(badge, narration, subtitle, "", mood, 1.0f);
         }
 
         public Scene(String badge, String narration, String subtitle, String visualPrompt, int mood) {
+            this(badge, narration, subtitle, visualPrompt, mood, 1.0f);
+        }
+
+        public Scene(String badge, String narration, String subtitle, String visualPrompt, int mood, float durationWeight) {
             this.badge = badge;
             this.narration = narration;
             this.subtitle = subtitle;
             this.visualPrompt = visualPrompt == null ? "" : visualPrompt;
             this.mood = mood;
+            this.durationWeight = durationWeight > 0.05f ? durationWeight : 1.0f;
         }
     }
 
@@ -75,6 +81,7 @@ public class StoryScript {
     public int aspectMode;
     public int bgmMood;
     public int durationSec = 16;
+    public VideoStyleCloner.StyleBlueprint blueprint;
     public List<Scene> scenes = new ArrayList<>();
 
     public String fullCaption() {
@@ -130,15 +137,17 @@ public class StoryScript {
         script.bgmMood = prefs.getBgm();
         script.durationSec = prefs.getDurationSec();
         JSONArray arr = parsed.getJSONArray("scenes");
-        for (int i = 0; i < Math.min(4, arr.length()); i++) {
+        for (int i = 0; i < Math.min(6, arr.length()); i++) {
             JSONObject sc = arr.getJSONObject(i);
             String narr = sc.getString("narration");
+            float dw = (float) sc.optDouble("duration_weight", 1.0);
             script.scenes.add(new Scene(
                 sc.optString("badge", "SCENE " + (i + 1)),
                 narr,
                 sc.optString("subtitle", narr),
                 sc.optString("visual", ""),
-                i
+                i,
+                dw
             ));
         }
         return script.scenes.isEmpty() ? null : script;

@@ -168,6 +168,7 @@ class BridgeState:
         self.cwd = str(Path.home())
         self.tasks: dict[str, dict[str, Any]] = {}
         self.pty_sessions: dict[str, PtySession] = {}
+        self.power_tags: set[str] = set()
         self.lock = threading.Lock()
 
     def resolve_path(self, raw: str, req_cwd: str = "") -> Path:
@@ -177,6 +178,34 @@ class BridgeState:
             return base
         p = Path(os.path.expanduser(s))
         return p if p.is_absolute() else (base / p)
+
+
+def _run_power_cmd(bin_name: str) -> None:
+    try:
+        b = _find_bin(bin_name)
+        if b:
+            subprocess.run([b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except Exception:
+        pass
+
+
+def _power_acquire(tag: str) -> None:
+    with STATE.lock:
+        was_empty = len(STATE.power_tags) == 0
+        STATE.power_tags.add(tag)
+    if was_empty:
+        threading.Thread(target=_run_power_cmd, args=("termux-wake-lock",), daemon=True).start()
+
+
+def _power_release(tag: str = "", force_all: bool = False) -> None:
+    with STATE.lock:
+        if force_all:
+            STATE.power_tags.clear()
+        elif tag:
+            STATE.power_tags.discard(tag)
+        now_empty = len(STATE.power_tags) == 0
+    if now_empty:
+        threading.Thread(target=_run_power_cmd, args=("termux-wake-unlock",), daemon=True).start()
 
 
 STATE = BridgeState()
@@ -1082,6 +1111,7 @@ class AgyBridgeHandler:
                 }
 
             try:
+                _power_acquire(f"agy:{jid}")
                 res = exec_once(cmd)
                 if not job["stopped"] and not res.get("ok") and is_stale_conv_err(f"{res.get('error', '')} {res.get('content', '')}"):
                     retry_cmd, removed = strip_conv_flag(cmd)
@@ -1098,6 +1128,7 @@ class AgyBridgeHandler:
                     job["done"] = True
                     job["proc"] = None
                     job["_cond"].notify_all()
+                _power_release(f"agy:{jid}")
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True, "job_id": jid, "model": mod}
@@ -1578,7 +1609,7 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
             pass
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.3"}}}).encode("utf-8")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.4"}}}).encode("utf-8")
         req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
         with urllib.request.urlopen(req, timeout=6) as r:
             if r.status < 300:
@@ -1675,7 +1706,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.3", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.4", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -1882,7 +1913,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "print(f'https://www.instagram.com/reel/{code}/' if code else 'Uploaded to Instagram!')\n"
             )
             py = _find_bin("python3") or "python3"
-            pr = subprocess.run([py, "-c", code_py, vp, cap, u, p, s], capture_output=True, text=True, timeout=120)
+            _power_acquire("ig_upload")
+            try:
+                pr = subprocess.run([py, "-c", code_py, vp, cap, u, p, s], capture_output=True, text=True, timeout=120)
+            finally:
+                _power_release("ig_upload")
             ok = pr.returncode == 0
             out_msg = (pr.stdout or "").strip() if ok else (pr.stderr or pr.stdout or "Upload failed").strip()[:500]
             self._send(200, {"ok": ok, "message": f"Instagram Reel uploaded: {out_msg}" if ok else out_msg})
@@ -1951,6 +1986,131 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, AGY.stop_job(str(body.get("job_id") or body.get("id") or "")))
             return
 
+        if path == "/api/power/acquire":
+            _power_acquire(str(body.get("tag") or "jarvis"))
+            self._send(200, {"ok": True, "active_tags": len(STATE.power_tags)})
+            return
+        if path == "/api/power/release":
+            _power_release(str(body.get("tag") or ""), force_all=bool(body.get("all", False)))
+            self._send(200, {"ok": True, "active_tags": len(STATE.power_tags)})
+            return
+
+        if path == "/api/media/inspect_url":
+            ref_url = str(body.get("url") or "").strip()
+            max_frames = max(1, min(6, int(body.get("max_frames") or 6)))
+            if not ref_url.startswith(("http://", "https://")):
+                self._send(200, {"ok": False, "error": "Invalid reference URL"})
+                return
+            _power_acquire("media_inspect")
+            tmp_dir = Path.home() / ".jarvis-os" / "tmp_inspect" / uuid.uuid4().hex[:8]
+            try:
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                title = ""
+                desc = ""
+                transcript = ""
+                thumb_url = ""
+                og_video = ""
+                frames_b64: list[str] = []
+                vid_file: Path | None = None
+                dur_sec = 0
+
+                yt_dlp = _find_bin("yt-dlp")
+                ff_bin = _find_bin("ffmpeg")
+                if yt_dlp:
+                    try:
+                        meta_p = subprocess.run(
+                            [yt_dlp, "--no-warnings", "--dump-single-json", "--skip-download", ref_url],
+                            capture_output=True, text=True, timeout=16,
+                        )
+                        if meta_p.returncode == 0 and meta_p.stdout.strip():
+                            mj = json.loads(meta_p.stdout.strip().splitlines()[-1])
+                            title = str(mj.get("title") or "")
+                            desc = str(mj.get("description") or "")[:1800]
+                            thumb_url = str(mj.get("thumbnail") or "")
+                            dur_sec = int(mj.get("duration") or 0)
+                        if ff_bin:
+                            dl_out = str(tmp_dir / "clip.%(ext)s")
+                            subprocess.run(
+                                [yt_dlp, "--no-warnings", "-f", "worst[ext=mp4]/worst", "--max-filesize", "24M", "-o", dl_out, ref_url],
+                                capture_output=True, text=True, timeout=24,
+                            )
+                            cands = sorted(tmp_dir.glob("clip.*"))
+                            if cands:
+                                vid_file = cands[0]
+                    except Exception:
+                        pass
+
+                if not title or (not vid_file and not thumb_url):
+                    try:
+                        req = urllib.request.Request(ref_url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"})
+                        with urllib.request.urlopen(req, timeout=12) as resp:
+                            raw_html = resp.read(250_000).decode("utf-8", errors="ignore")
+                        if not title:
+                            m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']*)', raw_html, re.I) or re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.I | re.S)
+                            if m_t:
+                                title = html.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
+                        if not desc:
+                            m_d = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:description|description)["\'][^>]+content=["\']([^"\']*)', raw_html, re.I)
+                            if m_d:
+                                desc = html.unescape(m_d.group(1)).strip()[:1600]
+                        if not thumb_url:
+                            m_i = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']*)', raw_html, re.I)
+                            if m_i:
+                                thumb_url = html.unescape(m_i.group(1)).strip()
+                        m_v = re.search(r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\']([^"\']*)', raw_html, re.I)
+                        if m_v:
+                            og_video = html.unescape(m_v.group(1)).strip()
+                        if og_video and not vid_file and og_video.startswith("http"):
+                            vf = tmp_dir / "ogclip.mp4"
+                            vreq = urllib.request.Request(og_video, headers={"User-Agent": "Mozilla/5.0"})
+                            with urllib.request.urlopen(vreq, timeout=16) as vr:
+                                vbytes = vr.read(20_000_000)
+                                if len(vbytes) > 4096:
+                                    vf.write_bytes(vbytes)
+                                    vid_file = vf
+                    except Exception:
+                        pass
+
+                if vid_file and ff_bin:
+                    try:
+                        fps_rate = max(0.15, min(2.0, max_frames / float(max(3, dur_sec or 10))))
+                        subprocess.run(
+                            [ff_bin, "-y", "-i", str(vid_file), "-vf", f"fps={fps_rate:.2f},scale=540:-2", "-frames:v", str(max_frames), str(tmp_dir / "frame_%02d.jpg")],
+                            capture_output=True, timeout=18,
+                        )
+                        for fp in sorted(tmp_dir.glob("frame_*.jpg"))[:max_frames]:
+                            frames_b64.append(base64.b64encode(fp.read_bytes()).decode("ascii"))
+                    except Exception:
+                        pass
+
+                if not frames_b64 and thumb_url and thumb_url.startswith("http"):
+                    try:
+                        treq = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(treq, timeout=10) as tr:
+                            tb = tr.read(4_000_000)
+                            if len(tb) > 512:
+                                frames_b64.append(base64.b64encode(tb).decode("ascii"))
+                    except Exception:
+                        pass
+
+                self._send(200, {
+                    "ok": bool(frames_b64 or title or desc),
+                    "url": ref_url,
+                    "title": title,
+                    "description": desc,
+                    "transcript": transcript,
+                    "thumbnail_url": thumb_url,
+                    "duration_sec": dur_sec,
+                    "frames": frames_b64,
+                    "motion_hint": "fast_cut" if len(frames_b64) >= 4 else "smooth_drift",
+                })
+            except Exception as ex:
+                self._send(200, {"ok": False, "error": str(ex)[:300]})
+            finally:
+                _power_release("media_inspect")
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            return
+
         if path == "/api/pty/start":
             sid = "pty-" + uuid.uuid4().hex[:8]
             shell = _find_bin("bash") or _find_bin("sh") or "/system/bin/sh"
@@ -2014,12 +2174,6 @@ def main() -> None:
     try:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    except Exception:
-        pass
-    try:
-        wl_bin = _find_bin("termux-wake-lock")
-        if wl_bin:
-            subprocess.Popen([wl_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
     req_port = 18765

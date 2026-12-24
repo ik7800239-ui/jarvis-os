@@ -27,6 +27,7 @@ public class JarvisRuntimeHost {
 
     private final Object lock = new Object();
     private volatile boolean generating = false;
+    private volatile int activeBgJobs = 0;
     private volatile String activeThreadId = "";
     private volatile String activePrompt = "";
     private volatile long activeStartedMs = 0L;
@@ -103,15 +104,63 @@ public class JarvisRuntimeHost {
         }
     }
 
+    public boolean isAnyWorkActive() {
+        return generating || activeBgJobs > 0 || ptyManager.hasActiveSessions();
+    }
+
+    public boolean shouldKeepBackgroundService() {
+        if (isAnyWorkActive()) return true;
+        if ("1".equals(db.getSetting("floating_overlay_enabled", "0"))) return true;
+        return "always_alive".equals(db.getSetting("background_mode", "smart_on_demand"));
+    }
+
+    public void beginBackgroundJob(String title, String body) {
+        synchronized (lock) {
+            activeBgJobs++;
+        }
+        acquireWorkLocks();
+        ensureForegroundServiceAlive(title, body);
+    }
+
+    public void endBackgroundJob(String idleStatus) {
+        synchronized (lock) {
+            if (activeBgJobs > 0) activeBgJobs--;
+        }
+        syncForegroundPolicy(idleStatus);
+    }
+
     public void ensureForegroundServiceAlive(String title, String body) {
         try {
             Intent svc = new Intent(appCtx, JarvisFloatingService.class);
             svc.setAction(JarvisFloatingService.ACTION_TASK_STATUS);
             svc.putExtra("title", title != null ? title : "JarvisOS Active");
-            svc.putExtra("body", body != null ? body : "Background tasks & scheduler active");
+            svc.putExtra("body", body != null ? body : "Background tasks running");
             if (Build.VERSION.SDK_INT >= 26) appCtx.startForegroundService(svc);
             else appCtx.startService(svc);
         } catch (Throwable ignored) {}
+    }
+
+    public void syncForegroundPolicy(String statusText) {
+        if (isAnyWorkActive()) {
+            acquireWorkLocks();
+            ensureForegroundServiceAlive("JarvisOS Running",
+                    (statusText != null && !statusText.isEmpty()) ? statusText : lastStatusLine);
+            return;
+        }
+        releaseWorkLocks();
+        try {
+            engine.releaseBridgeWakeLockIfIdle();
+        } catch (Throwable ignored) {}
+        if (shouldKeepBackgroundService()) {
+            ensureForegroundServiceAlive("JarvisOS Active",
+                    (statusText != null && !statusText.isEmpty()) ? statusText : "Background worker & orb ready");
+        } else {
+            try {
+                Intent stop = new Intent(appCtx, JarvisFloatingService.class);
+                stop.setAction(JarvisFloatingService.ACTION_STOP_IF_IDLE);
+                appCtx.startService(stop);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public void startBackgroundTurn(String threadId, String prompt, String prov, String mod, String attsJson, boolean isRegen) {
@@ -143,7 +192,7 @@ public class JarvisRuntimeHost {
                     lastCompletedAt = System.currentTimeMillis();
                     lastStatusLine = "Completed";
                 }
-                ensureForegroundServiceAlive("JarvisOS Active", "Task finished cleanly — tap to open");
+                syncForegroundPolicy("Completed");
                 MainActivity.dispatchTurnDoneToUi(msg);
             } catch (Exception e) {
                 synchronized (lock) {
@@ -152,10 +201,10 @@ public class JarvisRuntimeHost {
                     lastCompletedAt = System.currentTimeMillis();
                     lastStatusLine = "Stopped / Error";
                 }
-                ensureForegroundServiceAlive("JarvisOS Active", "Ready");
+                syncForegroundPolicy("Stopped");
                 MainActivity.dispatchTurnErrorToUi(e.getMessage() != null ? e.getMessage() : "Turn error");
             } finally {
-                releaseWorkLocks();
+                if (!isAnyWorkActive()) releaseWorkLocks();
             }
         }, "jarvis-svc-turn").start();
     }
@@ -166,8 +215,7 @@ public class JarvisRuntimeHost {
             generating = false;
             lastStatusLine = "Stopping...";
         }
-        releaseWorkLocks();
-        ensureForegroundServiceAlive("JarvisOS Active", "Ready");
+        syncForegroundPolicy("Ready");
     }
 
     private void recordEvent(JSONObject ev) {

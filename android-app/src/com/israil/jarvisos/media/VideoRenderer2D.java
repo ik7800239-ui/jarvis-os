@@ -78,7 +78,11 @@ public class VideoRenderer2D {
             if (cb != null) cb.onProgress(10, "Mixing soundtrack: " + songName);
             customMusic = MusicCatalog.loadTrackAs44kMono(ctx, songSrc, Math.max(script.durationSec + 8, 65));
         }
-        AudioMixer.TimelineAudio audio = AudioMixer.buildTimeline(voiceScenes, script.bgmMood, script.durationSec, FPS, customMusic);
+        float[] sceneWeights = new float[script.scenes.size()];
+        for (int i = 0; i < script.scenes.size(); i++) {
+            sceneWeights[i] = script.scenes.get(i).durationWeight;
+        }
+        AudioMixer.TimelineAudio audio = AudioMixer.buildTimeline(voiceScenes, script.bgmMood, script.durationSec, FPS, customMusic, sceneWeights);
 
         int width = (script.aspectMode == 0) ? 720 : 1280;
         int height = (script.aspectMode == 0) ? 1280 : 720;

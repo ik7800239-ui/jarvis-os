@@ -30,7 +30,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 4;
+    private static final int DB_VERSION = 5;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private final Context appCtx;
@@ -146,6 +146,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 4) {
             db.execSQL("UPDATE settings SET value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' " +
                     "WHERE key='google_oauth_client_id' AND (value='' OR value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com')");
+        }
+        if (oldVersion < 5) {
+            db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' " +
+                    "WHERE key='google_oauth_client_id' AND value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' " +
+                    "AND COALESCE((SELECT value FROM settings WHERE key='google_oauth_client_secret'), '')=''");
         }
     }
 
@@ -277,8 +282,10 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             setDefaultSetting(db, "stem_diagrams_enabled", "1");
             setDefaultSetting(db, "jarvis_voice_enabled", "1");
             setDefaultSetting(db, "checkpoints_enabled", "1");
-            setDefaultSetting(db, "google_oauth_client_id", "113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com");
-            db.execSQL("UPDATE settings SET value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND (value='' OR value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com')");
+            setDefaultSetting(db, "background_mode", "smart_on_demand");
+            setDefaultSetting(db, "termux_keep_wakelock", "0");
+            setDefaultSetting(db, "google_oauth_client_id", "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com");
+            db.execSQL("UPDATE settings SET value='749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com' WHERE key='google_oauth_client_id' AND (value='' OR (value='113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com' AND COALESCE((SELECT value FROM settings WHERE key='google_oauth_client_secret'), '')=''))");
             setDefaultSetting(db, "github_oauth_client_id", "");
             setDefaultSetting(db, "dead_models", "{}");
             setDefaultSetting(db, "floating_overlay_enabled", "0");

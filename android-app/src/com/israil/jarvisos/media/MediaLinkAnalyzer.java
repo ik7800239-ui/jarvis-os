@@ -39,6 +39,7 @@ public class MediaLinkAnalyzer {
         public String name = "";
         public String kind = "file"; // image | video | file
         public String mime = "application/octet-stream";
+        public String localPath = "";
         public long sizeBytes = 0L;
         public long durationMs = 0L;
         public int width = 0;
@@ -66,11 +67,57 @@ public class MediaLinkAnalyzer {
 
     private static final Object ATT_LOCK = new Object();
     private static PendingAttachment pendingAttachment = null;
+    private static String lastAttachedVideoPath = "";
+    private static List<byte[]> lastAttachedFrames = new ArrayList<>();
 
     public static void setPendingAttachment(PendingAttachment att) {
         synchronized (ATT_LOCK) {
             pendingAttachment = att;
+            if (att != null && "video".equals(att.kind)) {
+                if (att.localPath != null && !att.localPath.isEmpty()) lastAttachedVideoPath = att.localPath;
+                if (att.frames != null && !att.frames.isEmpty()) lastAttachedFrames = new ArrayList<>(att.frames);
+            } else if (att != null && "image".equals(att.kind) && att.frames != null && !att.frames.isEmpty()) {
+                lastAttachedFrames = new ArrayList<>(att.frames);
+            }
         }
+    }
+
+    public static String getLastAttachedVideoPath() {
+        synchronized (ATT_LOCK) {
+            return lastAttachedVideoPath == null ? "" : lastAttachedVideoPath;
+        }
+    }
+
+    public static List<byte[]> getLastAttachedFrames() {
+        synchronized (ATT_LOCK) {
+            return new ArrayList<>(lastAttachedFrames);
+        }
+    }
+
+    public static List<byte[]> sampleFramesFromVideoPath(String videoPath, int maxFrames) {
+        List<byte[]> frames = new ArrayList<>();
+        if (videoPath == null || videoPath.trim().isEmpty()) return frames;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(videoPath);
+            String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            long durMs = durStr != null ? Long.parseLong(durStr) : 8000L;
+            long durUs = Math.max(1_000_000L, durMs * 1000L);
+            int n = Math.max(2, Math.min(6, maxFrames));
+            for (int i = 0; i < n; i++) {
+                double pct = 0.08 + (0.84 * i / Math.max(1, n - 1));
+                Bitmap bmp = mmr.getFrameAtTime((long) (durUs * pct), MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (bmp != null) {
+                    byte[] jpg = compressScaledJpeg(bmp, 640, 74);
+                    bmp.recycle();
+                    if (jpg != null) frames.add(jpg);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
+        return frames;
     }
 
     public static PendingAttachment consumePendingAttachment() {
@@ -330,6 +377,7 @@ public class MediaLinkAnalyzer {
                     .put("url", targetUrl)
                     .put("title", title)
                     .put("thumbnailUrl", ogImage)
+                    .put("ogVideoUrl", ogVideo)
                     .put("summary", summary)
                     .put("message", summary);
         } catch (Exception e) {

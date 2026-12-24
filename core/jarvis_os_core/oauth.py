@@ -335,7 +335,7 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
     import urllib.error
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.3"}}}).encode("utf-8")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.4"}}}).encode("utf-8")
         req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
         with urllib.request.urlopen(req, timeout=6) as r:
             if r.status < 300:

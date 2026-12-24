@@ -59,12 +59,13 @@ public class SceneEngine2D {
 
         float scale = Math.min(w, h) / 720f;
         float energy = Math.max(0f, Math.min(1f, audioEnergy));
+        VideoStyleCloner.StyleBlueprint bp = script.blueprint;
 
         boolean hasCustomMedia = customBackdrop != null && !customBackdrop.isRecycled()
             && customBackdrop.getWidth() > 0 && customBackdrop.getHeight() > 0;
 
         if (hasCustomMedia) {
-            drawKenBurnsBackdrop(c, w, h, customBackdrop, sceneProgress, idx);
+            drawKenBurnsBackdrop(c, w, h, customBackdrop, sceneProgress, idx, bp);
         } else {
             // 1. Draw rich procedural background per theme
             switch (script.theme) {
@@ -88,42 +89,69 @@ public class SceneEngine2D {
                     drawCartoonBackground(c, w, h, scale, globalTimeSec, idx, sceneProgress);
                     break;
             }
+            if (bp != null) {
+                // Blend cloned reference palette smoothly into procedural canvas
+                paint.reset();
+                paint.setShader(new LinearGradient(0, 0, 0, h,
+                        Color.argb(120, Color.red(bp.colorBgTop), Color.green(bp.colorBgTop), Color.blue(bp.colorBgTop)),
+                        Color.argb(145, Color.red(bp.colorBgBottom), Color.green(bp.colorBgBottom), Color.blue(bp.colorBgBottom)),
+                        Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, w, h, paint);
+                paint.setShader(null);
+            }
 
-            // 2. Draw animated hero character / centerpiece
-            float cx = w * 0.5f;
-            float cy = (h > w) ? h * 0.48f : h * 0.49f;
-            if (script.theme == StoryScript.THEME_COSMIC) {
-                drawRocketAndAstronaut(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-            } else if (script.theme == StoryScript.THEME_CYBER) {
-                drawCyberAvatar(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-            } else if (script.theme == StoryScript.THEME_KINETIC) {
-                drawKineticEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-            } else if (script.theme == StoryScript.THEME_3D_POLY) {
-                draw3DPolyCrystal(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-            } else if (script.theme == StoryScript.THEME_3D_CITY) {
-                draw3DCineEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
-            } else {
-                drawCartoonHero(c, cx, cy, scale, globalTimeSec, scene.mood, energy, sceneProgress);
+            // 2. Draw animated hero character / centerpiece (skip heavy character for clean minimal style)
+            boolean drawHero = bp == null || !"minimal_aesthetic".equals(bp.styleArchetype);
+            if (drawHero) {
+                float cx = w * 0.5f;
+                float cy = (h > w) ? h * 0.48f : h * 0.49f;
+                if (script.theme == StoryScript.THEME_COSMIC) {
+                    drawRocketAndAstronaut(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+                } else if (script.theme == StoryScript.THEME_CYBER) {
+                    drawCyberAvatar(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+                } else if (script.theme == StoryScript.THEME_KINETIC) {
+                    drawKineticEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+                } else if (script.theme == StoryScript.THEME_3D_POLY) {
+                    draw3DPolyCrystal(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+                } else if (script.theme == StoryScript.THEME_3D_CITY) {
+                    draw3DCineEmblem(c, cx, cy, scale, globalTimeSec, scene.mood, energy);
+                } else {
+                    drawCartoonHero(c, cx, cy, scale, globalTimeSec, scene.mood, energy, sceneProgress);
+                }
             }
         }
 
-        // 3. Draw 3D volumetric particles + depth overlay across ALL themes (Auto3D Studio look)
-        draw3DDepthParticles(c, w, h, scale, globalTimeSec, energy, script.theme);
+        // 3. Conditional particles, content overlay, equalizer & header obeying cloned StyleBlueprint
+        boolean showParticles = (bp == null) || bp.showParticles;
+        boolean showEqualizer = (bp == null) || bp.showEqualizer;
+        boolean showHeader = (bp == null) || bp.showTopHeader;
 
-        // 4. Draw versatile content format overlay (Facts countdown, Quotes card, Tech bar chart, Podcast speakers, News ticker)
+        if (showParticles) {
+            draw3DDepthParticles(c, w, h, scale, globalTimeSec, energy, script.theme);
+        }
+
         drawContentFormatOverlay(c, w, h, scale, script, idx, sceneProgress, globalTimeSec, energy);
 
-        // 4. Draw scene speech/highlight bubble & reactive visualizer
-        drawEqualizerBars(c, w, h, scale, globalTimeSec, energy, script.theme);
+        if (showEqualizer) {
+            drawEqualizerBars(c, w, h, scale, globalTimeSec, energy, script.theme);
+        }
 
-        // 4. Top header badge & episode title
-        drawTopOverlay(c, w, h, scale, script.title, scene.badge, sceneProgress, idx, script.scenes.size());
+        if (showHeader) {
+            drawTopOverlay(c, w, h, scale, script.title, scene.badge, sceneProgress, idx, script.scenes.size());
+        }
 
-        // 5. Lower-third crisp subtitle card
-        drawSubtitleCard(c, w, h, scale, scene.subtitle, sceneProgress);
+        // 5. Dynamic cloned caption style (center_pop | top_hook | minimal | lower_third | none)
+        String capMode = bp != null ? bp.captionStyle : "lower_third";
+        int accentCol = bp != null ? bp.colorAccent : Color.parseColor("#7C3AED");
+        if (!"none".equals(capMode)) {
+            drawStyledCaption(c, w, h, scale, scene.subtitle, sceneProgress, capMode, accentCol);
+        }
 
-        // 6. Scene fade-in polish
-        if (sceneProgress < 0.08f) {
+        // 6. Fast-cut flash vs smooth fade-in polish
+        if (bp != null && "fast_cut".equals(bp.motionStyle) && sceneProgress < 0.06f) {
+            int flashA = (int) ((1f - sceneProgress / 0.06f) * 95f);
+            c.drawColor(Color.argb(Math.max(0, Math.min(255, flashA)), 255, 255, 255));
+        } else if (sceneProgress < 0.08f) {
             int alpha = (int) ((1f - sceneProgress / 0.08f) * 140f);
             c.drawColor(Color.argb(Math.max(0, Math.min(255, alpha)), 6, 9, 18));
         }
@@ -211,23 +239,23 @@ public class SceneEngine2D {
         }
     }
 
-    private void drawKenBurnsBackdrop(Canvas c, int w, int h, Bitmap bmp, float progress, int sceneIdx) {
-        c.drawColor(Color.parseColor("#040814"));
+    private void drawKenBurnsBackdrop(Canvas c, int w, int h, Bitmap bmp, float progress, int sceneIdx, VideoStyleCloner.StyleBlueprint bp) {
+        c.drawColor(bp != null ? bp.colorBgTop : Color.parseColor("#040814"));
         float bw = bmp.getWidth();
         float bh = bmp.getHeight();
         float baseScale = Math.max(w / bw, h / bh);
-        float zoom = (sceneIdx % 2 == 0) ? (1.06f + 0.14f * progress) : (1.20f - 0.14f * progress);
-        float drawScale = baseScale * zoom;
+        boolean fastCut = bp != null && "fast_cut".equals(bp.motionStyle);
+        float punch = fastCut ? (1.14f + 0.16f * (float) Math.pow(progress, 0.6)) : ((sceneIdx % 2 == 0) ? (1.06f + 0.14f * progress) : (1.20f - 0.14f * progress));
+        float drawScale = baseScale * punch;
         float dw = bw * drawScale;
         float dh = bh * drawScale;
         float panBias = (sceneIdx % 2 == 0 ? 1f : -1f) * (progress - 0.5f) * 0.45f;
         float left = (w - dw) * 0.5f + panBias * (dw - w);
         float top = (h - dh) * 0.5f;
 
-        // Apply subtle 3D camera perspective dolly tilt so AI/stock stills move with real depth
         c.save();
         cam3d.save();
-        float tiltY = (sceneIdx % 2 == 0 ? 1f : -1f) * ((progress - 0.5f) * 9.5f);
+        float tiltY = (sceneIdx % 2 == 0 ? 1f : -1f) * ((progress - 0.5f) * (fastCut ? 6.0f : 9.5f));
         float tiltX = (float) Math.sin(progress * Math.PI) * 3.5f;
         cam3d.rotateY(tiltY);
         cam3d.rotateX(tiltX);
@@ -243,13 +271,19 @@ public class SceneEngine2D {
         c.drawBitmap(bmp, null, rect, paint);
         c.restore();
 
-        // Volumetric atmosphere glow + dark top/bottom scrim for crisp subtitles
+        int acc = bp != null ? bp.colorAccent : Color.rgb(34, 211, 238);
+        int bgBot = bp != null ? bp.colorBgBottom : Color.rgb(4, 8, 22);
         paint.setShader(new RadialGradient(w * 0.5f, h * 0.42f, w * 0.65f,
-            Color.argb(48, 34, 211, 238), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+            Color.argb(46, Color.red(acc), Color.green(acc), Color.blue(acc)), Color.TRANSPARENT, Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, h, paint);
         paint.setShader(new LinearGradient(
             0, 0, 0, h,
-            new int[]{Color.argb(155, 4, 8, 22), Color.argb(26, 4, 8, 22), Color.argb(40, 4, 8, 22), Color.argb(208, 4, 8, 22)},
+            new int[]{
+                Color.argb(145, Color.red(bgBot), Color.green(bgBot), Color.blue(bgBot)),
+                Color.argb(18, 4, 8, 22),
+                Color.argb(32, 4, 8, 22),
+                Color.argb(196, Color.red(bgBot), Color.green(bgBot), Color.blue(bgBot))
+            },
             new float[]{0f, 0.25f, 0.65f, 1f},
             Shader.TileMode.CLAMP
         ));
@@ -755,7 +789,65 @@ public class SceneEngine2D {
         c.drawText(ellTitle, w - pad - 20f * s, pad + 38f * s, textPaint);
     }
 
+    private void drawStyledCaption(Canvas c, int w, int h, float s, String subtitle, float p, String mode, int accentCol) {
+        if (subtitle == null || subtitle.trim().isEmpty()) return;
+        if ("center_pop".equals(mode)) {
+            float pop = p < 0.14f ? (0.78f + (p / 0.14f) * 0.28f) : 1.0f;
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            textPaint.setTextSize(38f * s * pop);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setShadowLayer(12f * s, 0f, 4f * s, Color.BLACK);
+            float boxW = w * 0.84f;
+            StaticLayout layout = StaticLayout.Builder
+                .obtain(subtitle.toUpperCase(java.util.Locale.US), 0, subtitle.length(), textPaint, (int) boxW)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setLineSpacing(6f * s, 1.0f)
+                .build();
+            float cy = h * 0.60f - layout.getHeight() * 0.5f;
+            c.save();
+            c.translate((w - boxW) * 0.5f, cy);
+            layout.draw(c);
+            c.restore();
+            return;
+        }
+        if ("top_hook".equals(mode) || "minimal".equals(mode)) {
+            float boxW = w * 0.84f;
+            float left = (w - boxW) * 0.5f;
+            textPaint.reset();
+            textPaint.setAntiAlias(true);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            textPaint.setTextSize(("top_hook".equals(mode) ? 31f : 27f) * s);
+            textPaint.setShadowLayer(8f * s, 0f, 3f * s, Color.BLACK);
+            StaticLayout layout = StaticLayout.Builder
+                .obtain(subtitle, 0, subtitle.length(), textPaint, (int) (boxW - 32f * s))
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setLineSpacing(5f * s, 1.0f)
+                .build();
+            float top = "top_hook".equals(mode) ? (h * 0.14f) : (h - layout.getHeight() - 64f * s);
+            if ("top_hook".equals(mode)) {
+                paint.reset();
+                paint.setAntiAlias(true);
+                paint.setColor(Color.argb(215, 10, 14, 24));
+                rect.set(left, top - 16f * s, left + boxW, top + layout.getHeight() + 18f * s);
+                c.drawRoundRect(rect, 20f * s, 20f * s, paint);
+            }
+            c.save();
+            c.translate(left + 16f * s, top);
+            layout.draw(c);
+            c.restore();
+            return;
+        }
+        drawSubtitleCard(c, w, h, s, subtitle, p, accentCol);
+    }
+
     private void drawSubtitleCard(Canvas c, int w, int h, float s, String subtitle, float p) {
+        drawSubtitleCard(c, w, h, s, subtitle, p, Color.parseColor("#7C3AED"));
+    }
+
+    private void drawSubtitleCard(Canvas c, int w, int h, float s, String subtitle, float p, int accentCol) {
         if (subtitle == null || subtitle.trim().isEmpty()) return;
 
         float boxW = w * 0.86f;
@@ -785,7 +877,7 @@ public class SceneEngine2D {
 
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(2.2f * s);
-        paint.setColor(Color.argb(190, 124, 58, 237));
+        paint.setColor(Color.argb(195, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
         c.drawRoundRect(rect, 24f * s, 24f * s, paint);
         paint.setStyle(Paint.Style.FILL);
 

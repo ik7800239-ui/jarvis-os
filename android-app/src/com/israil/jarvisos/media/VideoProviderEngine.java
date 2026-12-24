@@ -82,18 +82,18 @@ public class VideoProviderEngine {
     public static class PreparedMedia {
         public String providerUsed = "auto3d_pro";
         public String providerLabel = "JarvisOS Media GPU Engine";
-        public final Bitmap[] sceneImages = new Bitmap[4];
-        public final ClipSampler[] sceneClips = new ClipSampler[4];
+        public final Bitmap[] sceneImages = new Bitmap[6];
+        public final ClipSampler[] sceneClips = new ClipSampler[6];
         public final List<File> tempFiles = new ArrayList<>();
 
         public Bitmap backdropFor(int sceneIdx, float sceneProgress) {
-            int idx = Math.max(0, Math.min(3, sceneIdx));
+            int idx = Math.max(0, Math.min(5, sceneIdx));
             if (sceneClips[idx] != null) {
                 Bitmap f = sceneClips[idx].sampleAt(sceneProgress);
                 if (f != null && !f.isRecycled()) return f;
             }
             if (sceneClips[0] != null) {
-                Bitmap f0 = sceneClips[0].sampleAt((sceneIdx * 0.25f) + (sceneProgress * 0.25f));
+                Bitmap f0 = sceneClips[0].sampleAt((sceneIdx * 0.16f) + (sceneProgress * 0.16f));
                 if (f0 != null && !f0.isRecycled()) return f0;
             }
             if (sceneImages[idx] != null && !sceneImages[idx].isRecycled()) {
@@ -106,7 +106,7 @@ public class VideoProviderEngine {
         }
 
         public void release() {
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 6; i++) {
                 if (sceneClips[i] != null) {
                     sceneClips[i].close();
                     sceneClips[i] = null;
@@ -219,7 +219,7 @@ public class VideoProviderEngine {
     private static boolean fillPollinationsImages(StoryScript script, int w, int h, PreparedMedia media) {
         int loaded = 0;
         String basePrompt = sanitizePrompt(script.title);
-        for (int i = 0; i < Math.min(4, script.scenes.size()); i++) {
+        for (int i = 0; i < Math.min(6, script.scenes.size()); i++) {
             StoryScript.Scene sc = script.scenes.get(i);
             String sceneHint = (sc.visualPrompt != null && !sc.visualPrompt.trim().isEmpty())
                 ? sanitizePrompt(sc.visualPrompt)
@@ -261,10 +261,10 @@ public class VideoProviderEngine {
         int loaded = 0;
         String aspectRatio = script.aspectMode == 0 ? "9:16" : "16:9";
         String basePrompt = sanitizePrompt(script.title);
-        for (int i = 0; i < Math.min(4, script.scenes.size()); i++) {
+        for (int i = 0; i < Math.min(6, script.scenes.size()); i++) {
             StoryScript.Scene sc = script.scenes.get(i);
             String p = "Cinematic 3D Unreal Engine 5 film still, volumetric lighting, depth of field, no text: "
-                + basePrompt + ", " + sanitizePrompt(sc.subtitle + " " + sc.narration);
+                + basePrompt + ", " + sanitizePrompt(sc.visualPrompt != null && !sc.visualPrompt.isEmpty() ? sc.visualPrompt : (sc.subtitle + " " + sc.narration));
             if (p.length() > 320) p = p.substring(0, 320);
             byte[] imgBytes = generateImagenSingleFrame(key, p, aspectRatio);
             if (imgBytes == null && i == 0) return false; // Fail fast if key lacks image quota
@@ -302,9 +302,9 @@ public class VideoProviderEngine {
     private static boolean fillWikimediaImages(StoryScript script, int w, int h, PreparedMedia media) {
         String topic = sanitizePrompt(script.title);
         if (topic.isEmpty()) topic = "futuristic technology space city";
-        JSONArray items = searchMediaPreviewJson("wikimedia_stock", topic, w < h ? "portrait" : "landscape", 4);
+        JSONArray items = searchMediaPreviewJson("wikimedia_stock", topic, w < h ? "portrait" : "landscape", 6);
         int loaded = 0;
-        for (int i = 0; i < Math.min(4, items.length()); i++) {
+        for (int i = 0; i < Math.min(6, items.length()); i++) {
             String url = items.optJSONObject(i).optString("url", "");
             if (url.isEmpty()) continue;
             byte[] bytes = HttpJson.downloadBytes(url, null, 15000, 6_000_000);
@@ -335,7 +335,7 @@ public class VideoProviderEngine {
 
     private static boolean downloadVideoClipsToSamplers(JSONArray items, File cacheDir, String prefix, PreparedMedia media) {
         int loaded = 0;
-        for (int i = 0; i < Math.min(4, items.length()); i++) {
+        for (int i = 0; i < Math.min(6, items.length()); i++) {
             String url = items.optJSONObject(i).optString("url", "");
             if (url.isEmpty()) continue;
             File out = new File(cacheDir, prefix + "_" + System.currentTimeMillis() + "_" + i + ".mp4");

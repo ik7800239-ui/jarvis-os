@@ -32,6 +32,7 @@ public class JarvisFloatingService extends Service {
     public static final String ACTION_UPDATE_PET = "com.israil.jarvisos.UPDATE_PET";
     public static final String ACTION_TASK_STATUS = "com.israil.jarvisos.TASK_STATUS";
     public static final String ACTION_RUN_DAILY_SOCIAL = "com.israil.jarvisos.RUN_DAILY_SOCIAL";
+    public static final String ACTION_STOP_IF_IDLE = "com.israil.jarvisos.STOP_IF_IDLE";
 
     private WindowManager wm;
     private PetOrbView orbView;
@@ -67,6 +68,9 @@ public class JarvisFloatingService extends Service {
         } else if (ACTION_HIDE_OVERLAY.equals(action)) {
             db.setSetting("floating_overlay_enabled", "0");
             removeOverlay();
+            stopSelfIfIdle();
+        } else if (ACTION_STOP_IF_IDLE.equals(action)) {
+            stopSelfIfIdle();
         } else if (ACTION_UPDATE_PET.equals(action)) {
             if (orbView != null) orbView.applyPetJson(db.getSetting("active_pet", "{}"));
         } else if (ACTION_TASK_STATUS.equals(action)) {
@@ -76,21 +80,32 @@ public class JarvisFloatingService extends Service {
                     title != null && !title.isEmpty() ? title : "JarvisOS Active",
                     body != null && !body.isEmpty() ? body : "Background tasks running");
         } else if (ACTION_RUN_DAILY_SOCIAL.equals(action)) {
+            host.beginBackgroundJob("JarvisOS Social Auto", "Running scheduled Instagram & YouTube uploads...");
             startForegroundNotification("JarvisOS Social Auto", "Running scheduled Instagram & YouTube uploads...");
             new Thread(() -> {
-                host.acquireWorkLocks();
                 try {
                     JarvisSocialEngine.runDueTodayPosts(JarvisFloatingService.this, db, engine);
-                    startForegroundNotification("JarvisOS Active", "Daily scheduled social posts processed");
                     MainActivity.dispatchSocialUpdatedToUi();
-                } catch (Exception e) {
-                    startForegroundNotification("JarvisOS Active", "Daily run note: " + e.getMessage());
+                } catch (Exception ignored) {
                 } finally {
-                    host.releaseWorkLocks();
+                    JarvisDailyReceiver.rescheduleDailyAlarm(JarvisFloatingService.this, db);
+                    try { engine.releaseBridgeWakeLockIfIdle(); } catch (Throwable ignored) {}
+                    host.endBackgroundJob("Daily upload finished");
+                    stopSelfIfIdle();
                 }
             }, "jarvis-daily-social").start();
         }
-        return START_STICKY;
+        if (host.shouldKeepBackgroundService() || orbAttached) {
+            return START_STICKY;
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void stopSelfIfIdle() {
+        if (host != null && !host.shouldKeepBackgroundService() && !orbAttached) {
+            try { stopForeground(true); } catch (Throwable ignored) {}
+            stopSelf();
+        }
     }
 
     private void startForegroundNotification(String title, String body) {
@@ -244,6 +259,7 @@ public class JarvisFloatingService extends Service {
         btnHide.setOnClickListener(v -> {
             db.setSetting("floating_overlay_enabled", "0");
             removeOverlay();
+            stopSelfIfIdle();
         });
 
         cardParams = new WindowManager.LayoutParams(
@@ -269,7 +285,11 @@ public class JarvisFloatingService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Keep background tasks/scheduler alive when swiped cleanly in Recents if a turn or schedule is active
+        // Only stay alive if an agent turn, render, upload, or orb is actively running
+        if (host != null && !host.shouldKeepBackgroundService() && !orbAttached) {
+            try { stopForeground(true); } catch (Throwable ignored) {}
+            stopSelf();
+        }
         super.onTaskRemoved(rootIntent);
     }
 

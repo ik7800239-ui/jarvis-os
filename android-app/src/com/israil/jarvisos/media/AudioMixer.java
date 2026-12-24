@@ -27,6 +27,10 @@ public class AudioMixer {
     }
 
     public static TimelineAudio buildTimeline(List<VoiceSynthEngine.SceneAudio> scenes, int bgmMood, int targetDurationSec, int fps, short[] customMusic44k) {
+        return buildTimeline(scenes, bgmMood, targetDurationSec, fps, customMusic44k, null);
+    }
+
+    public static TimelineAudio buildTimeline(List<VoiceSynthEngine.SceneAudio> scenes, int bgmMood, int targetDurationSec, int fps, short[] customMusic44k, float[] sceneWeights) {
         int count = scenes.size();
         float[] starts = new float[count];
         float[] durs = new float[count];
@@ -38,7 +42,11 @@ public class AudioMixer {
 
         float minTarget = Math.max(8f, (float) targetDurationSec);
         float finalTotal = Math.max(rawTotal, minTarget);
-        float extraPerScene = Math.max(0f, (finalTotal - rawTotal) / Math.max(1, count));
+        float totalExtra = Math.max(0f, finalTotal - rawTotal);
+        float weightSum = 0f;
+        if (sceneWeights != null && sceneWeights.length == count) {
+            for (float w : sceneWeights) weightSum += Math.max(0.1f, w);
+        }
 
         int totalSamples = (int) (finalTotal * VoiceSynthEngine.TARGET_RATE);
         short[] mixed = new short[totalSamples];
@@ -47,7 +55,10 @@ public class AudioMixer {
         for (int i = 0; i < count; i++) {
             starts[i] = cursor;
             short[] s = scenes.get(i).samples44k;
-            float dur = scenes.get(i).durationSec + extraPerScene;
+            float share = (weightSum > 0f && sceneWeights != null)
+                    ? (totalExtra * (Math.max(0.1f, sceneWeights[i]) / weightSum))
+                    : (totalExtra / Math.max(1, count));
+            float dur = scenes.get(i).durationSec + share;
             durs[i] = dur;
 
             int offset = (int) (cursor * VoiceSynthEngine.TARGET_RATE);

@@ -758,7 +758,7 @@
 
       <div class="sub-card">
         <b>Clone Reference Link / Create 1..100 Daily Videos</b>
-        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Paste YouTube / Instagram Reel / Website URL or attach a clip in Chat, choose topic &amp; count, and auto-schedule 1 video per day!</div>
+        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Paste ANY YouTube / Instagram Reel / Website URL or attach a clip in Chat — Jarvis inspects keyframes, colors, captions &amp; cut rhythm. Daily scheduler wakes strictly at the chosen time, uploads, releases Termux, and shuts down automatically.</div>
         <input id="socRefUrl" class="field" placeholder="Optional reference link (https://youtube.com/... or instagram.com/reel/...)" />
         <input id="socTopic" class="field" placeholder="Video prompt / campaign theme (e.g. Daily AI Productivity Hacks)" />
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
@@ -2700,13 +2700,13 @@ function openDetail(id, title) {
     </div>
     <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px">
       <b>Google OAuth (YouTube &amp; Workspace)</b>
-      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">Sign in with <b>1-Tap via JARVIS AI</b> (secret-less Android OAuth, auto-synced back to JarvisOS) OR use Chrome Loopback (<code>127.0.0.1:48123</code>) with your Installed Client + Secret or <code>com.israil.jarvisos</code> <code>google-services.json</code>.</div>
+      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">1-Tap Chrome Sign-In via JarvisOS verified reverse-DNS scheme (zero Error 400, no Client Secret required) OR sync from JARVIS AI / Desktop Client + Secret.</div>
       <input id="gOauthCidIn" class="field" placeholder="Google OAuth Client ID" value="${esc(state.settings.google_oauth_client_id || '')}" />
-      <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (required by Desktop Client IDs)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
+      <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (required only for Desktop Client IDs)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn-ind" style="flex:1" onclick="startGoogleOAuthFlowUi('youtube')">Sign In Google + YouTube</button>
         <button class="btn-ghost" onclick="syncGoogleCompanionUi()">Sync JARVIS AI Auth</button>
-        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('youtube_loopback')">Loopback PKCE</button>
+        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('jarvis_ai')">Relay via JARVIS AI</button>
         <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Vault &amp; JSONs</button>
       </div>
     </div>
@@ -2817,6 +2817,14 @@ function openDetail(id, title) {
       <div class="s-row" style="padding:8px 0">
         <span class="s-name">Token-Diet Context Compression</span>
         <label class="switch"><input type="checkbox" ${state.settings.token_diet_enabled !== "0" ? "checked" : ""} onchange="toggleSettingFlag('token_diet_enabled',this.checked)"><span class="slider"></span></label>
+      </div>
+      <div class="s-row" style="padding:8px 0">
+        <div><div class="s-name">Zero-Idle Background (Auto-Off When Done)</div><div style="font-size:11.5px;color:var(--muted)">Stops JarvisOS &amp; Termux wake-lock automatically whenever idle. Daily scheduler wakes on time &amp; shuts off right after upload.</div></div>
+        <label class="switch"><input type="checkbox" ${(state.settings.background_mode || "smart_on_demand") !== "always_alive" ? "checked" : ""} onchange="const v=this.checked?'smart_on_demand':'always_alive';state.settings.background_mode=v;callBridge('saveSetting','background_mode',v);showToast(this.checked?'Zero-Idle On-Demand active':'Always-Alive background active')"><span class="slider"></span></label>
+      </div>
+      <div class="s-row" style="padding:8px 0">
+        <span class="s-name">Keep Termux Wake-Lock 24/7</span>
+        <label class="switch"><input type="checkbox" ${state.settings.termux_keep_wakelock === "1" ? "checked" : ""} onchange="toggleSettingFlag('termux_keep_wakelock',this.checked)"><span class="slider"></span></label>
       </div>
       <div class="s-row" style="padding:8px 0;border:none">
         <span class="s-name">Banking Shield (Protect OTP/Paytm/UPI)</span>

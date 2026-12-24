@@ -82,6 +82,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private static final String DEFAULT_ANDROID_CLIENT_ID = "113060634580-1ch6d82315gqed4ao6qvggq3rn9kg15b.apps.googleusercontent.com";
     private static final String LEGACY_JARVIS_CLIENT_ID = "749411115243-87qnnv7pmknvdblomjq06otbam91ui9s.apps.googleusercontent.com";
     private static final String ANDROID_REDIRECT_URI = "com.israil.jarvisos:/oauth2redirect";
+    private static final String LEGACY_REVDNS_REDIRECT_URI = "com.googleusercontent.apps.749411115243-87qnnv7pmknvdblomjq06otbam91ui9s:/oauth2redirect";
     private static final String LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth2callback";
     private static final String MCP_LOOPBACK_REDIRECT_URI = "http://127.0.0.1:48123/oauth/mcp-callback";
     private static final String GOOGLE_OAUTH_SCOPES = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly";
@@ -250,8 +251,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         });
 
         requestRuntimePermissions();
-        JarvisRuntimeHost.get(this).ensureForegroundServiceAlive(
-                "JarvisOS Active", "Background worker & scheduler ready");
+        host.syncForegroundPolicy("Ready");
         registerAndroidBackHandler();
         JarvisDailyReceiver.rescheduleDailyAlarm(this, db);
         syncLegacyAliasComponent();
@@ -277,7 +277,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             try { db.getCatalogStatsJson(); } catch (Exception ignored) {}
             engine.ensureBuiltInEnv();
             engine.stageBridgeAssetToDownloads();
-            if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+            if ("always_alive".equals(db.getSetting("background_mode", "smart_on_demand"))
+                    && engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
                 engine.trySilentWakeTermuxBridge();
                 for (int w = 0; w < 8; w++) {
                     try { Thread.sleep(200); } catch (Exception ignored) {}
@@ -290,7 +291,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -553,6 +554,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         pa.name = fname;
                         pa.kind = "video";
                         pa.mime = mime;
+                        pa.localPath = out.getAbsolutePath();
                         pa.sizeBytes = out.length();
                         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                         try {
@@ -566,6 +568,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         } finally {
                             try { mmr.release(); } catch (Exception ignored) {}
                         }
+                        pa.frames = com.israil.jarvisos.media.MediaLinkAnalyzer.sampleFramesFromVideoPath(out.getAbsolutePath(), 6);
                         com.israil.jarvisos.media.MediaLinkAnalyzer.setPendingAttachment(pa);
                     } catch (Exception ignored) {}
                     String contentUri = com.israil.jarvisos.media.JarvisMediaProvider.uriForAttachment(out.getName()).toString();
@@ -615,7 +618,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         if (intent == null || intent.getData() == null) return;
         Uri data = intent.getData();
         String scheme = data.getScheme();
-        if (!"jarvisos".equalsIgnoreCase(scheme) && !"com.israil.jarvisos".equalsIgnoreCase(scheme) && !"com.example.jarvis".equalsIgnoreCase(scheme)) return;
+        boolean isCustomAppScheme = scheme != null && (
+                "jarvisos".equalsIgnoreCase(scheme)
+                || "com.israil.jarvisos".equalsIgnoreCase(scheme)
+                || "com.example.jarvis".equalsIgnoreCase(scheme)
+                || scheme.toLowerCase(Locale.US).startsWith("com.googleusercontent.apps."));
+        if (!isCustomAppScheme) return;
         String err = data.getQueryParameter("error");
         String prov = data.getQueryParameter("provider");
         if (prov == null || prov.isEmpty()) prov = pendingAuthProvider;
@@ -647,13 +655,20 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         } else if (code != null && !code.isEmpty()) {
             db.setSecret("oauth_code:" + prov, code);
             db.ensureCatalogProviderInDb(prov);
-            if ("google_oauth".equals(prov) || "com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme)) {
+            if ("google_oauth".equals(prov) || "com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme) || (scheme != null && scheme.toLowerCase(Locale.US).startsWith("com.googleusercontent.apps."))) {
                 String cid = !pendingPkceClientId.isEmpty() ? pendingPkceClientId
-                        : db.getSetting("pending_pkce_cid", db.getSetting("google_oauth_client_id", DEFAULT_ANDROID_CLIENT_ID));
+                        : db.getSetting("pending_pkce_cid", LEGACY_JARVIS_CLIENT_ID);
                 String ver = !pendingPkceVerifier.isEmpty() ? pendingPkceVerifier : db.getSetting("pending_pkce_verifier", "");
-                String redir = ("com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme))
-                        ? (pendingPkceRedirectUri != null && !pendingPkceRedirectUri.isEmpty() ? pendingPkceRedirectUri : ANDROID_REDIRECT_URI)
-                        : (!pendingPkceRedirectUri.isEmpty() ? pendingPkceRedirectUri : db.getSetting("pending_pkce_redirect", LOOPBACK_REDIRECT_URI));
+                String redir;
+                if (scheme != null && scheme.toLowerCase(Locale.US).startsWith("com.googleusercontent.apps.")) {
+                    redir = (!pendingPkceRedirectUri.isEmpty() && pendingPkceRedirectUri.startsWith("com.googleusercontent.apps."))
+                            ? pendingPkceRedirectUri : (scheme + ":/oauth2redirect");
+                } else if ("com.example.jarvis".equalsIgnoreCase(scheme) || "com.israil.jarvisos".equalsIgnoreCase(scheme)) {
+                    redir = (!pendingPkceRedirectUri.isEmpty() && !pendingPkceRedirectUri.startsWith("http"))
+                            ? pendingPkceRedirectUri : (scheme + ":/oauth2redirect");
+                } else {
+                    redir = !pendingPkceRedirectUri.isEmpty() ? pendingPkceRedirectUri : db.getSetting("pending_pkce_redirect", LEGACY_REVDNS_REDIRECT_URI);
+                }
                 handleGoogleAuthCodeAsync("google_oauth", code, cid, ver, redir);
                 return;
             }
@@ -668,9 +683,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         super.onResume();
         if (adsManager != null) adsManager.resumeBanner();
         syncLegacyAliasComponent();
+        JarvisRuntimeHost.get(this).syncForegroundPolicy("Ready");
         new Thread(() -> {
             engine.stageBridgeAssetToDownloads();
-            if (engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
+            if ("always_alive".equals(db.getSetting("background_mode", "smart_on_demand"))
+                    && engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
                 engine.trySilentWakeTermuxBridge();
                 for (int w = 0; w < 6; w++) {
                     try { Thread.sleep(300); } catch (Exception ignored) {}
@@ -683,7 +700,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                     JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                     boolean needsUpg = probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version")));
+                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")));
                     if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
                         upgradedAny = true;
                     }
@@ -909,6 +926,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     db.setSecret("oauth_client:google_oauth", clientId);
                     db.setSecret("mcp_token:google_drive", acc);
                     db.setSecret("mcp_token:google_search_console", acc);
+                    db.setSecret("mcp_token:google_analytics", acc);
                     db.setSecret("mcp_token:stitch", acc);
                     if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
                     db.ensureCatalogProviderInDb("google_oauth");
@@ -1207,6 +1225,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 Intent i = new Intent(MainActivity.this, JarvisFloatingService.class);
                 i.setAction(JarvisFloatingService.ACTION_UPDATE_PET);
                 try { startService(i); } catch (Exception ignored) {}
+            } else if ("background_mode".equals(key) || "floating_overlay_enabled".equals(key)) {
+                JarvisRuntimeHost.get(MainActivity.this).syncForegroundPolicy("Ready");
+            } else if ("termux_keep_wakelock".equals(key)) {
+                new Thread(() -> {
+                    if ("1".equals(value)) engine.acquireBridgeWakeLock("user_pref");
+                    else engine.releaseBridgeWakeLockIfIdle();
+                }).start();
             }
         }
 
@@ -1483,37 +1508,33 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
                 String androidCid = db.getSetting("google_oauth_android_client_id", "").trim();
                 String csec = db.getSetting("google_oauth_client_secret", "").trim();
-                boolean companionInstalled = engine.isPackageInstalled("com.example.jarvis");
 
                 String cid = clientId == null ? "" : clientId.trim();
                 if (cid.isEmpty() || "auto".equalsIgnoreCase(cid)) {
                     String saved = db.getSetting("google_oauth_client_id", "").trim();
-                    cid = !androidCid.isEmpty() ? androidCid : (!saved.isEmpty() ? saved : DEFAULT_ANDROID_CLIENT_ID);
+                    cid = !androidCid.isEmpty() ? androidCid
+                            : (!saved.isEmpty() && (!DEFAULT_ANDROID_CLIENT_ID.equals(saved) || !csec.isEmpty())
+                                    ? saved : LEGACY_JARVIS_CLIENT_ID);
                 }
-
-                // If user has no Client Secret for Installed Desktop JSON & no com.israil.jarvisos Android JSON yet:
-                // seamlessly use JARVIS AI relay (when installed) or direct LEGACY Android client (when JARVIS AI isn't installed)
-                if (!forceLoopback && !"android_legacy".equals(sm)) {
-                    boolean usingCustomAndroid = !androidCid.isEmpty() && androidCid.equals(cid);
-                    if (LEGACY_JARVIS_CLIENT_ID.equals(cid)) {
-                        if (companionInstalled) return startJarvisAiGoogleSignIn(sm);
-                    } else if (!usingCustomAndroid && csec.isEmpty()) {
-                        if (companionInstalled) {
-                            Intent relayProbe = new Intent().setClassName("com.example.jarvis", "com.auto2d.studio.JarvisAuthRelayActivity");
-                            if (getPackageManager().resolveActivity(relayProbe, 0) != null) {
-                                return startJarvisAiGoogleSignIn(sm);
-                            }
-                        } else {
-                            cid = LEGACY_JARVIS_CLIENT_ID;
-                        }
-                    }
+                if ("jarvis_ai".equals(sm)) {
+                    return startJarvisAiGoogleSignIn("workspace");
+                }
+                // Guard: 113060634580-... has custom URI disabled and Google blocks loopback without secret.
+                // Switch seamlessly to LEGACY_JARVIS_CLIENT_ID with its Google-verified reverse-DNS URI scheme.
+                if (DEFAULT_ANDROID_CLIENT_ID.equals(cid) && csec.isEmpty()) {
+                    cid = LEGACY_JARVIS_CLIENT_ID;
+                    db.setSetting("google_oauth_client_id", cid);
+                }
+                boolean usingCustomAndroid = !androidCid.isEmpty() && androidCid.equals(cid);
+                if (csec.isEmpty() && !usingCustomAndroid && !LEGACY_JARVIS_CLIENT_ID.equals(cid)) {
+                    cid = LEGACY_JARVIS_CLIENT_ID;
                 }
 
                 String redirectUri;
-                if (!androidCid.isEmpty() && androidCid.equals(cid)) {
+                if (usingCustomAndroid) {
                     redirectUri = ANDROID_REDIRECT_URI;
                 } else if (LEGACY_JARVIS_CLIENT_ID.equals(cid)) {
-                    redirectUri = "com.example.jarvis:/oauth2redirect";
+                    redirectUri = LEGACY_REVDNS_REDIRECT_URI;
                 } else {
                     redirectUri = LOOPBACK_REDIRECT_URI;
                     db.setSetting("google_oauth_client_id", cid);
@@ -1565,8 +1586,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void runCliViaBridgeAsync(String cliName, String argsJson, String cwd) {
             new Thread(() -> {
                 String bUrl = ("agy".equals(cliName) || "antigravity".equals(cliName))
-                        ? engine.getActiveAgyBridgeUrl()
-                        : engine.getActiveBridgeBaseUrl();
+                        ? engine.getActiveAgyBridgeUrl(true)
+                        : engine.getActiveBridgeBaseUrlForWork();
                 if (bUrl.isEmpty()) bUrl = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
                 try {
                     JSONArray argsArr = new JSONArray((argsJson == null || argsJson.trim().isEmpty()) ? "[]" : argsJson);
@@ -1620,7 +1641,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     String req = (requestedMode == null || requestedMode.trim().isEmpty())
                             ? db.getSetting("terminal_runner", "auto").trim().toLowerCase()
                             : requestedMode.trim().toLowerCase();
-                    String bridgeUrl = engine.getActiveBridgeBaseUrl();
+                    String bridgeUrl = ("builtin".equals(req) || "shizuku".equals(req) || "root".equals(req))
+                            ? ""
+                            : engine.getActiveBridgeBaseUrlForWork();
                     String cwdPath = db.getSetting("terminal_cwd", "");
                     File cwdDir = (cwdPath != null && !cwdPath.isEmpty() && new File(cwdPath).isDirectory())
                             ? new File(cwdPath)
@@ -1652,6 +1675,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
                                 @Override
                                 public void onExit(String sessionId, int exitCode) {
+                                    JarvisRuntimeHost.get(MainActivity.this).syncForegroundPolicy("Ready");
                                     mainHandler.post(() -> uiWeb.evaluateJavascript(
                                             "window.onTerminalSessionExit && window.onTerminalSessionExit(" + JSONObject.quote(sessionId) + "," + exitCode + ");", null));
                                 }
@@ -1681,13 +1705,14 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         @JavascriptInterface
         public void closePtySession(String sessionId) {
             if (ptyManager != null) ptyManager.closeSession(sessionId);
+            JarvisRuntimeHost.get(MainActivity.this).syncForegroundPolicy("Ready");
         }
 
         @JavascriptInterface
         public void connectTermuxAsync(boolean launchApp) {
             new Thread(() -> {
                 try {
-                    String active = engine.getActiveBridgeBaseUrl();
+                    String active = engine.getActiveBridgeBaseUrlForWork();
                     if (!active.isEmpty()) {
                         String okJson = new JSONObject().put("ok", true).put("connected", true)
                                 .put("bridge_url", active).put("message", "Termux Bridge is LIVE (" + active + ")!").toString();
@@ -1749,12 +1774,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         }
                     }
                     boolean upgraded = false;
-                    for (String b : engine.listLiveBridgeUrls()) {
+                    for (String b : engine.listLiveBridgeUrls(true)) {
                         try {
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -1805,12 +1830,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         }
                     }
                     boolean upgraded = false;
-                    for (String b : engine.listLiveBridgeUrls()) {
+                    for (String b : engine.listLiveBridgeUrls(true)) {
                         try {
                             JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
                             JSONObject p = engine.bridgeGetAt(b, "/api/agy/status", 1500);
                             if (p.optString("error", "").startsWith("Unknown GET")
-                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.3".equals(h.optString("bridge_version")))) {
+                                    || ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.4".equals(h.optString("bridge_version")))) {
                                 if (engine.ensureOldTermuxBridgeUpgraded(b)) upgraded = true;
                             }
                         } catch (Exception ignored) {}
@@ -2687,11 +2712,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void generateVideoForChatAsync(String prompt, String refUrl, int aspect, int durationSec) {
             new Thread(() -> {
                 JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
-                host.acquireWorkLocks();
-                host.ensureForegroundServiceAlive("JarvisOS Video Studio", "Rendering HD MP4 video...");
+                host.beginBackgroundJob("JarvisOS Video Studio", "Cloning reference style & rendering HD MP4...");
                 try {
                     JSONObject res = JarvisSocialEngine.renderSingleStyledVideo(
-                            MainActivity.this, db, prompt, refUrl, aspect, durationSec);
+                            MainActivity.this, db, engine, prompt, refUrl, aspect, durationSec);
                     final String rs = res.toString();
                     mainHandler.post(() -> uiWeb.evaluateJavascript(
                             "window.onVideoGeneratedForChat && window.onVideoGeneratedForChat(" + rs + ");", null));
@@ -2700,8 +2724,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     mainHandler.post(() -> uiWeb.evaluateJavascript(
                             "window.onVideoGeneratedForChat && window.onVideoGeneratedForChat(" + err + ");", null));
                 } finally {
-                    host.ensureForegroundServiceAlive("JarvisOS Active", "Ready");
-                    host.releaseWorkLocks();
+                    host.endBackgroundJob("Ready");
                 }
             }).start();
         }
@@ -2711,8 +2734,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                                              String platforms, int aspect, int durationSec) {
             new Thread(() -> {
                 JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
-                host.acquireWorkLocks();
-                host.ensureForegroundServiceAlive("JarvisOS 100x Scheduler", "Creating " + count + "-day video campaign...");
+                host.beginBackgroundJob("JarvisOS 100x Scheduler", "Creating " + count + "-day video campaign...");
                 try {
                     JSONObject res = JarvisSocialEngine.generateAndScheduleBatch(
                             MainActivity.this, db, engine, topic, refUrl, count, dailyTime, platforms, aspect, durationSec, true,
@@ -2731,8 +2753,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
                     mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialBatchReady && window.onSocialBatchReady(" + err + ");", null));
                 } finally {
-                    host.ensureForegroundServiceAlive("JarvisOS Active", "Daily campaign scheduled");
-                    host.releaseWorkLocks();
+                    host.endBackgroundJob("Daily campaign scheduled");
                 }
             }).start();
         }
@@ -2741,8 +2762,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void triggerSocialUploadNowAsync(String postId) {
             new Thread(() -> {
                 JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
-                host.acquireWorkLocks();
-                host.ensureForegroundServiceAlive("JarvisOS Social Upload", "Uploading video to Instagram & YouTube...");
+                host.beginBackgroundJob("JarvisOS Social Upload", "Uploading video to Instagram & YouTube...");
                 try {
                     JSONObject res = JarvisSocialEngine.runPostNow(MainActivity.this, db, engine, postId);
                     final String rs = res.toString();
@@ -2754,8 +2774,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
                     mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + err + ");", null));
                 } finally {
-                    host.ensureForegroundServiceAlive("JarvisOS Active", "Ready");
-                    host.releaseWorkLocks();
+                    host.endBackgroundJob("Ready");
                 }
             }).start();
         }
@@ -2764,7 +2783,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void runDueSocialPostsAsync() {
             new Thread(() -> {
                 JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
-                host.acquireWorkLocks();
+                host.beginBackgroundJob("JarvisOS Social Auto", "Running scheduled uploads...");
                 try {
                     JSONObject res = JarvisSocialEngine.runDueTodayPosts(MainActivity.this, db, engine);
                     final String rs = res.toString();
@@ -2776,7 +2795,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
                     mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + err + ");", null));
                 } finally {
-                    host.releaseWorkLocks();
+                    host.endBackgroundJob("Ready");
                 }
             }).start();
         }

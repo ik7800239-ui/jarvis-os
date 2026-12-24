@@ -72,6 +72,13 @@ public class JarvisPty {
         this.ctx = ctx;
     }
 
+    public boolean hasActiveSessions() {
+        for (Session s : sessions.values()) {
+            if (s != null && !s.closed) return true;
+        }
+        return false;
+    }
+
     public String listSessionsJson() {
         JSONArray arr = new JSONArray();
         for (Session s : sessions.values()) {

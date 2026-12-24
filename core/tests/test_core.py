@@ -948,6 +948,34 @@ class JarvisCoreTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_bridge_power_locks_and_version_and_video_synth(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "jarvis_bridge_v794",
+            str(CORE_ROOT.parent / "android-app" / "assets" / "bridge" / "jarvis_bridge.py"),
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod._power_acquire("test_job")
+        self.assertIn("test_job", mod.STATE.power_tags)
+        mod._power_release("test_job")
+        self.assertNotIn("test_job", mod.STATE.power_tags)
+
+        # Verify dynamic ffmpeg video pipeline builds real playable output or handles cleanly when ffmpeg present
+        import shutil
+        if shutil.which("ffmpeg"):
+            res = self.agent.tools.execute(
+                "create_video",
+                {"prompt": "Neon cyber AI studio test", "duration_sec": 6, "aspect": 0},
+                "t0",
+                "m0",
+                [],
+            )
+            self.assertTrue(res.get("ok"), res)
+            self.assertTrue(Path(res["video_path"]).is_file())
+            self.assertGreater(Path(res["video_path"]).stat().st_size, 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

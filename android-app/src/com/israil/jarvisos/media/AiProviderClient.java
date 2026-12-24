@@ -28,4 +28,16 @@ public class AiProviderClient {
         }
         return "";
     }
+
+    public static String generateVisionOrText(MediaPrefsAdapter prefs, String prompt, java.util.List<byte[]> jpegFrames, int timeoutMs) {
+        JarvisRuntimeHost host = JarvisRuntimeHost.getIfCreated();
+        if (host != null && host.engine != null) {
+            if (jpegFrames != null && !jpegFrames.isEmpty()) {
+                String res = host.engine.quickVisionCompletion(prompt, jpegFrames, timeoutMs);
+                if (res != null && !res.trim().isEmpty()) return res;
+            }
+            return host.engine.quickTextCompletion(prompt, timeoutMs);
+        }
+        return "";
+    }
 }
