@@ -707,9 +707,21 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
                     except Exception:
                         argv = cu.split()
                     if argv:
+                        dl_dir = "/sdcard/Download" if os.path.isdir("/sdcard/Download") else str(home / "Downloads")
+                        if "mcp-hfspace" in cu or "hfspace" in sid:
+                            argv = [f"--work-dir={dl_dir}" if a.startswith("--work-dir=") else a for a in argv]
+                            if not any(a.startswith("--work-dir") for a in argv):
+                                argv.append(f"--work-dir={dl_dir}")
                         rs: dict[str, Any] = {"command": argv[0], "args": argv[1:], "disabled": False}
+                        env_s: dict[str, str] = {}
+                        if "mcp-hfspace" in cu or "hfspace" in sid:
+                            env_s["MCP_HF_WORK_DIR"] = dl_dir
                         if tok:
-                            rs["env"] = {"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok}
+                            env_s.update({"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok})
+                            if "hf" in sid or "hfspace" in cu or "huggingface" in cu:
+                                env_s["HF_TOKEN"] = tok
+                        if env_s:
+                            rs["env"] = env_s
                         servers[sid] = rs
             data["mcpServers"] = servers
             tmp = cfg_path.with_suffix(".tmp")
@@ -750,7 +762,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.3.8",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.3.9",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -763,7 +775,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.3.8"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.3.9"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2183,7 +2195,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.8", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.9", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2468,7 +2480,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.3.8"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.3.9"},
                     },
                 })
                 return

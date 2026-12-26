@@ -1347,7 +1347,7 @@ class ToolExecutor:
                     ai_vid_modes = (
                         "wireflow_video", "kie_video", "wavespeed_video", "piapi_video",
                         "eachlabs_video", "fal_video", "replicate_video", "minimax_video",
-                        "302ai_video", "luma_video", "gemini_veo", "hf_video",
+                        "302ai_video", "luma_video", "gemini_veo", "hf_video", "hf_zerogpu",
                         "pollinations_video", "mcp_video", "custom_video_api",
                         "pexels_stock", "pixabay_stock", "documentary_free",
                     )
@@ -1357,6 +1357,8 @@ class ToolExecutor:
                         ve = "documentary_free"
                     elif wants_motion:
                         ve = "html_motion"
+                    elif any(k in pl for k in ("zerogpu", "hfspace", "hf_zerogpu", "cogvideo", "ltx")):
+                        ve = "hf_zerogpu"
                     elif any(k in pl for k in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "hailuo", "302", "luma", "fal", "replicate", "veo", "runway", "higgsfield", "wan", "kling", "ai video", "real video", "realistic", "cinematic", "anime", "scene")) or has_video_keys:
                         ve = "auto_cascade" if prev_vp in ("", "auto_cascade", "html_motion") else prev_vp
                     else:

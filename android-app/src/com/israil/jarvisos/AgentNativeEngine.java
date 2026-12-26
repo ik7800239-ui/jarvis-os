@@ -84,7 +84,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.3.8";
+    public static final String BRIDGE_VERSION = "8.3.9";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -2046,6 +2046,8 @@ public class AgentNativeEngine {
                     boolean wantsMotionGraphic = hasCustomMotionInput || pl.contains("motion graphic")
                             || pl.contains("infographic") || pl.contains("chart") || pl.contains("hud")
                             || pl.contains("explainer") || pl.contains("html_motion") || pl.contains("dashboard");
+                    boolean isZeroGpuReq = pl.contains("zerogpu") || pl.contains("hfspace")
+                            || pl.contains("hf_zerogpu") || pl.contains("cogvideo") || pl.contains("ltx");
                     boolean isAiVidPrompt = pl.contains("wireflow") || pl.contains("kie") || pl.contains("wavespeed")
                             || pl.contains("piapi") || pl.contains("eachlabs") || pl.contains("minimax") || pl.contains("hailuo")
                             || pl.contains("302") || pl.contains("luma")
@@ -2062,6 +2064,7 @@ public class AgentNativeEngine {
                     }
                     if (isDocu) videoEngine = "documentary_free";
                     else if (wantsMotionGraphic) videoEngine = "html_motion";
+                    else if (isZeroGpuReq) videoEngine = "hf_zerogpu";
                     else if (isAiVidPrompt || hasVideoKeys) {
                         videoEngine = ("auto_cascade".equals(prevVideoPref) || prevVideoPref.isEmpty() || "html_motion".equals(prevVideoPref))
                                 ? "auto_cascade" : prevVideoPref;

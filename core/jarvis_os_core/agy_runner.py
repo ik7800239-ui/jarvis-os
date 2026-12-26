@@ -87,9 +87,21 @@ def sync_agy_mcp_config(
                     except Exception:
                         argv = cu.split()
                     if argv:
+                        dl_dir = "/sdcard/Download" if os.path.isdir("/sdcard/Download") else str(root_home / "Downloads")
+                        if "mcp-hfspace" in cu or "hfspace" in sid:
+                            argv = [f"--work-dir={dl_dir}" if a.startswith("--work-dir=") else a for a in argv]
+                            if not any(a.startswith("--work-dir") for a in argv):
+                                argv.append(f"--work-dir={dl_dir}")
                         rec_s: dict[str, Any] = {"command": argv[0], "args": argv[1:], "disabled": False}
+                        env_s: dict[str, str] = {}
+                        if "mcp-hfspace" in cu or "hfspace" in sid:
+                            env_s["MCP_HF_WORK_DIR"] = dl_dir
                         if tok:
-                            rec_s["env"] = {"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok}
+                            env_s.update({"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok})
+                            if "hf" in sid or "hfspace" in cu or "huggingface" in cu:
+                                env_s["HF_TOKEN"] = tok
+                        if env_s:
+                            rec_s["env"] = env_s
                         servers[sid] = rec_s
             data["mcpServers"] = servers
             tmp = cfg_path.with_suffix(".tmp")

@@ -280,7 +280,8 @@ public class VideoProviderEngine {
                 || !prefs.getPixabayKey().isEmpty()
                 || !prefs.getCustomVideoUrl().isEmpty()
                 || hasConnectedVideoMcp(prefs);
-        if ("auto_cascade".equals(chosen) && !hasExternalVideoKey && firstAiStudioKey(prefs).isEmpty()) {
+        boolean forceZeroGpu = isAiAnimPrompt(script);
+        if ("auto_cascade".equals(chosen) && !hasExternalVideoKey && firstAiStudioKey(prefs).isEmpty() && !forceZeroGpu) {
             attachSceneStickers(prefs, script, media);
             media.providerUsed = "html_motion";
             media.providerLabel = labelFor("html_motion");
@@ -313,6 +314,7 @@ public class VideoProviderEngine {
             if (!prefs.getPexelsKey().isEmpty()) order.add("pexels_stock");
             if (!prefs.getPixabayKey().isEmpty()) order.add("pixabay_stock");
             if (!prefs.getCustomVideoUrl().isEmpty()) order.add("custom_video_api");
+            if (forceZeroGpu || !prefs.getHfVideoToken().isEmpty()) order.add("hf_zerogpu");
             order.add("pollinations_motion");
             order.add("archive_stock");
             order.add("wikimedia_stock");
@@ -372,6 +374,9 @@ public class VideoProviderEngine {
                 } else if ("hf_video".equals(pid) && !prefs.getHfVideoToken().isEmpty()) {
                     if (cb != null) cb.onStage("Generating HuggingFace AI Video (" + prefs.getHfVideoModel() + ")...");
                     ok = fillHuggingFaceVideo(prefs, script, cacheDir, media);
+                } else if ("hf_zerogpu".equals(pid) || "hf_zerogpu_video".equals(pid) || "hfspace_video".equals(pid)) {
+                    if (cb != null) cb.onStage("Generating Free HuggingFace ZeroGPU Video (LTX / CogVideoX)...");
+                    ok = fillHfZeroGpuVideo(prefs, script, cacheDir, media);
                 } else if ("gemini_veo".equals(pid) && hasAiStudioGemKey) {
                     if (cb != null) cb.onStage("Generating Google Veo AI Video...");
                     ok = fillGeminiVeoVideo(prefs, script, cacheDir, media);
@@ -450,6 +455,7 @@ public class VideoProviderEngine {
         if ("pexels_stock".equals(pid)) return "Pexels HD Video";
         if ("pixabay_stock".equals(pid)) return "Pixabay HD Video";
         if ("hf_video".equals(pid)) return "HuggingFace AI Video";
+        if ("hf_zerogpu".equals(pid) || "hf_zerogpu_video".equals(pid) || "hfspace_video".equals(pid)) return "HuggingFace ZeroGPU Free Video";
         if ("gemini_veo".equals(pid)) return "Google Veo AI Video";
         if ("custom_video_api".equals(pid)) return "Custom AI Video API";
         return "JarvisOS Media GPU Engine";
@@ -1599,6 +1605,72 @@ public class VideoProviderEngine {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static boolean isAiAnimPrompt(StoryScript script) {
+        if (script == null) return false;
+        StringBuilder sb = new StringBuilder();
+        if (script.title != null) sb.append(script.title).append(' ');
+        if (script.scenes != null) {
+            for (StoryScript.Scene sc : script.scenes) {
+                if (sc.visualPrompt != null) sb.append(sc.visualPrompt).append(' ');
+                if (sc.subtitle != null) sb.append(sc.subtitle).append(' ');
+            }
+        }
+        String low = sb.toString().toLowerCase(Locale.US);
+        for (String w : new String[]{"zerogpu", "hfspace", "anime", "real video", "ai video", "cinematic", "fight", "ltx", "cogvideo", "wan2"}) {
+            if (low.contains(w)) return true;
+        }
+        return false;
+    }
+
+    private static boolean fillHfZeroGpuVideo(MediaPrefsAdapter prefs, StoryScript script, File cacheDir, PreparedMedia media) {
+        String tok = prefs.getHfVideoToken();
+        Map<String, String> h = new HashMap<>();
+        h.put("User-Agent", "JarvisOS/8.3.9");
+        h.put("Accept", "application/json, text/event-stream");
+        if (tok != null && !tok.isEmpty()) h.put("Authorization", "Bearer " + tok);
+        int count = Math.min(2, Math.max(1, script != null && script.scenes != null ? script.scenes.size() : 1));
+        int wUi = (script != null && script.aspectMode == 0) ? 512 : 704;
+        int hUi = (script != null && script.aspectMode == 0) ? 704 : 512;
+        int attached = 0;
+        for (int si = 0; si < count; si++) {
+            String prompt = buildSceneVideoPrompt(script, si);
+            String[][] targets = {
+                {"https://lightricks-ltx-video-distilled.hf.space", "/text_to_video"},
+                {"https://zai-org-cogvideox-2b-space.hf.space", "/generate"}
+            };
+            for (String[] sp : targets) {
+                try {
+                    JSONArray arr = new JSONArray();
+                    if ("/text_to_video".equals(sp[1])) {
+                        arr.put(prompt).put("worst quality, inconsistent motion, blurry, jittery, distorted")
+                           .put(JSONObject.NULL).put(JSONObject.NULL)
+                           .put(hUi).put(wUi).put("text-to-video").put(3.0).put(25).put(42 + si).put(true).put(3.0).put(true);
+                    } else {
+                        arr.put(prompt).put(30).put(6.0);
+                    }
+                    HttpJson.Resp r = HttpJson.postJson(sp[0] + "/gradio_api/call" + sp[1], h, new JSONObject().put("data", arr).toString(), 18000);
+                    if (!r.ok || r.body == null) continue;
+                    String evId = new JSONObject(r.body).optString("event_id", "");
+                    if (evId.isEmpty()) continue;
+                    HttpJson.Resp sr = HttpJson.get(sp[0] + "/gradio_api/call" + sp[1] + "/" + URLEncoder.encode(evId, "UTF-8"), h, 115000);
+                    if (!sr.ok || sr.body == null) continue;
+                    if (sr.body.contains("event: error") && !sr.body.contains("event: complete")) continue;
+                    String vidU = extractFirstVideoUrl(sr.body);
+                    if (vidU.isEmpty()) {
+                        java.util.regex.Matcher mp = java.util.regex.Pattern.compile("\"path\"\\s*:\\s*\"([^\"]+\\.mp4[^\"]*)\"").matcher(sr.body);
+                        if (mp.find()) vidU = sp[0] + "/gradio_api/file=" + mp.group(1);
+                    }
+                    Map<String, String> dlHdr = (tok != null && !tok.isEmpty()) ? h : null;
+                    if (!vidU.isEmpty() && attachClipUrlToScene(vidU, dlHdr, cacheDir, "hfzero_s" + si, media, si)) {
+                        attached++;
+                        break;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        return attached > 0;
     }
 
     private static String extractFirstVideoUrl(String jsonOrText) {

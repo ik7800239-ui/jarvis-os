@@ -558,6 +558,67 @@ def _try_generate_hf_video(prompt: str, vault: Any, db: Any, out_file: Path) -> 
     return False
 
 
+def _try_generate_hf_zerogpu_video(prompt: str, vault: Any, db: Any, out_file: Path, portrait: bool) -> bool:
+    """Call public HuggingFace ZeroGPU Gradio video Spaces (LTX-Video & CogVideoX) with optional HF token."""
+    tok = _vault_plat_token(vault, "huggingface", db) or _vault_plat_token(vault, "mcp:huggingface", db)
+    if not tok and vault is not None:
+        try:
+            ks = vault.get_provider_keys("huggingface") or []
+            if ks:
+                tok = str(ks[0]).strip()
+        except Exception:
+            pass
+    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3.9"}
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    clean_p = f"{str(prompt or '').strip()[:260]}, dynamic fluid motion, high quality animation"
+    w_ui, h_ui = (512, 704) if portrait else (704, 512)
+    spaces = [
+        (
+            "https://lightricks-ltx-video-distilled.hf.space",
+            "/text_to_video",
+            [clean_p, "worst quality, inconsistent motion, blurry, jittery, distorted", None, None, h_ui, w_ui, "text-to-video", 3.0, 25, 42, True, 3.0, True],
+        ),
+        (
+            "https://zai-org-cogvideox-2b-space.hf.space",
+            "/generate",
+            [clean_p, 30, 6.0],
+        ),
+    ]
+    for base, ep_name, data_arr in spaces:
+        try:
+            req = urllib.request.Request(
+                f"{base}/gradio_api/call{ep_name}",
+                data=json.dumps({"data": data_arr}).encode("utf-8"),
+                headers=hdrs,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=18) as r:
+                ev_id = str(json.loads(r.read().decode("utf-8")).get("event_id") or "").strip()
+            if not ev_id:
+                continue
+            sse_req = urllib.request.Request(
+                f"{base}/gradio_api/call{ep_name}/{urllib.parse.quote(ev_id)}",
+                headers={"Accept": "text/event-stream", **({k: v for k, v in hdrs.items() if k == "Authorization"}), "User-Agent": "JarvisOS/8.3.9"},
+            )
+            with urllib.request.urlopen(sse_req, timeout=120) as sr:
+                raw_sse = sr.read().decode("utf-8", errors="replace")
+            if "event: error" in raw_sse and "event: complete" not in raw_sse:
+                continue
+            vid_u = _extract_first_video_url(raw_sse)
+            if not vid_u and ("/file=" in raw_sse or '"path"' in raw_sse):
+                m_p = re.search(r'"path"\s*:\s*"([^"]+\.mp4[^"]*)"', raw_sse)
+                if m_p:
+                    vid_u = f"{base}/gradio_api/file={urllib.parse.quote(m_p.group(1), safe='/')}"
+            if vid_u and vid_u.startswith("/"):
+                vid_u = f"{base}{vid_u}"
+            if _download_verified_video(vid_u, tok and {"Authorization": f"Bearer {tok}"} or None, out_file, 45):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _try_generate_veo_video(prompt: str, vault: Any, db: Any, out_file: Path, portrait: bool) -> bool:
     if vault is None:
         return False
@@ -860,12 +921,16 @@ def _try_download_broll_clip(
         return True
     if mode == "hf_video" and _try_generate_hf_video(ai_prompt, vault, db, out_file):
         return True
+    if mode in ("hf_zerogpu", "hf_zerogpu_video", "hfspace_video") and _try_generate_hf_zerogpu_video(ai_prompt, vault, db, out_file, portrait):
+        return True
     if mode == "gemini_veo" and _try_generate_veo_video(ai_prompt, vault, db, out_file, portrait):
         return True
     if mode == "mcp_video" and _try_generate_mcp_video(ai_prompt, vault, db, out_file):
         return True
     if mode == "auto_cascade":
-        for fn in (
+        low_ai_p = ai_prompt.lower()
+        wants_free_zerogpu = any(w in low_ai_p for w in ("zerogpu", "hfspace", "anime", "real video", "ai video", "cinematic", "fight", "ltx", "cogvideo", "wan2"))
+        cascade_fns = [
             lambda: _try_generate_wireflow_video(ai_prompt, vault, db, out_file),
             lambda: _try_generate_async_rest_video("kie_video", ai_prompt, vault, db, out_file, portrait),
             lambda: _try_generate_async_rest_video("wavespeed_video", ai_prompt, vault, db, out_file, portrait),
@@ -879,7 +944,10 @@ def _try_download_broll_clip(
             lambda: _try_generate_async_rest_video("luma_video", ai_prompt, vault, db, out_file, portrait),
             lambda: _try_generate_replicate_video(ai_prompt, vault, db, out_file, portrait),
             lambda: _try_generate_async_rest_video("302ai_video", ai_prompt, vault, db, out_file, portrait),
-        ):
+        ]
+        if wants_free_zerogpu or bool(_vault_plat_token(vault, "huggingface", db) or _vault_plat_token(vault, "mcp:huggingface", db)):
+            cascade_fns.append(lambda: _try_generate_hf_zerogpu_video(ai_prompt, vault, db, out_file, portrait))
+        for fn in cascade_fns:
             if fn():
                 return True
 

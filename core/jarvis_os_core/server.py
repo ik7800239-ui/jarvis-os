@@ -91,7 +91,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.3.8",
+                        "bridge_version": "8.3.9",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })

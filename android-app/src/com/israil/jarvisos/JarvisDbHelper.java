@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 14;
+    private static final int DB_VERSION = 15;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -1446,6 +1446,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"replicate", "Replicate Video & AI MCP (OAuth — Wan2.2/LTX)", "http", "https://mcp.replicate.com/mcp", "mcp_oauth", "https://mcp.replicate.com/mcp", 14},
                 {"runway", "Runway Gen-3/Gen-4 Video MCP (OAuth)", "http", "https://mcp.runwayml.com/mcp", "mcp_oauth", "https://mcp.runwayml.com/mcp", 10},
                 {"higgsfield", "Higgsfield Cinema Video MCP (OAuth)", "http", "https://mcp.higgsfield.ai/mcp", "mcp_oauth", "https://mcp.higgsfield.ai/mcp", 10},
+                {"hfspace_video", "HuggingFace ZeroGPU Video & FLUX MCP (@llmindset/mcp-hfspace — Free)", "stdio", "npx -y @llmindset/mcp-hfspace --work-dir=/sdcard/Download zerogpu-aoti/wan2-2-fp8da-aoti-faster multimodalart/wan2-1-fast Lightricks/ltx-video-distilled zai-org/CogVideoX-2B-Space black-forest-labs/FLUX.1-schnell", "none", "", 10},
                 {"heygen", "HeyGen AI Avatar Video MCP v1 (OAuth · Free Tier)", "http", "https://mcp.heygen.com/mcp/v1", "mcp_oauth", "https://mcp.heygen.com/mcp/v1", 14},
                 {"apipod", "APIPod 270+ Video/Image MCP (OAuth — Wan/Veo/Kling)", "http", "https://api.apipod.ai/mcp", "mcp_oauth", "https://api.apipod.ai/mcp", 14},
                 {"invideo", "InVideo AI Video & Editor MCP (OAuth · Free Credits)", "http", "https://mcp.invideo.io/mcp", "mcp_oauth", "https://mcp.invideo.io/mcp", 16},
@@ -1694,6 +1695,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             {"ghostviral", "ghostviral", "faceless"},
             {"pictory", "pictory", "script to video"},
             {"pollinations", "pollinations", "free video", "free image"},
+            {"hfspace", "hfspace", "zerogpu", "wan2", "ltx", "cogvideo", "flux", "huggingface space"},
             {"vercel", "vercel", "deploy", "hosting"},
             {"github", "github", "git", "repo", "pr", "issue", "commit"},
             {"supabase", "supabase", "postgres", "database", "auth", "rls"},

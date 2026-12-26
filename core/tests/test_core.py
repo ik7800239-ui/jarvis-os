@@ -1815,22 +1815,30 @@ class JarvisCoreTests(unittest.TestCase):
 
         cat = {m["id"]: m for m in load_full_mcp_catalog()}
         self.assertEqual(cat["heygen"]["command_or_url"], "https://mcp.heygen.com/mcp/v1")
-        for vid in ("heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
+        for vid in ("hfspace_video", "heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
             self.assertIn(vid, cat)
+        self.assertIn("@llmindset/mcp-hfspace", cat["hfspace_video"]["command_or_url"])
+        self.assertIn("zerogpu-aoti/wan2-2-fp8da-aoti-faster", cat["hfspace_video"]["command_or_url"])
 
         by_db = {m["id"]: m for m in self.db.list_mcp_servers()}
         self.assertEqual(by_db["heygen"]["command_or_url"], "https://mcp.heygen.com/mcp/v1")
-        for vid in ("invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
+        for vid in ("hfspace_video", "invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
             self.assertIn(vid, by_db)
 
-        self.db.toggle_mcp_server("heygen", False)
-        self.db.toggle_mcp_server("invideo", False)
-        caps = self.agent._auto_activate_relevant_capabilities("bhai heygen invideo aur free video mcp se 2 3 video bana")
-        m_ids = [m["id"] if isinstance(m, dict) else m for m in (caps.get("mcps") or [])]
-        self.assertTrue(any(m in m_ids for m in ("heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory")), caps)
-
-        seen_reg_payloads: list[dict[str, object]] = []
-        rpc_calls: list[dict[str, object]] = []
+        from jarvis_os_core.agy_runner import sync_agy_mcp_config
+        from jarvis_os_core.video_engine import _try_generate_hf_zerogpu_video
+        with tempfile.TemporaryDirectory() as td_sync:
+            home_tmp = Path(td_sync)
+            sync_agy_mcp_config(
+                home=home_tmp,
+                mcp_entries=[{"id": "hfspace_video", "transport": "stdio", "command_or_url": cat["hfspace_video"]["command_or_url"], "token": "hf_test_sync"}],
+                bridge_url="http://127.0.0.1:18765",
+            )
+            c_data = json.loads((home_tmp / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            hf_cfg = c_data["mcpServers"]["hfspace_video"]
+            self.assertEqual(hf_cfg["command"], "npx")
+            self.assertEqual(hf_cfg["env"]["HF_TOKEN"], "hf_test_sync")
+            self.assertTrue(hf_cfg["env"].get("MCP_HF_WORK_DIR"))
 
         class _FakeResp:
             def __init__(self, payload: dict[str, object], headers: dict[str, str] | None = None, status: int = 200) -> None:
@@ -1846,6 +1854,40 @@ class JarvisCoreTests(unittest.TestCase):
 
             def __exit__(self, *args) -> None:
                 pass
+
+        mp4_fake = b"\x00\x00\x00\x18ftypmp42" + (b"\x00" * 24576)
+        def _fake_zerogpu(req, timeout=20):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/gradio_api/call/text_to_video" in u and getattr(req, "data", None):
+                return _FakeResp({"event_id": "ev_ltx_1"})
+            if "/gradio_api/call/text_to_video/ev_ltx_1" in u:
+                class _SseResp:
+                    def read(self):
+                        return b'event: complete\ndata: [{"video": {"url": "https://lightricks-ltx-video-distilled.hf.space/gradio_api/file=/tmp/out.mp4"}}]\n'
+                    def __enter__(self): return self
+                    def __exit__(self, *a): pass
+                return _SseResp()
+            if u.endswith("/tmp/out.mp4"):
+                class _BinResp:
+                    def read(self): return mp4_fake
+                    def __enter__(self): return self
+                    def __exit__(self, *a): pass
+                return _BinResp()
+            raise AssertionError(f"Unexpected ZeroGPU URL: {u}")
+
+        with tempfile.TemporaryDirectory() as td_vid, patch("urllib.request.urlopen", side_effect=_fake_zerogpu):
+            out_vp = Path(td_vid) / "zerogpu.mp4"
+            self.assertTrue(_try_generate_hf_zerogpu_video("Goku vs Gojo anime beam clash", self.vault, self.db, out_vp, True))
+            self.assertGreater(out_vp.stat().st_size, 16384)
+
+        self.db.toggle_mcp_server("heygen", False)
+        self.db.toggle_mcp_server("invideo", False)
+        caps = self.agent._auto_activate_relevant_capabilities("bhai heygen invideo aur free video mcp se 2 3 video bana")
+        m_ids = [m["id"] if isinstance(m, dict) else m for m in (caps.get("mcps") or [])]
+        self.assertTrue(any(m in m_ids for m in ("heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory")), caps)
+
+        seen_reg_payloads: list[dict[str, object]] = []
+        rpc_calls: list[dict[str, object]] = []
 
         def _fake_urlopen(req, timeout=10):
             import io
