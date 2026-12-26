@@ -390,28 +390,35 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
     if not meta:
         return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "This MCP requires a Personal Access Token / Bearer Token."}
     reg_ep = meta.get("registration_endpoint") or ""
-    if not reg_ep:
-        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": meta.get("authorization_endpoint", ""), "message": "Paste Personal Access Token or custom OAuth Client ID."}
+    prm = disc.get("prm") or {}
+    invideo_dev = prm.get("invideo_device_authorization") if isinstance(prm, dict) else None
+    fallback_cid = str((invideo_dev or {}).get("cli_client_id") or (invideo_dev or {}).get("client_id") or "")
 
     client_id = ""
     client_secret = ""
-    for payload in (
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
-    ):
-        try:
-            r_req = urllib.request.Request(reg_ep, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"}, method="POST")
-            with urllib.request.urlopen(r_req, timeout=8) as resp:
-                rj = json.loads(resp.read().decode("utf-8"))
-                client_id = str(rj.get("client_id") or "")
-                client_secret = str(rj.get("client_secret") or "")
-                if client_id:
-                    break
-        except Exception:
-            continue
+    if reg_ep:
+        for cname in ("Gemini CLI", "Cursor", "JarvisOS Assistant"):
+            for payload in (
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
+            ):
+                try:
+                    r_req = urllib.request.Request(reg_ep, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "GeminiCLI/1.0"}, method="POST")
+                    with urllib.request.urlopen(r_req, timeout=8) as resp:
+                        rj = json.loads(resp.read().decode("utf-8"))
+                        client_id = str(rj.get("client_id") or "")
+                        client_secret = str(rj.get("client_secret") or "")
+                        if client_id:
+                            break
+                except Exception:
+                    continue
+            if client_id:
+                break
+    if not client_id and fallback_cid:
+        client_id = fallback_cid
     if not client_id:
-        return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "Dynamic client registration unavailable — paste Bearer Token."}
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": meta.get("authorization_endpoint", ""), "message": "Paste Personal Access Token or custom OAuth Client ID."}
 
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")

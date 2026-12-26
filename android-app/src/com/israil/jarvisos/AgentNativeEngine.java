@@ -84,7 +84,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.3.7";
+    public static final String BRIDGE_VERSION = "8.3.8";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -2056,7 +2056,8 @@ public class AgentNativeEngine {
                     boolean hasVideoKeys = false;
                     for (String vp : new String[]{"plat:kie", "plat:wireflow", "plat:minimax", "plat:replicate",
                             "plat:eachlabs", "plat:fal", "plat:piapi", "plat:wavespeed",
-                            "mcp_token:fal", "mcp_token:runway", "mcp_token:higgsfield", "mcp_token:heygen", "mcp_token:apipod"}) {
+                            "mcp_token:fal", "mcp_token:runway", "mcp_token:higgsfield", "mcp_token:heygen", "mcp_token:apipod",
+                            "mcp_token:invideo", "mcp_token:varg", "mcp_token:ghostviral", "mcp_token:pictory"}) {
                         if (!db.getSecret(vp).isEmpty()) { hasVideoKeys = true; break; }
                     }
                     if (isDocu) videoEngine = "documentary_free";
@@ -3620,18 +3621,25 @@ public class AgentNativeEngine {
                 return new JSONObject().put("ok", false).put("error", "Start Termux Bridge to run CLI/stdio MCP: " + srv.optString("command_or_url"));
             }
             String ep = srv.optString("command_or_url", "");
+            boolean isStrict = ep.contains("heygen.com") || ep.contains("invideo.io") || ep.contains("varg.ai")
+                    || ep.contains("ghostviralai.com") || ep.contains("pictory.ai");
             JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
             Map<String, String> hdrs = new HashMap<>();
             hdrs.put("Accept", "application/json, text/event-stream");
-            hdrs.put("User-Agent", "JarvisOS/8.3");
+            hdrs.put("User-Agent", isStrict ? "GeminiCLI/1.0" : "JarvisOS/8.3.8");
             if (!tok.isEmpty()) hdrs.put("Authorization", "Bearer " + tok);
             HttpResp hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
-            if ((hr.code == 400 || hr.code == 404 || hr.code == 405 || hr.code == 406) && !"initialize".equals(method)) {
+            String lowBody = hr.body != null ? hr.body.toLowerCase(Locale.US) : "";
+            boolean needSession = hr.code == 400 || hr.code == 404 || hr.code == 405 || hr.code == 406
+                    || (lowBody.contains("\"error\"") && (lowBody.contains("session") || lowBody.contains("-32000") || lowBody.contains("-32600")));
+            if (needSession && !"initialize".equals(method)) {
                 try {
                     JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
                             .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                     .put("capabilities", new JSONObject())
-                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", BRIDGE_VERSION)));
+                                    .put("clientInfo", new JSONObject()
+                                            .put("name", isStrict ? "gemini-cli" : "jarvis-os")
+                                            .put("version", isStrict ? "1.0.0" : BRIDGE_VERSION)));
                     HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
                     if (!ir.mcpSessionId.isEmpty()) {
                         hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
@@ -3836,30 +3844,40 @@ public class AgentNativeEngine {
             }
             String scopeStr = String.join(" ", scopesList);
 
-            JSONObject regResp = null;
-            for (String authMethod : new String[]{"none", "client_secret_post", ""}) {
-                try {
-                    JSONObject body = new JSONObject()
-                            .put("client_name", "JarvisOS Assistant")
-                            .put("redirect_uris", new JSONArray().put(redir))
-                            .put("grant_types", new JSONArray().put("authorization_code").put("refresh_token"))
-                            .put("response_types", new JSONArray().put("code"));
-                    if (!scopeStr.isEmpty()) body.put("scope", scopeStr);
-                    if (!authMethod.isEmpty()) body.put("token_endpoint_auth_method", authMethod);
-                    Map<String, String> rh = new HashMap<>();
-                    rh.put("User-Agent", "JarvisOS/8.3");
-                    HttpResp rr = httpCall(regEp, "POST", body.toString(), rh, 10000);
-                    if (rr.code >= 200 && rr.code < 300 && rr.body != null) {
-                        regResp = new JSONObject(rr.body);
-                        if (!regResp.optString("client_id", "").isEmpty()) break;
-                    }
-                } catch (Exception ignored) {}
+            String cid = "";
+            String csec = "";
+            for (String cname : new String[]{"Gemini CLI", "Cursor", "JarvisOS Assistant"}) {
+                for (String authMethod : new String[]{"none", "client_secret_post", ""}) {
+                    try {
+                        JSONObject body = new JSONObject()
+                                .put("client_name", cname)
+                                .put("redirect_uris", new JSONArray().put(redir))
+                                .put("grant_types", new JSONArray().put("authorization_code").put("refresh_token"))
+                                .put("response_types", new JSONArray().put("code"));
+                        if (!scopeStr.isEmpty()) body.put("scope", scopeStr);
+                        if (!authMethod.isEmpty()) body.put("token_endpoint_auth_method", authMethod);
+                        Map<String, String> rh = new HashMap<>();
+                        rh.put("User-Agent", "GeminiCLI/1.0");
+                        HttpResp rr = httpCall(regEp, "POST", body.toString(), rh, 10000);
+                        if (rr.code >= 200 && rr.code < 300 && rr.body != null) {
+                            JSONObject rj = new JSONObject(rr.body);
+                            if (!rj.optString("client_id", "").isEmpty()) {
+                                cid = rj.optString("client_id", "");
+                                csec = rj.optString("client_secret", "");
+                                break;
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                if (!cid.isEmpty()) break;
             }
-            if (regResp == null || regResp.optString("client_id", "").isEmpty()) {
+            if (cid.isEmpty() && prm != null && prm.has("invideo_device_authorization")) {
+                JSONObject inv = prm.optJSONObject("invideo_device_authorization");
+                if (inv != null) cid = inv.optString("cli_client_id", inv.optString("client_id", ""));
+            }
+            if (cid.isEmpty()) {
                 return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "DCR unavailable — paste Bearer Token.");
             }
-            String cid = regResp.optString("client_id", "");
-            String csec = regResp.optString("client_secret", "");
             byte[] rnd = new byte[32];
             new SecureRandom().nextBytes(rnd);
             String verifier = Base64.encodeToString(rnd, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);

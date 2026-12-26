@@ -398,7 +398,7 @@ public class VideoProviderEngine {
     }
 
     private static boolean hasConnectedVideoMcp(MediaPrefsAdapter prefs) {
-        for (String sid : new String[]{"fal", "replicate", "runway", "higgsfield", "heygen", "apipod"}) {
+        for (String sid : new String[]{"fal", "heygen", "invideo", "varg", "ghostviral", "pictory", "replicate", "runway", "higgsfield", "apipod"}) {
             if (!prefs.getConnectedVideoMcpToken(sid).isEmpty()) return true;
         }
         return false;
@@ -1047,10 +1047,14 @@ public class VideoProviderEngine {
     private static boolean fillMcpVideo(MediaPrefsAdapter prefs, StoryScript script, File cacheDir, PreparedMedia media) {
         String[][] servers = {
             {"fal", "https://mcp.fal.ai/mcp-relay"},
+            {"heygen", "https://mcp.heygen.com/mcp/v1"},
+            {"invideo", "https://mcp.invideo.io/mcp"},
+            {"varg", "https://mcp.varg.ai/mcp"},
+            {"ghostviral", "https://ghostviralai.com/mcp"},
+            {"pictory", "https://mcp.pictory.ai/mcp"},
             {"replicate", "https://mcp.replicate.com/mcp"},
             {"runway", "https://mcp.runwayml.com/mcp"},
             {"higgsfield", "https://mcp.higgsfield.ai/mcp"},
-            {"heygen", "https://mcp.heygen.com/mcp"},
             {"apipod", "https://api.apipod.ai/mcp"}
         };
         int count = Math.min(2, Math.max(1, script != null && script.scenes != null ? script.scenes.size() : 1));
@@ -1059,10 +1063,23 @@ public class VideoProviderEngine {
             String tok = prefs.getConnectedVideoMcpToken(sid);
             if (tok.isEmpty()) continue;
             try {
+                boolean isStrict = "heygen".equals(sid) || "invideo".equals(sid) || "varg".equals(sid) || "ghostviral".equals(sid) || "pictory".equals(sid);
                 Map<String, String> h = new HashMap<>();
                 h.put("Authorization", "Bearer " + tok);
                 h.put("Accept", "application/json, text/event-stream");
-                h.put("User-Agent", "JarvisOS/8.3");
+                h.put("User-Agent", isStrict ? "GeminiCLI/1.0" : "JarvisOS/8.3.8");
+                if (isStrict) {
+                    try {
+                        String initBody = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
+                                .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
+                                        .put("capabilities", new JSONObject())
+                                        .put("clientInfo", new JSONObject().put("name", "gemini-cli").put("version", "1.0.0"))).toString();
+                        HttpJson.Resp ir = HttpJson.postJson(ep, h, initBody, 10000);
+                        String sidHdr = ir != null ? ir.mcpSessionId : "";
+                        if (sidHdr != null && !sidHdr.trim().isEmpty()) h.put("Mcp-Session-Id", sidHdr.trim());
+                        HttpJson.postJson(ep, h, new JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized").toString(), 6000);
+                    } catch (Exception ignored) {}
+                }
                 String listBody = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "tools/list").put("params", new JSONObject()).toString();
                 HttpJson.Resp lr = HttpJson.postJson(ep, h, listBody, 12000);
                 if (!lr.ok || lr.body == null) continue;

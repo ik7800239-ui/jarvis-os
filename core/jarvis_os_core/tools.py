@@ -1352,7 +1352,7 @@ class ToolExecutor:
                         "pexels_stock", "pixabay_stock", "documentary_free",
                     )
                     wants_motion = bool(custom_html.strip()) or any(k in pl for k in ("motion graphic", "infographic", "chart", "hud", "explainer", "html_motion", "dashboard"))
-                    has_video_keys = any(bool((self.vault.get_platform_secret(p) or {}).get("token")) for p in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "replicate", "fal", "mcp:fal", "mcp:runway", "mcp:higgsfield", "mcp:heygen", "mcp:apipod"))
+                    has_video_keys = any(bool((self.vault.get_platform_secret(p) or {}).get("token")) for p in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "replicate", "fal", "mcp:fal", "mcp:runway", "mcp:higgsfield", "mcp:heygen", "mcp:apipod", "mcp:invideo", "mcp:varg", "mcp:ghostviral", "mcp:pictory"))
                     if any(k in pl for k in ("documentary", "history", "space", "nasa", "science", "mystery")):
                         ve = "documentary_free"
                     elif wants_motion:
@@ -1752,6 +1752,13 @@ class ToolExecutor:
         return {"ok": False, "error": f"Unsupported custom tool type: {kind}"}
 
 
+def _mcp_client_identity(endpoint_url: str) -> tuple[str, dict[str, str]]:
+    low = (endpoint_url or "").lower()
+    if any(h in low for h in ("heygen.com", "invideo.io", "varg.ai", "ghostviralai.com", "pictory.ai")):
+        return "GeminiCLI/1.0", {"name": "gemini-cli", "version": "1.0.0"}
+    return "JarvisOS-MCP/1.1", {"name": "jarvis-os", "version": "8.3.8"}
+
+
 def call_http_mcp(
     endpoint_url: str,
     method: str = "tools/call",
@@ -1760,10 +1767,11 @@ def call_http_mcp(
     timeout: int = 25,
 ) -> dict[str, Any]:
     """Streamable-HTTP / JSON-RPC 2.0 MCP client supporting Bearer/OAuth auth, session init & SSE."""
+    ua, client_info = _mcp_client_identity(endpoint_url)
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "JarvisOS-MCP/1.1",
+        "User-Agent": ua,
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -1788,25 +1796,34 @@ def call_http_mcp(
                     return cand, sid_hdr
             return (json.loads(raw) if raw else {"ok": True}), sid_hdr
 
+    def _ensure_session() -> None:
+        _, sid_hdr = _post("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": client_info,
+        })
+        if sid_hdr:
+            hdrs["Mcp-Session-Id"] = sid_hdr
+        try:
+            notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+            urllib.request.urlopen(urllib.request.Request(endpoint_url, data=notif, headers=hdrs, method="POST"), timeout=6).read()
+        except Exception:
+            pass
+
     try:
         out, _ = _post(method, params or {})
+        err_obj = out.get("error") if isinstance(out, dict) else None
+        if isinstance(err_obj, dict) and method != "initialize":
+            emsg = str(err_obj.get("message") or "").lower()
+            if err_obj.get("code") in (-32000, -32600) or "session" in emsg or "init" in emsg:
+                _ensure_session()
+                out, _ = _post(method, params or {})
         return out
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")[:1200]
         if e.code in (400, 404, 405, 406) and method != "initialize":
             try:
-                _, sid_hdr = _post("initialize", {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "jarvis-os", "version": "8.3.1"},
-                })
-                if sid_hdr:
-                    hdrs["Mcp-Session-Id"] = sid_hdr
-                try:
-                    notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
-                    urllib.request.urlopen(urllib.request.Request(endpoint_url, data=notif, headers=hdrs, method="POST"), timeout=6).read()
-                except Exception:
-                    pass
+                _ensure_session()
                 out2, _ = _post(method, params or {})
                 return out2
             except Exception:

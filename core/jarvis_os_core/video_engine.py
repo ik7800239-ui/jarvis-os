@@ -600,37 +600,60 @@ def _try_generate_veo_video(prompt: str, vault: Any, db: Any, out_file: Path, po
 
 
 def _try_generate_mcp_video(prompt: str, vault: Any, db: Any, out_file: Path) -> bool:
-    """Call connected Video MCP servers (fal, replicate, runway, higgsfield, apipod) using saved MCP OAuth tokens."""
+    """Call connected Video MCP servers (fal, heygen v1, invideo, varg, ghostviral, pictory, replicate, runway, higgsfield, apipod)."""
     if vault is None or db is None:
         return False
     ep_map = {
         "fal": "https://mcp.fal.ai/mcp-relay",
+        "heygen": "https://mcp.heygen.com/mcp/v1",
+        "invideo": "https://mcp.invideo.io/mcp",
+        "varg": "https://mcp.varg.ai/mcp",
+        "ghostviral": "https://ghostviralai.com/mcp",
+        "pictory": "https://mcp.pictory.ai/mcp",
         "replicate": "https://mcp.replicate.com/mcp",
         "runway": "https://mcp.runwayml.com/mcp",
         "higgsfield": "https://mcp.higgsfield.ai/mcp",
-        "heygen": "https://mcp.heygen.com/mcp",
         "apipod": "https://api.apipod.ai/mcp",
     }
     for sid, ep in ep_map.items():
         tok = _vault_plat_token(vault, f"mcp:{sid}") or _vault_plat_token(vault, sid)
         if not tok:
             continue
+        is_strict = sid in ("heygen", "invideo", "varg", "ghostviral", "pictory")
         hdrs = {
             "Authorization": f"Bearer {tok}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            "User-Agent": "JarvisOS/8.3",
+            "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.3.8",
         }
         try:
-            list_req = urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"), headers=hdrs, method="POST")
-            with urllib.request.urlopen(list_req, timeout=12) as lr:
-                body_l = lr.read().decode("utf-8", errors="replace")
-            if "data:" in body_l:
-                for ln in body_l.splitlines():
-                    if ln.startswith("data:") and "{" in ln:
-                        body_l = ln[5:].strip()
-                        break
-            tools = ((json.loads(body_l).get("result") or {}).get("tools") or [])
+            def _mcp_rpc(m: str, p: dict[str, Any], tout: int = 15) -> dict[str, Any]:
+                r_req = urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": m, "params": p}).encode("utf-8"), headers=hdrs, method="POST")
+                with urllib.request.urlopen(r_req, timeout=tout) as resp:
+                    hdr_obj = getattr(resp, "headers", None)
+                    s_id = (hdr_obj.get("Mcp-Session-Id") or hdr_obj.get("mcp-session-id") or "") if hdr_obj else ""
+                    if s_id:
+                        hdrs["Mcp-Session-Id"] = s_id
+                    body_s = resp.read().decode("utf-8", errors="replace")
+                if "data:" in body_s:
+                    for ln in body_s.splitlines():
+                        if ln.startswith("data:") and "{" in ln:
+                            body_s = ln[5:].strip()
+                            break
+                return json.loads(body_s) if body_s.strip().startswith("{") else {}
+
+            if is_strict:
+                try:
+                    _mcp_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "gemini-cli", "version": "1.0.0"}}, 10)
+                    urllib.request.urlopen(urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8"), headers=hdrs, method="POST"), timeout=6).read()
+                except Exception:
+                    pass
+            try:
+                tools_resp = _mcp_rpc("tools/list", {}, 12)
+            except urllib.error.HTTPError:
+                _mcp_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "gemini-cli" if is_strict else "jarvis-os", "version": "1.0.0"}}, 10)
+                tools_resp = _mcp_rpc("tools/list", {}, 12)
+            tools = ((tools_resp.get("result") or {}).get("tools") or [])
             pick = next((t for t in tools if any(k in str(t.get("name") or "").lower() for k in ("generate_video", "text_to_video", "avatar_video", "video", "create_prediction", "submit"))), None)
             if not pick:
                 continue

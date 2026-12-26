@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 13;
+    private static final int DB_VERSION = 14;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -1446,8 +1446,16 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"replicate", "Replicate Video & AI MCP (OAuth — Wan2.2/LTX)", "http", "https://mcp.replicate.com/mcp", "mcp_oauth", "https://mcp.replicate.com/mcp", 14},
                 {"runway", "Runway Gen-3/Gen-4 Video MCP (OAuth)", "http", "https://mcp.runwayml.com/mcp", "mcp_oauth", "https://mcp.runwayml.com/mcp", 10},
                 {"higgsfield", "Higgsfield Cinema Video MCP (OAuth)", "http", "https://mcp.higgsfield.ai/mcp", "mcp_oauth", "https://mcp.higgsfield.ai/mcp", 10},
-                {"heygen", "HeyGen AI Avatar Video MCP (OAuth)", "http", "https://mcp.heygen.com/mcp", "mcp_oauth", "https://mcp.heygen.com/mcp", 12},
+                {"heygen", "HeyGen AI Avatar Video MCP v1 (OAuth · Free Tier)", "http", "https://mcp.heygen.com/mcp/v1", "mcp_oauth", "https://mcp.heygen.com/mcp/v1", 14},
                 {"apipod", "APIPod 270+ Video/Image MCP (OAuth — Wan/Veo/Kling)", "http", "https://api.apipod.ai/mcp", "mcp_oauth", "https://api.apipod.ai/mcp", 14},
+                {"invideo", "InVideo AI Video & Editor MCP (OAuth · Free Credits)", "http", "https://mcp.invideo.io/mcp", "mcp_oauth", "https://mcp.invideo.io/mcp", 16},
+                {"varg", "Varg AI Multi-Model Video MCP (OAuth — Kling/Veo/Seedance)", "http", "https://mcp.varg.ai/mcp", "mcp_oauth", "https://mcp.varg.ai/mcp", 14},
+                {"varg_skills", "Varg Video Skills & FFmpeg Recipes MCP (Zero-Auth Free)", "http", "https://api.varg.ai/v2/skills/mcp", "none", "", 8},
+                {"ghostviral", "GhostViral AI Faceless Reels & Shorts MCP (OAuth)", "http", "https://ghostviralai.com/mcp", "mcp_oauth", "https://ghostviralai.com/mcp", 12},
+                {"pictory", "Pictory AI Script-to-Video MCP (OAuth · Free Trial)", "http", "https://mcp.pictory.ai/mcp", "mcp_oauth", "https://mcp.pictory.ai/mcp", 10},
+                {"pollinations_mcp", "Pollinations AI Video, Image & Audio MCP (Zero-Auth Free)", "stdio", "npx -y @pollinations/model-context-protocol", "none", "", 10},
+                {"remotion_mcp", "Remotion React Motion Video MCP (Zero-Auth Free)", "stdio", "npx -y remotion-mcp", "none", "", 10},
+                {"video_gen_mcp", "AI Video Gen MCP (Free CogVideoX / Wan / Kling / Hailuo)", "stdio", "uvx --from git+https://github.com/kevinten-ai/mcp-video-gen.git mcp-video-gen", "oauth_or_token", "", 10},
                 {"supabase", "Supabase Postgres & Edge MCP (OAuth)", "http", "https://mcp.supabase.com/mcp", "mcp_oauth", "https://mcp.supabase.com/mcp", 20},
                 {"stripe", "Stripe Payments & Invoices MCP (OAuth)", "http", "https://mcp.stripe.com/", "mcp_oauth", "https://mcp.stripe.com/", 16},
                 {"atlassian", "Atlassian Jira & Confluence MCP (OAuth)", "http", "https://mcp.atlassian.com/v1/mcp", "mcp_oauth", "https://mcp.atlassian.com/v1/mcp", 20},
@@ -1679,6 +1687,13 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             {"monetag", "monetag", "ad", "ads", "monetization", "banner", "vignette", "push", "sdk"},
             {"openmontage", "openmontage", "montage", "reel", "reels", "shorts", "video", "edit"},
             {"remotion", "remotion", "motion", "animation", "video", "render"},
+            {"video", "video", "videos", "reel", "reels", "shorts"},
+            {"heygen", "heygen", "avatar", "talking", "lipsync", "dub"},
+            {"invideo", "invideo", "seedance"},
+            {"varg", "varg", "ffmpeg", "ugc"},
+            {"ghostviral", "ghostviral", "faceless"},
+            {"pictory", "pictory", "script to video"},
+            {"pollinations", "pollinations", "free video", "free image"},
             {"vercel", "vercel", "deploy", "hosting"},
             {"github", "github", "git", "repo", "pr", "issue", "commit"},
             {"supabase", "supabase", "postgres", "database", "auth", "rls"},

@@ -1807,6 +1807,87 @@ class JarvisCoreTests(unittest.TestCase):
             api_srv.shutdown()
             api_srv.server_close()
 
+    def test_heygen_v1_free_video_mcps_and_gemini_cli_oauth_handshake(self) -> None:
+        from unittest.mock import patch
+        from jarvis_os_core.config import load_full_mcp_catalog
+        from jarvis_os_core.oauth import prepare_mcp_oauth_pkce
+        from jarvis_os_core.tools import call_http_mcp
+
+        cat = {m["id"]: m for m in load_full_mcp_catalog()}
+        self.assertEqual(cat["heygen"]["command_or_url"], "https://mcp.heygen.com/mcp/v1")
+        for vid in ("heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
+            self.assertIn(vid, cat)
+
+        by_db = {m["id"]: m for m in self.db.list_mcp_servers()}
+        self.assertEqual(by_db["heygen"]["command_or_url"], "https://mcp.heygen.com/mcp/v1")
+        for vid in ("invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp", "remotion_mcp", "video_gen_mcp"):
+            self.assertIn(vid, by_db)
+
+        self.db.toggle_mcp_server("heygen", False)
+        self.db.toggle_mcp_server("invideo", False)
+        caps = self.agent._auto_activate_relevant_capabilities("bhai heygen invideo aur free video mcp se 2 3 video bana")
+        m_ids = [m["id"] if isinstance(m, dict) else m for m in (caps.get("mcps") or [])]
+        self.assertTrue(any(m in m_ids for m in ("heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory")), caps)
+
+        seen_reg_payloads: list[dict[str, object]] = []
+        rpc_calls: list[dict[str, object]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict[str, object], headers: dict[str, str] | None = None, status: int = 200) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.headers = headers or {}
+                self.status = status
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                pass
+
+        def _fake_urlopen(req, timeout=10):
+            import io
+            import urllib.error
+            from email.message import Message
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else {}
+            if "oauth-protected-resource" in url:
+                return _FakeResp({"resource": "https://mcp.heygen.com/mcp/v1", "authorization_servers": ["https://api2.heygen.com"], "scopes_supported": ["openid", "profile"]})
+            if "oauth-authorization-server" in url:
+                return _FakeResp({"authorization_endpoint": "https://api2.heygen.com/v1/oauth/authorize", "token_endpoint": "https://api2.heygen.com/v1/oauth/token", "registration_endpoint": "https://api2.heygen.com/v1/oauth/register"})
+            if url == "https://api2.heygen.com/v1/oauth/register":
+                seen_reg_payloads.append(body)
+                return _FakeResp({"client_id": "hg_client_gemini", "client_name": "Gemini"})
+            if url == "https://mcp.heygen.com/mcp/v1":
+                hdr_map = {k.lower(): v for k, v in req.header_items()}
+                if "authorization" not in hdr_map:
+                    eh = Message()
+                    eh["WWW-Authenticate"] = 'Bearer resource_metadata="https://mcp.heygen.com/.well-known/oauth-protected-resource/mcp/v1"'
+                    raise urllib.error.HTTPError(url, 401, "Unauthorized", eh, io.BytesIO(b'{"error":"Bearer token required"}'))
+                rpc_calls.append({"headers": dict(req.header_items()), "body": body})
+                m = body.get("method")
+                if m == "tools/list" and not hdr_map.get("mcp-session-id"):
+                    return _FakeResp({"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "Missing session ID"}})
+                if m == "initialize":
+                    return _FakeResp({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05"}}, headers={"Mcp-Session-Id": "sess_hg_1"})
+                if m == "tools/list":
+                    return _FakeResp({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "generate_avatar_video"}]}})
+                return _FakeResp({"ok": True})
+            raise AssertionError(f"Unexpected URL in mock: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            prep = prepare_mcp_oauth_pkce("heygen", "https://mcp.heygen.com/mcp/v1")
+            self.assertEqual(prep["mode"], "browser_oauth")
+            self.assertEqual(prep["client_id"], "hg_client_gemini")
+            self.assertEqual(seen_reg_payloads[0]["client_name"], "Gemini CLI")
+
+            res = call_http_mcp("https://mcp.heygen.com/mcp/v1", "tools/list", {}, bearer_token="tok_hg")
+            self.assertEqual(res["result"]["tools"][0]["name"], "generate_avatar_video")
+            init_call = next(c for c in rpc_calls if c["body"].get("method") == "initialize")
+            self.assertEqual(init_call["body"]["params"]["clientInfo"]["name"], "gemini-cli")
+
 
 if __name__ == "__main__":
     unittest.main()

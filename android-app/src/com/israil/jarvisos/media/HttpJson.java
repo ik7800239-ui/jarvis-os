@@ -18,6 +18,7 @@ public class HttpJson {
         public int code;
         public String body;
         public String locationHeader;
+        public String mcpSessionId = "";
         public String error;
     }
 
@@ -76,6 +77,9 @@ public class HttpJson {
             }
             r.code = conn.getResponseCode();
             r.locationHeader = conn.getHeaderField("Location");
+            String msid = conn.getHeaderField("Mcp-Session-Id");
+            if (msid == null) msid = conn.getHeaderField("mcp-session-id");
+            r.mcpSessionId = msid == null ? "" : msid.trim();
             InputStream is = (r.code >= 200 && r.code < 300) ? conn.getInputStream() : conn.getErrorStream();
             r.body = readAll(is);
             r.ok = (r.code >= 200 && r.code < 300);

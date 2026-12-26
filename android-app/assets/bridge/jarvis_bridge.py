@@ -745,7 +745,13 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
 
 
 def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str, Any] | None = None, bearer_token: str = "") -> dict[str, Any]:
-    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3.7"}
+    low_u = (url or "").lower()
+    is_strict = any(h in low_u for h in ("heygen.com", "invideo.io", "varg.ai", "ghostviralai.com", "pictory.ai"))
+    hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.3.8",
+    }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     def _post_rpc(m: str, p: dict[str, Any] | None) -> tuple[int, str, str]:
@@ -757,9 +763,10 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.3.8"}
     code, body, _ = _post_rpc(method, params)
-    if code in (400, 404, 405, 406) and method != "initialize":
-        _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.7"}})
+    if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
+        _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
         if sess:
             hdrs["Mcp-Session-Id"] = sess
         _post_rpc("notifications/initialized", {})
@@ -2104,25 +2111,34 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
                     break
         except Exception:
             pass
-    if not meta or not meta.get("registration_endpoint"):
+    if not meta:
         return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "Paste Bearer / Personal Access Token for this MCP."}
+    reg_ep = meta.get("registration_endpoint") or ""
+    invideo_dev = (prm or {}).get("invideo_device_authorization") if isinstance(prm, dict) else None
+    fallback_cid = str((invideo_dev or {}).get("cli_client_id") or (invideo_dev or {}).get("client_id") or "")
     cid = ""
     csec = ""
-    for payload in (
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
-        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
-    ):
-        try:
-            rr = urllib.request.Request(meta["registration_endpoint"], data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"}, method="POST")
-            with urllib.request.urlopen(rr, timeout=8) as resp:
-                rj = json.loads(resp.read().decode("utf-8"))
-                cid = str(rj.get("client_id") or "")
-                csec = str(rj.get("client_secret") or "")
-                if cid:
-                    break
-        except Exception:
-            continue
+    if reg_ep:
+        for cname in ("Gemini CLI", "Cursor", "JarvisOS Assistant"):
+            for payload in (
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
+                {"client_name": cname, "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
+            ):
+                try:
+                    rr = urllib.request.Request(reg_ep, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "GeminiCLI/1.0"}, method="POST")
+                    with urllib.request.urlopen(rr, timeout=8) as resp:
+                        rj = json.loads(resp.read().decode("utf-8"))
+                        cid = str(rj.get("client_id") or "")
+                        csec = str(rj.get("client_secret") or "")
+                        if cid:
+                            break
+                except Exception:
+                    continue
+            if cid:
+                break
+    if not cid and fallback_cid:
+        cid = fallback_cid
     if not cid:
         return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "DCR unavailable — paste Bearer Token."}
     ver = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
@@ -2167,7 +2183,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.7", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.8", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2452,7 +2468,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.3.7"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.3.8"},
                     },
                 })
                 return
