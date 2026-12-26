@@ -276,6 +276,7 @@ class JarvisDatabase:
                 "ai_reply_language": "hinglish",
                 "token_diet_enabled": "1",
                 "auto_switch_enabled": "1",
+                "auto_capabilities": "1",
                 "permission_mode": "auto_safe",
                 "active_pet": json.dumps({
                     "id": "goku",
@@ -1120,6 +1121,13 @@ class JarvisDatabase:
     def delete_skill(self, skill_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
+
+    def toggle_skill(self, skill_id: str, enabled: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE skills SET enabled = ?, updated_at = ? WHERE id = ? OR LOWER(name) = LOWER(?)",
+                (1 if enabled else 0, time.time(), skill_id, skill_id),
+            )
 
     def list_slash_commands(self) -> list[dict[str, Any]]:
         with self._connect() as conn:

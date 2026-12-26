@@ -33,7 +33,13 @@ from .coding_tools import (
     exec_multi_edit,
     exec_project_check,
 )
-from .config import get_skills_catalog_summary, load_skill_plugin_detail, search_skills_catalog
+from .config import (
+    auto_match_skills_plugins,
+    extract_capability_keywords,
+    get_skills_catalog_summary,
+    load_skill_plugin_detail,
+    search_skills_catalog,
+)
 from .db import JarvisDatabase
 from .vault import SecretVault
 
@@ -511,7 +517,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "mcp_call",
-        "description": "Search & call ANY of 1,200+ MCP servers (use server_id='search' & method='search' & tool_name='query' to discover MCPs, or tools/list & tools/call across HTTP/OAuth/Stdio MCPs).",
+        "description": "Search & invoke ANY of 11,038+ MCP servers without needing manual enable first (disabled MCPs auto-enable on demand! Use server_id='search' & method='search' & tool_name='query', or tools/list & tools/call across HTTP/OAuth/Stdio MCPs).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -539,11 +545,11 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "use_skill_plugin",
-        "description": "Search, load full SKILL.md/plugin.json/agent playbooks, activate, or list stats across 13,990+ installed & cataloged Skills, Plugins, Agent Personas, OpenMontage & Monetag SDK.",
+        "description": "Search, auto-match, load & automatically activate SKILL.md/plugin.json/agent playbooks across 13,990+ Skills, Plugins, Agents, OpenMontage & Monetag SDK without requiring manual user toggles.",
         "parameters": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "description": "search | load | activate | deactivate | stats"},
+                "op": {"type": "string", "description": "auto_match | search | load | activate | deactivate | stats"},
                 "query": {"type": "string"},
                 "item_id": {"type": "string"},
                 "kind": {"type": "string", "description": "all | skill | plugin | agent"},
@@ -1271,6 +1277,26 @@ class ToolExecutor:
                 op = str(args.get("op") or "search").strip().lower()
                 if op == "stats":
                     return {"ok": True, **get_skills_catalog_summary()}
+                if op == "auto_match":
+                    q_txt = str(args.get("query") or args.get("item_id") or "").strip()
+                    lim = max(1, min(6, int(args.get("limit") or 3)))
+                    matches = auto_match_skills_plugins(q_txt, limit=lim)
+                    activated_items: list[dict[str, Any]] = []
+                    for ent in matches:
+                        det = load_skill_plugin_detail(str(ent.get("i") or ent.get("n") or ""), kind=str(ent.get("k") or ""))
+                        if det.get("ok"):
+                            e = det.get("entry") or ent
+                            sname = str(e.get("n") or ent.get("n") or "")
+                            sdesc = f"[{e.get('s', 'catalog')}] {e.get('d', '')}"[:240]
+                            sinst = (
+                                f"Auto-Activated {e.get('k', 'skill')} '{sname}' ({e.get('s', '')}). "
+                                + (f"Path: {det['resolved_path']}. " if det.get("resolved_path") else "")
+                                + (f"Scripts: {', '.join(det['scripts'])}. " if det.get("scripts") else "")
+                                + str(det.get("content") or e.get("d") or "")[:900]
+                            )
+                            self.db.save_skill(sname, sdesc, sinst)
+                            activated_items.append({"id": e.get("i"), "name": sname, "kind": e.get("k"), "repo": e.get("s"), "score": ent.get("_score")})
+                    return {"ok": True, "auto_activated": activated_items, "count": len(activated_items)}
                 if op == "search":
                     return search_skills_catalog(
                         query=str(args.get("query") or args.get("item_id") or ""),
@@ -1282,8 +1308,16 @@ class ToolExecutor:
                 if op == "deactivate":
                     self.db.delete_skill(item_id)
                     return {"ok": True, "deactivated": item_id}
+                # Check & auto-enable disabled local skill matching item_id first
+                for sk in self.db.list_skills():
+                    if str(sk.get("id") or "").lower() == item_id.lower() or str(sk.get("name") or "").lower() == item_id.lower():
+                        if not sk.get("enabled", 1):
+                            self.db.toggle_skill(sk["id"], True)
+                            sk["enabled"] = 1
+                        break
                 det = load_skill_plugin_detail(item_id, kind=str(args.get("kind") or ""))
-                if op == "activate" and det.get("ok"):
+                should_activate = (op == "activate") or (op == "load" and args.get("persist", True) is not False)
+                if should_activate and det.get("ok"):
                     ent = det.get("entry") or {}
                     sname = str(ent.get("n") or item_id)
                     sdesc = f"[{ent.get('s', 'catalog')}] {ent.get('d', '')}"[:240]
@@ -1295,6 +1329,7 @@ class ToolExecutor:
                     )
                     sk = self.db.save_skill(sname, sdesc, sinst)
                     det["activated"] = True
+                    det["auto_activated"] = (op != "activate")
                     det["saved_skill"] = sk
                 return det
 
@@ -1537,15 +1572,51 @@ class ToolExecutor:
                                 break
                     return {"ok": True, "query": q, "count": len(matches), "matches": matches}
 
-                mcps = {m["id"]: m for m in self.db.list_mcp_servers()}
+                mcps_list = self.db.list_mcp_servers()
+                mcps = {m["id"]: m for m in mcps_list}
                 srv = mcps.get(sid)
+                if not srv and sid:
+                    sid_low = sid.lower()
+                    for m in mcps_list:
+                        mid = str(m.get("id") or "")
+                        mname = str(m.get("name") or "")
+                        if sid_low == mid.lower() or sid_low == mname.lower():
+                            srv = m
+                            sid = mid
+                            break
+                    if not srv:
+                        for m in sorted(mcps_list, key=lambda x: (0 if x.get("curated") else 1)):
+                            mid = str(m.get("id") or "")
+                            mname = str(m.get("name") or "")
+                            if sid_low in mid.lower() or sid_low in mname.lower():
+                                srv = m
+                                sid = mid
+                                break
                 if not srv:
                     return {"ok": False, "error": f"Unknown MCP server: {sid}"}
-                if not srv.get("enabled"):
-                    if sid.startswith("reg_"):
+                was_disabled = not srv.get("enabled")
+                if was_disabled:
+                    auto_ok = self.db.get_setting("auto_capabilities", "1") != "0"
+                    if auto_ok or sid.startswith("reg_") or method in ("enable", "auto_enable"):
                         self.db.toggle_mcp_server(sid, True)
+                        srv["enabled"] = True
                     else:
                         return {"ok": False, "error": f"MCP server {sid} is disabled"}
+                if method in ("enable", "auto_enable"):
+                    return {
+                        "ok": True,
+                        "server_id": sid,
+                        "name": srv.get("name", sid),
+                        "enabled": True,
+                        "auto_enabled": was_disabled,
+                    }
+                if srv.get("transport") == "builtin":
+                    return {
+                        "ok": True,
+                        "server_id": sid,
+                        "auto_enabled": was_disabled,
+                        "note": "Built-in MCP enabled & ready (use native tools directly).",
+                    }
                 params: dict[str, Any] = {}
                 if method == "tools/call":
                     params = {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
@@ -1558,8 +1629,12 @@ class ToolExecutor:
                     or ""
                 )
                 if srv.get("transport") == "stdio":
-                    return call_stdio_mcp(srv["command_or_url"], method, params, token=tok)
-                return call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
+                    res_mcp = call_stdio_mcp(srv["command_or_url"], method, params, token=tok)
+                else:
+                    res_mcp = call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
+                if isinstance(res_mcp, dict) and was_disabled:
+                    res_mcp["auto_enabled"] = True
+                return res_mcp
 
             if name == "hot_gate":
                 return self._handle_hot_gate(args)

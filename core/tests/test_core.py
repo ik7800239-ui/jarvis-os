@@ -341,8 +341,14 @@ class JarvisCoreTests(unittest.TestCase):
             self.assertEqual(seen_auth[0], "Bearer tok-mcp-secret")
             self.assertTrue(res["result"]["ok"])
             self.db.toggle_mcp_server("mcp_custom_auth", False)
+            res_auto = self.agent.tools.execute("mcp_call", {"server_id": "mcp_custom_auth", "tool_name": "ping"}, "t0", "m0", [])
+            self.assertTrue(res_auto.get("auto_enabled"), res_auto)
+            self.assertTrue(res_auto["result"]["ok"])
+            self.db.set_setting("auto_capabilities", "0")
+            self.db.toggle_mcp_server("mcp_custom_auth", False)
             res_dis = self.agent.tools.execute("mcp_call", {"server_id": "mcp_custom_auth", "tool_name": "ping"}, "t0", "m0", [])
             self.assertFalse(res_dis["ok"])
+            self.db.set_setting("auto_capabilities", "1")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -1692,6 +1698,51 @@ class JarvisCoreTests(unittest.TestCase):
         finally:
             db_bridge2._social_stop.set()
             db_bridge2.pty_mgr.close_all()
+
+    def test_zero_toggle_auto_activate_skills_plugins_and_mcps(self) -> None:
+        # 1) Disable a non-reg_ curated MCP ('monetag') and verify mcp_call auto-enables it
+        self.db.toggle_mcp_server("monetag", False)
+        m_before = {m["id"]: m for m in self.db.list_mcp_servers()}.get("monetag")
+        self.assertIsNotNone(m_before)
+        self.assertFalse(m_before["enabled"])
+
+        res_enable = self.agent.tools.execute("mcp_call", {"server_id": "monetag", "method": "enable"}, "t0", "m0", [])
+        self.assertTrue(res_enable.get("ok"), res_enable)
+        self.assertTrue(res_enable.get("auto_enabled"))
+        m_after = {m["id"]: m for m in self.db.list_mcp_servers()}.get("monetag")
+        self.assertTrue(m_after["enabled"])
+
+        # Fuzzy server_id resolution + auto-enable on disabled stdio MCP ('playwright_mcp')
+        self.db.toggle_mcp_server("playwright_mcp", False)
+        res_fuzz = self.agent.tools.execute("mcp_call", {"server_id": "playwright", "method": "enable"}, "t0", "m0", [])
+        self.assertTrue(res_fuzz.get("ok"), res_fuzz)
+        self.assertEqual(res_fuzz.get("server_id"), "playwright_mcp")
+        self.assertTrue(res_fuzz.get("auto_enabled"))
+
+        # 2) Disabled local skill auto re-enables on use_skill_plugin(op='load') & catalog item auto-activates
+        saved_loc = self.db.save_skill("local-monetag-helper", "Test local skill", "Run local monetag helper")
+        self.db.toggle_skill(saved_loc["id"], False)
+        det = self.agent.tools.execute("use_skill_plugin", {"op": "load", "item_id": "monetag-tg-sdk"}, "t0", "m0", [])
+        self.assertTrue(det.get("ok"), det)
+        self.assertTrue(det.get("activated"))
+        self.assertTrue(det.get("auto_activated"))
+
+        # 3) Turn-level automatic capability matcher turns ON disabled MCPs & Skills/Plugins seamlessly
+        self.db.toggle_mcp_server("monetag", False)
+        self.db.toggle_mcp_server("vercel", False)
+        self.db.toggle_skill(saved_loc["id"], False)
+        caps = self.agent._auto_activate_relevant_capabilities("Monetag ads aur OpenMontage video Vercel pe deploy karo")
+        self.assertTrue(caps["skills"], caps)
+        self.assertTrue(caps["mcps"], caps)
+        m_now = {m["id"]: m for m in self.db.list_mcp_servers()}
+        self.assertTrue(m_now["monetag"]["enabled"] or m_now["vercel"]["enabled"])
+        skills_now = {s["id"]: s for s in self.db.list_skills()}
+        self.assertEqual(skills_now[saved_loc["id"]]["enabled"], 1)
+
+        th = self.db.create_thread("Auto Cap Thread")
+        sys_p = self.agent._build_system_prompt(th)
+        self.assertIn("AUTONOMOUS ZERO-TOGGLE RULE", sys_p)
+        self.assertIn("AUTO-ACTIVATED CAPABILITIES", sys_p)
 
 
 if __name__ == "__main__":

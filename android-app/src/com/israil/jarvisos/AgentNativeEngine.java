@@ -83,7 +83,8 @@ public class AgentNativeEngine {
     private volatile long lastBridgeUpgradeMs = 0L;
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
-    public static final String BRIDGE_VERSION = "8.3.5";
+    private volatile JSONObject turnAutoCaps = new JSONObject();
+    public static final String BRIDGE_VERSION = "8.3.6";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -691,6 +692,7 @@ public class AgentNativeEngine {
             String activeProvider = thread.optString("active_provider", "auto");
             String activeModel = thread.optString("active_model", "auto");
             extractAutoMemories(userText);
+            autoActivateCapabilitiesForTurn(threadId, userText, progressListener);
             String sysPrompt = buildSystemPrompt(threadId);
 
             boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
@@ -971,28 +973,90 @@ public class AgentNativeEngine {
             }
         } catch (Exception ignored) {}
         String customRules = JarvisHotGate.loadCustomRulesText(ctx, db);
+        StringBuilder autoCapSb = new StringBuilder();
+        try {
+            JSONObject tc = turnAutoCaps;
+            if (tc != null) {
+                JSONArray aSk = tc.optJSONArray("skills");
+                JSONArray aMcp = tc.optJSONArray("mcps");
+                if ((aSk != null && aSk.length() > 0) || (aMcp != null && aMcp.length() > 0)) {
+                    autoCapSb.append("\n[AUTO-ACTIVATED CAPABILITIES FOR THIS TURN (Zero-Toggle)]\n");
+                    if (aSk != null && aSk.length() > 0) {
+                        autoCapSb.append("Auto-Activated Skills/Plugins: ");
+                        for (int i = 0; i < aSk.length(); i++) {
+                            if (i > 0) autoCapSb.append(", ");
+                            autoCapSb.append(aSk.optString(i));
+                        }
+                        autoCapSb.append("\n");
+                    }
+                    if (aMcp != null && aMcp.length() > 0) {
+                        autoCapSb.append("Auto-Enabled MCP Servers Ready Now:\n");
+                        for (int i = 0; i < aMcp.length(); i++) {
+                            JSONObject m = aMcp.optJSONObject(i);
+                            if (m != null) {
+                                autoCapSb.append("- `").append(m.optString("id")).append("` (")
+                                        .append(m.optString("name")).append(", ")
+                                        .append(m.optString("transport")).append(") [ENABLED & READY via mcp_call]\n");
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
         return "You are JarvisOS (" + activeAgent + "), an autonomous coding, browser, terminal, and Android automation assistant created by Israil.\n" +
                 agentNote + "\n" +
                 "Preferred language: " + lang + ".\n" +
                 "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
                 (customRules.isEmpty() ? "" : ("\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n" + customRules + "\n")) +
+                autoCapSb.toString() +
                 "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, create_video, social_campaign, hot_gate, spawn_subagent (plus dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents incl. OpenMontage & Monetag SDK, & 11,038+ MCP servers).\n" +
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) Full CLI, Self-Extensibility & Subagents: use run_command for shell tasks; use `use_skill_plugin(op='search'|'load'|'activate', query='...')` across 13,990+ Awesome Skills, Plugins, Agents, OpenMontage & Monetag; use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 11,038+ MCPs (including `monetag` / `platform_action(platform='monetag', ...)`). " +
+                "(4) Autonomous Zero-Toggle Capabilities & CLI: NEVER ask the user to manually enable any Skill, Plugin, Agent, or MCP server in Settings! Jarvis auto-activates relevant Skills/Plugins/MCPs each turn, and calling `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(...)` automatically enables any disabled Skill/Plugin/MCP on demand! Use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 11,038+ MCPs (including `monetag` / `platform_action(platform='monetag', ...)`). " +
                 "(5) Chat Deliverables & Links: whenever generating a video (`create_video`), app/APK/file, or web URL, include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)`. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
                 "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
                 "Voice personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n" +
-                "When user asks to install a Git repo as a tool/skill, call install_git_tool — use installed repo skills ONLY when relevant or requested. " +
+                "When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is active for automatic use whenever relevant. " +
                 "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
                 "When the user shares ANY YouTube/video/website link, short clip, image, or small code/text snippet and says 'iski tarah bana' / 'copy this', deeply inspect its extracted transcript/description/palette/layout/headings/frames and autonomously build or recreate a complete original version.\n" +
                 taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
                 (crossChat.length() > 0 ? ("\nRecent Cross-Chat Context:\n" + crossChat) : "") +
                 (sk.length() > 0 ? ("\nEnabled Skills:\n" + sk) : "");
+    }
+
+    private void autoActivateCapabilitiesForTurn(String threadId, String userText, TurnProgressListener progressListener) {
+        try {
+            JSONObject matched = db.autoMatchCapabilitiesJson(userText);
+            this.turnAutoCaps = matched;
+            JSONArray aSk = matched.optJSONArray("skills");
+            JSONArray aMcp = matched.optJSONArray("mcps");
+            if ((aSk != null && aSk.length() > 0) || (aMcp != null && aMcp.length() > 0)) {
+                StringBuilder msg = new StringBuilder("⚡ Auto-Activated ");
+                if (aSk != null && aSk.length() > 0) {
+                    msg.append("Skills/Plugins: ");
+                    for (int i = 0; i < aSk.length(); i++) {
+                        if (i > 0) msg.append(", ");
+                        msg.append(aSk.optString(i));
+                    }
+                }
+                if (aMcp != null && aMcp.length() > 0) {
+                    if (aSk != null && aSk.length() > 0) msg.append(" | ");
+                    msg.append("MCPs: ");
+                    for (int i = 0; i < aMcp.length(); i++) {
+                        if (i > 0) msg.append(", ");
+                        JSONObject m = aMcp.optJSONObject(i);
+                        msg.append(m != null ? m.optString("id") : "");
+                    }
+                }
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice").put("text", msg.toString()));
+            }
+        } catch (Exception ignored) {
+            this.turnAutoCaps = new JSONObject();
+        }
     }
 
     private boolean isDeadModelMsg(String err) {
@@ -1156,10 +1220,10 @@ public class AgentNativeEngine {
                 "{\"name\":\"browser_action\",\"description\":\"Autonomous self-controlled browser: open, snapshot, click, type, submit, scroll, back, get_text, eval\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag Publisher API v5\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"mcp_call\",\"description\":\"Search & call ANY of 1,240+ MCP servers (server_id='search' & method='search' & tool_name='query' to discover, or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
+                "{\"name\":\"mcp_call\",\"description\":\"Search & invoke ANY of 11,038+ MCP servers without needing manual enable first (disabled MCPs auto-enable on demand! server_id='search' & method='search' & tool_name='query', or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
                 "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"install_git_tool\",\"description\":\"Clone/download a GitHub repository and integrate it as an on-demand Skill/Tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
-                "{\"name\":\"use_skill_plugin\",\"description\":\"Search, load full SKILL.md/plugin.json/agent playbooks, activate, or get stats across 13,990+ Skills, Official Plugins, Agents, OpenMontage & Monetag SDK\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"description\":\"search | load | activate | deactivate | stats\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"description\":\"all | skill | plugin | agent\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"use_skill_plugin\",\"description\":\"Search, auto-match, load & automatically activate SKILL.md/plugin.json/agent playbooks across 13,990+ Skills, Official Plugins, Agents, OpenMontage & Monetag SDK without manual toggles\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"description\":\"auto_match | search | load | activate | deactivate | stats\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"description\":\"all | skill | plugin | agent\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"create_video\",\"description\":\"Render crisp HTML5/SVG motion-graphics OR free NASA/Wikimedia/Archive documentary HD MP4 videos in chat or batch-schedule 1..100 videos daily. Use video_engine='documentary_free' for documentary/history/space/science footage, or 'html_motion' for modern SVG UI HUD/chart/vector motion; pass 'scenes' with varied recipe types (kinetic_hook_split, phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, documentary_cut, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group). Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
                 "{\"name\":\"social_campaign\",\"description\":\"Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily campaigns: op in setup_insta_repo, save_ig_auth, batch_schedule, list_queue, post_now, run_due_today\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"hot_gate\",\"description\":\"Open No-Rebuild Self-Extensibility Gate: inspect/edit live UI extensions (.js/overrides.css), seed_ui, reset_ui (safe factory), register_tool (create dynamic HTTP or Shell tools at runtime!), remove_tool, list_tools, create_mini_app / run_mini_app, edit_system_rules\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
@@ -1934,6 +1998,9 @@ public class AgentNativeEngine {
                             .put("repos", db.getFeaturedSkillReposJson())
                             .toString();
                 }
+                if ("auto_match".equals(op)) {
+                    return db.autoMatchCapabilitiesJson(args.optString("query", args.optString("item_id", ""))).toString();
+                }
                 if ("search".equals(op)) {
                     return db.searchSkillsCatalogJson(
                             args.optString("query", args.optString("item_id", "")),
@@ -1946,8 +2013,19 @@ public class AgentNativeEngine {
                     db.deleteSkill(iid);
                     return new JSONObject().put("ok", true).put("deactivated", iid).toString();
                 }
-                if ("activate".equals(op)) {
-                    return db.activateCatalogSkillJson(iid, args.optString("kind", "")).toString();
+                JSONArray curSkills = db.listSkills();
+                for (int i = 0; i < curSkills.length(); i++) {
+                    JSONObject sk = curSkills.getJSONObject(i);
+                    if (iid.equalsIgnoreCase(sk.optString("id", "")) || iid.equalsIgnoreCase(sk.optString("name", ""))) {
+                        if (sk.optInt("enabled", 1) != 1) db.toggleSkill(sk.optString("id", ""), true);
+                        break;
+                    }
+                }
+                boolean shouldActivate = "activate".equals(op) || ("load".equals(op) && args.optBoolean("persist", true));
+                if (shouldActivate) {
+                    JSONObject actRes = db.activateCatalogSkillJson(iid, args.optString("kind", ""));
+                    if (!"activate".equals(op)) actRes.put("auto_activated", true);
+                    return actRes.toString();
                 }
                 return db.loadSkillPluginDetailJson(iid, args.optString("kind", "")).toString();
             }
@@ -3499,19 +3577,28 @@ public class AgentNativeEngine {
                 return new JSONObject().put("ok", true).put("query", q).put("count", matches.length()).put("matches", matches);
             }
 
-            JSONObject srv = db.getMcpServer(sid);
+            JSONObject srv = db.findMcpServerByIdOrQuery(sid);
             if (srv == null) return new JSONObject().put("ok", false).put("error", "Unknown MCP server: " + sid);
-            if (!srv.optBoolean("enabled", true)) {
-                if (sid != null && sid.startsWith("reg_")) {
+            sid = srv.optString("id", sid);
+            boolean wasDisabled = !srv.optBoolean("enabled", true);
+            if (wasDisabled) {
+                boolean autoOk = !"0".equals(db.getSetting("auto_capabilities", "1"));
+                if (autoOk || (sid != null && sid.startsWith("reg_")) || "enable".equals(method) || "auto_enable".equals(method)) {
                     db.toggleMcpServer(sid, true);
+                    srv.put("enabled", true);
                 } else {
                     return new JSONObject().put("ok", false).put("error", "MCP server disabled: " + sid);
                 }
             }
+            if ("enable".equals(method) || "auto_enable".equals(method)) {
+                return new JSONObject().put("ok", true).put("server_id", sid)
+                        .put("name", srv.optString("name", sid))
+                        .put("enabled", true).put("auto_enabled", wasDisabled);
+            }
             String tr = srv.optString("transport", "http");
             if ("builtin".equals(tr)) {
-                return new JSONObject().put("ok", true).put("server", sid)
-                        .put("note", "Built-in MCP tools are directly available (run_command, browser_action, list_files, memory_and_notes).");
+                return new JSONObject().put("ok", true).put("server", sid).put("auto_enabled", wasDisabled)
+                        .put("note", "Built-in MCP enabled & ready (use run_command, browser_action, list_files, memory_and_notes directly).");
             }
             JSONObject params = "tools/call".equals(method)
                     ? new JSONObject().put("name", toolName).put("arguments", arguments)

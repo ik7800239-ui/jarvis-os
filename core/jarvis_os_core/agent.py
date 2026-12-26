@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agy_runner import AgyManager
+from .config import auto_match_skills_plugins, extract_capability_keywords, load_skill_plugin_detail
 from .db import JarvisDatabase
 from .providers import FailoverRouter, ProviderClient
 from .tools import CORE_TOOL_SCHEMAS, ToolExecutor, load_dynamic_tool_schemas, load_live_system_rules, smart_fetch_url
@@ -29,6 +30,7 @@ class JarvisAgent:
         self.tools = ToolExecutor(self.db, self.vault)
         self.agy = AgyManager()
         self._stop_event = threading.Event()
+        self._turn_auto_caps: dict[str, Any] = {}
 
     def request_stop(self) -> None:
         """Signal any active agent loop to stop cleanly after the current step."""
@@ -67,6 +69,97 @@ class JarvisAgent:
             self.db.save_skill(title, "Learned from user", t)
         else:
             self.db.save_memory(title, t, scope="global", mode="always")
+
+    def _auto_activate_relevant_capabilities(self, user_text: str) -> dict[str, Any]:
+        """Autonomously match & enable relevant Skills, Plugins, Agents & MCPs without manual user toggles."""
+        summary: dict[str, Any] = {"skills": [], "mcps": []}
+        if self.db.get_setting("auto_capabilities", "1") == "0":
+            self._turn_auto_caps = summary
+            return summary
+        kws = extract_capability_keywords(user_text)
+        if not kws:
+            self._turn_auto_caps = summary
+            return summary
+
+        # 1) Re-enable any disabled local SQLite skill matching user task keywords
+        try:
+            for sk in self.db.list_skills():
+                if sk.get("enabled", 1):
+                    continue
+                hay = f"{sk.get('name', '')} {sk.get('description', '')} {sk.get('instructions', '')}".lower()
+                if any(tk in hay for tk in kws):
+                    self.db.toggle_skill(str(sk.get("id") or ""), True)
+                    summary["skills"].append(str(sk.get("name") or sk.get("id") or ""))
+        except Exception:
+            pass
+
+        # 2) Auto-discover & activate top <=3 matching catalog Skills / Plugins / Agents
+        try:
+            existing_lower = {str(s.get("name") or "").lower() for s in self.db.list_skills() if s.get("enabled", 1) == 1}
+            for ent in auto_match_skills_plugins(user_text, limit=3):
+                iid = str(ent.get("i") or ent.get("n") or "").strip()
+                sname = str(ent.get("n") or iid)
+                if not iid:
+                    continue
+                if sname.lower() not in existing_lower:
+                    det = load_skill_plugin_detail(iid, kind=str(ent.get("k") or ""))
+                    e = det.get("entry") or ent
+                    sdesc = f"[{e.get('s', 'catalog')}] {e.get('d', '')}"[:240]
+                    sinst = (
+                        f"Auto-Activated {e.get('k', 'skill')} '{sname}' ({e.get('s', '')}). "
+                        + (f"Path: {det['resolved_path']}. " if det.get("resolved_path") else "")
+                        + (f"Scripts: {', '.join(det['scripts'])}. " if det.get("scripts") else "")
+                        + str(det.get("content") or e.get("d") or "")[:900]
+                    )
+                    self.db.save_skill(sname, sdesc, sinst)
+                    existing_lower.add(sname.lower())
+                if sname not in summary["skills"]:
+                    summary["skills"].append(sname)
+        except Exception:
+            pass
+
+        # 3) Auto-enable top <=3 disabled MCPs matching task keywords (curated first, then registry)
+        try:
+            all_mcps = self.db.list_mcp_servers()
+            mcp_candidates: list[tuple[int, dict[str, Any]]] = []
+            for m in all_mcps:
+                if m.get("transport") == "builtin":
+                    continue
+                mid = str(m.get("id") or "").lower()
+                mname = str(m.get("name") or "").lower()
+                cat_m = str(m.get("category") or "").lower()
+                desc_m = str(m.get("description") or "").lower()
+                sc = 0
+                for tk in kws:
+                    if mid == tk or mid == f"{tk}_mcp" or mid == f"{tk}_api":
+                        sc += 60
+                    elif tk in mid or f" {tk} " in f" {mname} " or f"({tk}" in mname:
+                        sc += 34
+                    elif tk in mname:
+                        sc += 22
+                    elif tk in cat_m or (len(tk) >= 4 and tk in desc_m):
+                        sc += 10
+                if sc >= 28 or (m.get("curated") and sc >= 22):
+                    if m.get("curated"):
+                        sc += 15
+                    mcp_candidates.append((sc, m))
+            mcp_candidates.sort(key=lambda kv: -kv[0])
+            seen_mcps = 0
+            for _, m in mcp_candidates:
+                sid = str(m.get("id") or "")
+                if not sid:
+                    continue
+                if not m.get("enabled"):
+                    self.db.toggle_mcp_server(sid, True)
+                summary["mcps"].append({"id": sid, "name": str(m.get("name") or sid), "transport": str(m.get("transport") or "http")})
+                seen_mcps += 1
+                if seen_mcps >= 3:
+                    break
+        except Exception:
+            pass
+
+        self._turn_auto_caps = summary
+        return summary
 
     def _build_system_prompt(self, thread: dict[str, Any]) -> str:
         reply_lang = self.db.get_setting("ai_reply_language", "hinglish")
@@ -107,23 +200,33 @@ class JarvisAgent:
         }.get(active_agent, "Mode: Autonomous Coding & Browser Agent.")
         custom_rules = load_live_system_rules(self.db)
         custom_rules_block = f"\n\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n{custom_rules}" if custom_rules else ""
+        turn_caps = getattr(self, "_turn_auto_caps", None) or {}
+        auto_mcp_lines = [f"- `{m['id']}` ({m['name']}, {m['transport']}) [ENABLED & READY via mcp_call]" for m in (turn_caps.get("mcps") or [])]
+        auto_cap_block = ""
+        if auto_mcp_lines or (turn_caps.get("skills") or []):
+            parts_ac: list[str] = ["\n\n[AUTO-ACTIVATED CAPABILITIES FOR THIS TURN (Zero-Toggle)]"]
+            if turn_caps.get("skills"):
+                parts_ac.append("Auto-Activated Skills/Plugins: " + ", ".join(turn_caps["skills"]))
+            if auto_mcp_lines:
+                parts_ac.append("Auto-Enabled MCP Servers Ready Now:\n" + "\n".join(auto_mcp_lines))
+            auto_cap_block = "\n".join(parts_ac)
         return (
             f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
             f"{agent_rules}\n"
             f"Preferred reply language: {reply_lang}.\n"
             f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, use_skill_plugin, create_video, social_campaign, hot_gate) across dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents (OpenMontage, Monetag SDK/MCP, OpenClaw, Anthropic Plugins, Superpowers, ECC) & 11,038+ MCP servers.\n"
-            f"Use `use_skill_plugin(op='search'|'load'|'activate', query='...')` whenever you want specialized workflows, plugins, subagent instructions, OpenMontage pipelines, or Monetag integration! "
+            f"AUTONOMOUS ZERO-TOGGLE RULE: NEVER ask the user to manually enable an MCP server, Skill, Plugin, or Agent in Settings! Jarvis automatically matches & turns on needed Skills/Plugins/MCPs for each task. You can call `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(server_id=..., ...)` directly — any disabled Skill/Plugin/MCP is automatically enabled on demand! "
             f"Use hot_gate to register NEW HTTP/Shell runtime tools, build interactive mini-apps, or edit live system rules cleanly without rebuilding! "
             f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 11,038+ built-in/HTTP/stdio MCP servers (including `monetag` / `platform_action(platform='monetag', ...)`).\n"
             f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
             f"When the user pastes API keys or tokens in chat, they are automatically saved in the local Vault & ready to use immediately. "
             f"When giving apps, APKs, videos, or files in chat, ALWAYS include clickable `[Name](/abs/path_or_https_url)` links or `[JARVIS_MEDIA:{...}]` JSON blocks.\n"
             f"Built-in `create_video` Director (MATCH WHAT THE USER ASKED — NEVER copy-paste templates!): When user describes realistic scenes, stories, characters, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` with per-scene `scenes[].visual` shots. When user asks for motion graphics / HUD / charts / vector animations, write custom animated SVG+HTML5 WAAPI inside `custom_html` (`window.__seekTo(tSec, energy, wordIdx)`) OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). Voice Personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n"
-            f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
+            f"When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is ready for automatic use whenever relevant. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
             f"When the user pastes ANY YouTube/video/website link, short clip, image, or small file/snippet and says 'iski tarah bana' / 'copy this', deeply study its extracted transcript/description/palette/layout/content and build a complete working original implementation matching their request.\n"
-            f"{anchor_block}{custom_rules_block}\n\n"
+            f"{anchor_block}{custom_rules_block}{auto_cap_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
         )
 
@@ -286,6 +389,14 @@ class JarvisAgent:
 
         active_provider = thread["active_provider"]
         active_model = thread["active_model"]
+        auto_caps = self._auto_activate_relevant_capabilities(user_text)
+        if auto_caps.get("skills") or auto_caps.get("mcps"):
+            ac_bits: list[str] = []
+            if auto_caps.get("skills"):
+                ac_bits.append("Skills/Plugins: " + ", ".join(auto_caps["skills"]))
+            if auto_caps.get("mcps"):
+                ac_bits.append("MCPs: " + ", ".join(m["id"] for m in auto_caps["mcps"]))
+            emit({"type": "notice", "text": "⚡ Auto-Activated " + " | ".join(ac_bits)})
         sys_prompt = self._build_system_prompt(thread)
 
         cp = self.db.get_task_checkpoint(thread_id)

@@ -2865,6 +2865,10 @@ function openDetail(id, title) {
   } else if (id === "appearance") {
     html += `<div class="sub-card">
       <div class="s-row" style="padding:8px 0">
+        <div><div class="s-name">Zero-Toggle Auto-Capabilities (Skills/MCP/Plugins)</div><div style="font-size:11.5px;color:var(--muted)">Jarvis automatically detects, enables &amp; uses any matching Skill, Plugin, or MCP without manual toggling.</div></div>
+        <label class="switch"><input type="checkbox" ${state.settings.auto_capabilities !== "0" ? "checked" : ""} onchange="toggleSettingFlag('auto_capabilities',this.checked)"><span class="slider"></span></label>
+      </div>
+      <div class="s-row" style="padding:8px 0">
         <span class="s-name">Turbo Auto-Cascade (Ek ke Baad Ek)</span>
         <label class="switch"><input type="checkbox" ${state.settings.auto_switch_enabled !== "0" ? "checked" : ""} onchange="toggleSettingFlag('auto_switch_enabled',this.checked)"><span class="slider"></span></label>
       </div>

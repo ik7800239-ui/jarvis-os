@@ -659,3 +659,115 @@ def load_skill_plugin_detail(item_id: str, kind: str = "") -> dict[str, Any]:
         "scripts": scripts,
         "content": content or (str((match_entry or {}).get("d") or "")),
     }
+
+
+_CAPABILITY_STOPWORDS = {
+    "a", "an", "and", "app", "are", "as", "at", "banao", "banaye", "bhai", "bhi",
+    "build", "by", "can", "chahiye", "code", "create", "de", "do", "for", "from",
+    "hai", "hain", "hello", "help", "hey", "hi", "ho", "how", "i", "in", "is",
+    "iski", "it", "jarvis", "jisse", "ka", "kaam", "kar", "kare", "karna", "karo",
+    "ke", "ki", "ko", "kuch", "kya", "lagao", "like", "make", "me", "mein", "mera",
+    "mere", "mujhe", "my", "nahin", "of", "on", "or", "par", "pe", "please", "run",
+    "se", "set", "start", "taaki", "tarah", "test", "that", "the", "this", "to",
+    "tu", "tum", "use", "using", "wala", "wale", "with", "wo", "ya", "ye", "you",
+    "zarurat", "apni", "apne", "hisab", "khud", "automatic", "auto", "enable", "turn",
+}
+
+_CAPABILITY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "monetag": ("monetag", "ad", "ads", "monetization", "banner", "vignette", "push", "sdk"),
+    "openmontage": ("openmontage", "montage", "reel", "reels", "shorts", "video", "edit"),
+    "remotion": ("remotion", "motion", "animation", "video", "render"),
+    "vercel": ("vercel", "deploy", "hosting"),
+    "github": ("github", "git", "repo", "pr", "issue", "commit"),
+    "supabase": ("supabase", "postgres", "database", "auth", "rls"),
+    "nextjs": ("nextjs", "next", "react", "ssr", "frontend"),
+    "tailwind": ("tailwind", "css", "ui", "styling"),
+    "playwright": ("playwright", "browser", "scrape", "e2e", "automation"),
+    "canva": ("canva", "poster", "thumbnail", "banner", "design"),
+    "figma": ("figma", "mockup", "wireframe", "ui", "design"),
+    "elevenlabs": ("elevenlabs", "voiceover", "dubbing", "tts", "voice", "audio"),
+    "fal": ("fal", "wan", "kling", "veo", "flux"),
+    "stripe": ("stripe", "payment", "checkout", "billing", "subscription"),
+    "cloudflare": ("cloudflare", "worker", "workers", "r2", "wrangler"),
+    "flutter": ("flutter", "dart", "apk", "mobile"),
+    "docker": ("docker", "container", "compose", "kubernetes", "k8s"),
+    "security": ("security", "audit", "owasp", "pentest", "vulnerability"),
+    "tdd": ("tdd", "pytest", "unittest", "vitest", "test"),
+    "instagram": ("instagram", "insta", "reels", "social"),
+    "youtube": ("youtube", "yt", "shorts", "upload", "channel"),
+    "telegram": ("telegram", "miniapp", "bot"),
+    "shopify": ("shopify", "ecommerce", "store"),
+    "notion": ("notion", "docs", "wiki"),
+    "linear": ("linear", "ticket", "sprint"),
+}
+
+
+def extract_capability_keywords(text: str) -> list[str]:
+    """Extract normalized domain keywords & mapped capability anchors from user text."""
+    import re as _re
+    raw_toks = _re.findall(r"[a-z0-9][a-z0-9_.-]{1,32}", (text or "").lower())
+    seen: list[str] = []
+    for tok in raw_toks:
+        clean = tok.strip("._-")
+        if len(clean) < 2 or clean in _CAPABILITY_STOPWORDS:
+            continue
+        if clean not in seen:
+            seen.append(clean)
+        for anchor, triggers in _CAPABILITY_SYNONYMS.items():
+            if clean in triggers and anchor not in seen:
+                seen.append(anchor)
+    return seen[:18]
+
+
+def auto_match_skills_plugins(user_text: str, limit: int = 3) -> list[dict[str, Any]]:
+    """OR-ranked capability matcher across 13,990+ Skills, Plugins & Agents for zero-toggle auto-use."""
+    kws = extract_capability_keywords(user_text)
+    if not kws:
+        return []
+    cat = load_skills_plugins_catalog()
+    items = list(cat.get("items") or [])
+    cap = max(1, min(8, int(limit or 3)))
+    top_repos = {"openmontage", "monetag-tg-sdk", "ecc", "superpowers", "claude-plugins-official", "awesome-openclaw-skills"}
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for it in items:
+        iid = str(it.get("i") or "").lower()
+        nm = str(it.get("n") or "").lower()
+        src = str(it.get("s") or "").lower()
+        cat_s = str(it.get("c") or "").lower()
+        desc = str(it.get("d") or "").lower()
+        sc = 0
+        hits = 0
+        for tk in kws:
+            if iid == tk or nm == tk:
+                sc += 48
+                hits += 1
+            elif f"-{tk}" in nm or f"{tk}-" in nm or f"_{tk}" in nm or f"{tk}_" in nm or tk in iid:
+                sc += 28
+                hits += 1
+            elif tk in nm or tk in src:
+                sc += 18
+                hits += 1
+            elif tk in cat_s:
+                sc += 10
+                hits += 1
+            elif tk in desc and len(tk) >= 4:
+                sc += 6
+                hits += 1
+        if sc >= 28 or (hits >= 2 and sc >= 24):
+            if any(tr in src for tr in top_repos):
+                sc += 6
+            scored.append((sc, {**it, "_score": sc}))
+
+    scored.sort(key=lambda kv: (-kv[0], str(kv[1].get("n") or "").lower()))
+    picked: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for _, ent in scored:
+        key = str(ent.get("i") or ent.get("n") or "").lower()
+        if key in seen_ids:
+            continue
+        seen_ids.add(key)
+        picked.append(ent)
+        if len(picked) >= cap:
+            break
+    return picked

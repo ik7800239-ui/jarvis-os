@@ -18,11 +18,17 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -337,6 +343,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             setDefaultSetting(db, "ai_reply_language", "english");
             setDefaultSetting(db, "token_diet_enabled", "1");
             setDefaultSetting(db, "auto_switch_enabled", "1");
+            setDefaultSetting(db, "auto_capabilities", "1");
             setDefaultSetting(db, "active_provider", "auto");
             setDefaultSetting(db, "active_model", "auto");
             setDefaultSetting(db, "active_agent", "antigravity");
@@ -1640,6 +1647,233 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         cv.put("updated_at", System.currentTimeMillis() / 1000.0);
         getWritableDatabase().insertWithOnConflict("skills", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         return listSkills();
+    }
+
+    public void toggleSkill(String skillIdOrName, boolean enabled) {
+        if (skillIdOrName == null || skillIdOrName.trim().isEmpty()) return;
+        ContentValues cv = new ContentValues();
+        cv.put("enabled", enabled ? 1 : 0);
+        cv.put("updated_at", System.currentTimeMillis() / 1000.0);
+        getWritableDatabase().update("skills", cv, "id=? OR LOWER(name)=LOWER(?)", new String[]{skillIdOrName, skillIdOrName});
+    }
+
+    private static final Set<String> CAP_STOPWORDS = new HashSet<>(Arrays.asList(
+            "a", "an", "and", "app", "are", "as", "at", "banao", "banaye", "bhai", "bhi",
+            "build", "by", "can", "chahiye", "code", "create", "de", "do", "for", "from",
+            "hai", "hain", "hello", "help", "hey", "hi", "ho", "how", "i", "in", "is",
+            "iski", "it", "jarvis", "jisse", "ka", "kaam", "kar", "kare", "karna", "karo",
+            "ke", "ki", "ko", "kuch", "kya", "lagao", "like", "make", "me", "mein", "mera",
+            "mere", "mujhe", "my", "nahin", "of", "on", "or", "par", "pe", "please", "run",
+            "se", "set", "start", "taaki", "tarah", "test", "that", "the", "this", "to",
+            "tu", "tum", "use", "using", "wala", "wale", "with", "wo", "ya", "ye", "you",
+            "zarurat", "apni", "apne", "hisab", "khud", "automatic", "auto", "enable", "turn"
+    ));
+
+    private static final String[][] CAP_SYNONYMS = {
+            {"monetag", "monetag", "ad", "ads", "monetization", "banner", "vignette", "push", "sdk"},
+            {"openmontage", "openmontage", "montage", "reel", "reels", "shorts", "video", "edit"},
+            {"remotion", "remotion", "motion", "animation", "video", "render"},
+            {"vercel", "vercel", "deploy", "hosting"},
+            {"github", "github", "git", "repo", "pr", "issue", "commit"},
+            {"supabase", "supabase", "postgres", "database", "auth", "rls"},
+            {"nextjs", "nextjs", "next", "react", "ssr", "frontend"},
+            {"tailwind", "tailwind", "css", "ui", "styling"},
+            {"playwright", "playwright", "browser", "scrape", "e2e", "automation"},
+            {"canva", "canva", "poster", "thumbnail", "banner", "design"},
+            {"figma", "figma", "mockup", "wireframe", "ui", "design"},
+            {"elevenlabs", "elevenlabs", "voiceover", "dubbing", "tts", "voice", "audio"},
+            {"fal", "fal", "wan", "kling", "veo", "flux"},
+            {"stripe", "stripe", "payment", "checkout", "billing", "subscription"},
+            {"cloudflare", "cloudflare", "worker", "workers", "r2", "wrangler"},
+            {"flutter", "flutter", "dart", "apk", "mobile"},
+            {"docker", "docker", "container", "compose", "kubernetes", "k8s"},
+            {"security", "security", "audit", "owasp", "pentest", "vulnerability"},
+            {"tdd", "tdd", "pytest", "unittest", "vitest", "test"},
+            {"instagram", "instagram", "insta", "reels", "social"},
+            {"youtube", "youtube", "yt", "shorts", "upload", "channel"},
+            {"telegram", "telegram", "miniapp", "bot"},
+            {"shopify", "shopify", "ecommerce", "store"},
+            {"notion", "notion", "docs", "wiki"},
+            {"linear", "linear", "ticket", "sprint"}
+    };
+
+    public List<String> extractCapabilityKeywords(String text) {
+        List<String> seen = new ArrayList<>();
+        if (text == null || text.trim().isEmpty()) return seen;
+        Matcher m = Pattern.compile("[a-z0-9][a-z0-9_.-]{1,32}").matcher(text.toLowerCase(Locale.US));
+        while (m.find()) {
+            String clean = m.group().replaceAll("^[._-]+|[._-]+$", "");
+            if (clean.length() < 2 || CAP_STOPWORDS.contains(clean)) continue;
+            if (!seen.contains(clean)) seen.add(clean);
+            for (String[] row : CAP_SYNONYMS) {
+                String anchor = row[0];
+                for (int i = 1; i < row.length; i++) {
+                    if (clean.equals(row[i])) {
+                        if (!seen.contains(anchor)) seen.add(anchor);
+                        break;
+                    }
+                }
+            }
+            if (seen.size() >= 18) break;
+        }
+        return seen;
+    }
+
+    public JSONObject findMcpServerByIdOrQuery(String sidOrQuery) throws JSONException {
+        if (sidOrQuery == null || sidOrQuery.trim().isEmpty()) return null;
+        JSONObject exact = getMcpServer(sidOrQuery);
+        if (exact != null) return exact;
+        String qLow = sidOrQuery.trim().toLowerCase(Locale.US);
+        JSONArray all = listMcpServers();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject m = all.getJSONObject(i);
+            if (qLow.equals(m.optString("id", "").toLowerCase(Locale.US))
+                    || qLow.equals(m.optString("name", "").toLowerCase(Locale.US))) {
+                return m;
+            }
+        }
+        JSONObject fallback = null;
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject m = all.getJSONObject(i);
+            String mid = m.optString("id", "").toLowerCase(Locale.US);
+            String mname = m.optString("name", "").toLowerCase(Locale.US);
+            if (mid.contains(qLow) || mname.contains(qLow)) {
+                if (m.optBoolean("curated", false)) return m;
+                if (fallback == null) fallback = m;
+            }
+        }
+        return fallback;
+    }
+
+    public JSONObject autoMatchCapabilitiesJson(String userText) throws JSONException {
+        JSONArray activatedSkills = new JSONArray();
+        JSONArray enabledMcps = new JSONArray();
+        if ("0".equals(getSetting("auto_capabilities", "1"))) {
+            return new JSONObject().put("ok", true).put("skills", activatedSkills).put("mcps", enabledMcps);
+        }
+        List<String> kws = extractCapabilityKeywords(userText);
+        if (kws.isEmpty()) {
+            return new JSONObject().put("ok", true).put("skills", activatedSkills).put("mcps", enabledMcps);
+        }
+
+        // 1) Re-enable matching disabled local SQLite skills
+        Set<String> enabledSkillNames = new HashSet<>();
+        JSONArray localSkills = listSkills();
+        for (int i = 0; i < localSkills.length(); i++) {
+            JSONObject sk = localSkills.getJSONObject(i);
+            String sname = sk.optString("name", "");
+            if (sk.optInt("enabled", 1) == 1) {
+                enabledSkillNames.add(sname.toLowerCase(Locale.US));
+                continue;
+            }
+            String hay = (sname + " " + sk.optString("description", "") + " " + sk.optString("instructions", "")).toLowerCase(Locale.US);
+            for (String tk : kws) {
+                if (hay.contains(tk)) {
+                    toggleSkill(sk.optString("id", sname), true);
+                    enabledSkillNames.add(sname.toLowerCase(Locale.US));
+                    activatedSkills.put(sname);
+                    break;
+                }
+            }
+        }
+
+        // 2) OR-score 13,990+ catalog items and auto-activate top <= 3
+        JSONObject root = loadSkillsCatalogFromAssets();
+        JSONArray items = root.optJSONArray("items");
+        List<int[]> scoredSkills = new ArrayList<>();
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.getJSONObject(i);
+                String iid = it.optString("i", "").toLowerCase(Locale.US);
+                String nm = it.optString("n", "").toLowerCase(Locale.US);
+                String src = it.optString("s", "").toLowerCase(Locale.US);
+                String catS = it.optString("c", "").toLowerCase(Locale.US);
+                String desc = it.optString("d", "").toLowerCase(Locale.US);
+                int sc = 0;
+                int hits = 0;
+                for (String tk : kws) {
+                    if (iid.equals(tk) || nm.equals(tk)) {
+                        sc += 48; hits++;
+                    } else if (nm.contains("-" + tk) || nm.contains(tk + "-") || nm.contains("_" + tk) || nm.contains(tk + "_") || iid.contains(tk)) {
+                        sc += 28; hits++;
+                    } else if (nm.contains(tk) || src.contains(tk)) {
+                        sc += 18; hits++;
+                    } else if (catS.contains(tk)) {
+                        sc += 10; hits++;
+                    } else if (tk.length() >= 4 && desc.contains(tk)) {
+                        sc += 6; hits++;
+                    }
+                }
+                if (sc >= 28 || (hits >= 2 && sc >= 24)) {
+                    if (src.contains("openmontage") || src.contains("monetag-tg-sdk") || src.contains("ecc")
+                            || src.contains("superpowers") || src.contains("claude-plugins-official") || src.contains("awesome-openclaw-skills")) {
+                        sc += 6;
+                    }
+                    scoredSkills.add(new int[]{sc, i});
+                }
+            }
+        }
+        scoredSkills.sort((a, b) -> Integer.compare(b[0], a[0]));
+        int pickCap = 3;
+        Set<String> pickedIds = new HashSet<>();
+        if (items != null) {
+            for (int[] pair : scoredSkills) {
+                if (pickedIds.size() >= pickCap) break;
+                JSONObject it = items.getJSONObject(pair[1]);
+                String iid = it.optString("i", it.optString("n", ""));
+                String sname = it.optString("n", iid);
+                String keyLow = iid.toLowerCase(Locale.US);
+                if (iid.isEmpty() || pickedIds.contains(keyLow)) continue;
+                pickedIds.add(keyLow);
+                if (!enabledSkillNames.contains(sname.toLowerCase(Locale.US))) {
+                    activateCatalogSkillJson(iid, it.optString("k", ""));
+                    enabledSkillNames.add(sname.toLowerCase(Locale.US));
+                }
+                activatedSkills.put(sname);
+            }
+        }
+
+        // 3) Auto-enable top <= 3 matching MCP servers (curated prioritized)
+        JSONArray allMcps = listMcpServers();
+        List<int[]> mcpScored = new ArrayList<>();
+        for (int i = 0; i < allMcps.length(); i++) {
+            JSONObject m = allMcps.getJSONObject(i);
+            if ("builtin".equals(m.optString("transport", ""))) continue;
+            String mid = m.optString("id", "").toLowerCase(Locale.US);
+            String mname = m.optString("name", "").toLowerCase(Locale.US);
+            String catM = m.optString("category", "").toLowerCase(Locale.US);
+            String descM = m.optString("description", "").toLowerCase(Locale.US);
+            boolean curated = m.optBoolean("curated", false);
+            int sc = 0;
+            for (String tk : kws) {
+                if (mid.equals(tk) || mid.equals(tk + "_mcp") || mid.equals(tk + "_api")) sc += 60;
+                else if (mid.contains(tk) || (" " + mname + " ").contains(" " + tk + " ") || mname.contains("(" + tk)) sc += 34;
+                else if (mname.contains(tk)) sc += 22;
+                else if (catM.contains(tk) || (tk.length() >= 4 && descM.contains(tk))) sc += 10;
+            }
+            if (sc >= 28 || (curated && sc >= 22)) {
+                if (curated) sc += 15;
+                mcpScored.add(new int[]{sc, i});
+            }
+        }
+        mcpScored.sort((a, b) -> Integer.compare(b[0], a[0]));
+        int mcpPicked = 0;
+        for (int[] pair : mcpScored) {
+            if (mcpPicked >= 3) break;
+            JSONObject m = allMcps.getJSONObject(pair[1]);
+            String sid = m.optString("id", "");
+            if (sid.isEmpty()) continue;
+            if (!m.optBoolean("enabled", false)) {
+                toggleMcpServer(sid, true);
+            }
+            enabledMcps.put(new JSONObject()
+                    .put("id", sid)
+                    .put("name", m.optString("name", sid))
+                    .put("transport", m.optString("transport", "http")));
+            mcpPicked++;
+        }
+
+        return new JSONObject().put("ok", true).put("skills", activatedSkills).put("mcps", enabledMcps);
     }
 
     private synchronized JSONObject loadSkillsCatalogFromAssets() {
