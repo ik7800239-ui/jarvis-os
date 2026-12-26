@@ -12,6 +12,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import struct
 import subprocess
@@ -23,6 +24,105 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+
+def sync_agy_mcp_config(
+    home: Path | None = None,
+    mcp_entries: list[dict[str, Any]] | None = None,
+    bridge_url: str = "",
+) -> list[str]:
+    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json safely without overwriting existing user entries."""
+    root_home = home or Path.home()
+    resolved_bridge = (bridge_url or "").strip()
+    if not resolved_bridge:
+        url_file = root_home / ".jarvis-bridge" / "url"
+        if url_file.is_file():
+            try:
+                resolved_bridge = url_file.read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+    if not resolved_bridge:
+        resolved_bridge = "http://127.0.0.1:18765"
+    mcp_endpoint = resolved_bridge.rstrip("/")
+    if not mcp_endpoint.endswith("/mcp"):
+        mcp_endpoint += "/mcp"
+
+    targets = [
+        root_home / ".gemini" / "config" / "mcp_config.json",
+        root_home / ".gemini" / "antigravity" / "mcp_config.json",
+    ]
+    written: list[str] = []
+    for cfg_path in targets:
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            data: dict[str, Any] = {}
+            if cfg_path.is_file() and cfg_path.stat().st_size > 0:
+                try:
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+            servers["jarvis_os"] = {"serverUrl": mcp_endpoint, "disabled": False}
+            for ent in mcp_entries or []:
+                if not isinstance(ent, dict):
+                    continue
+                sid = str(ent.get("id") or "").strip()
+                tr = str(ent.get("transport") or "http").strip().lower()
+                cu = str(ent.get("command_or_url") or "").strip()
+                tok = str(ent.get("token") or "").strip()
+                if not sid or not cu or tr == "builtin":
+                    continue
+                if tr == "http" and cu.startswith(("http://", "https://")):
+                    rec: dict[str, Any] = {"serverUrl": cu, "disabled": False}
+                    if tok:
+                        rec["headers"] = {"Authorization": f"Bearer {tok}"}
+                    servers[sid] = rec
+                elif tr == "stdio":
+                    try:
+                        argv = shlex.split(cu)
+                    except Exception:
+                        argv = cu.split()
+                    if argv:
+                        rec_s: dict[str, Any] = {"command": argv[0], "args": argv[1:], "disabled": False}
+                        if tok:
+                            rec_s["env"] = {"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok}
+                        servers[sid] = rec_s
+            data["mcpServers"] = servers
+            tmp = cfg_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cfg_path)
+            written.append(str(cfg_path))
+        except Exception:
+            continue
+
+    # Ensure config.json permits mcp(*) when empty or missing
+    cfg_main = root_home / ".gemini" / "config" / "config.json"
+    try:
+        cfg_main.parent.mkdir(parents=True, exist_ok=True)
+        cur_cfg: dict[str, Any] = {}
+        if cfg_main.is_file() and cfg_main.stat().st_size > 0:
+            try:
+                loaded_c = json.loads(cfg_main.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded_c, dict):
+                    cur_cfg = loaded_c
+            except Exception:
+                cur_cfg = {}
+        us = cur_cfg.get("userSettings") if isinstance(cur_cfg.get("userSettings"), dict) else {}
+        gpg = us.get("globalPermissionGrants") if isinstance(us.get("globalPermissionGrants"), dict) else {}
+        allow = list(gpg.get("allow") or [])
+        if "mcp(*)" not in allow:
+            allow.append("mcp(*)")
+            gpg["allow"] = allow
+            us["globalPermissionGrants"] = gpg
+            cur_cfg["userSettings"] = us
+            cfg_main.write_text(json.dumps(cur_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return written
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
@@ -903,6 +1003,41 @@ class AgyManager:
                 job["pid"] = 0
             self._persist_job(job_id)
 
+    def sync_mcp_config(
+        self,
+        db: Any = None,
+        vault: Any = None,
+        extra_mcps: list[dict[str, Any]] | None = None,
+        bridge_url: str = "",
+    ) -> list[str]:
+        entries: list[dict[str, Any]] = list(extra_mcps or [])
+        if db is not None and not entries:
+            try:
+                for m in db.list_mcp_servers():
+                    if not m.get("enabled") or m.get("transport") == "builtin":
+                        continue
+                    sid = str(m.get("id") or "")
+                    tok = ""
+                    if vault is not None:
+                        tok = (
+                            (vault.get_platform_secret(f"mcp:{sid}") or {}).get("token")
+                            or (vault.get_oauth_token(sid) or {}).get("access_token")
+                            or (vault.get_platform_secret(sid) or {}).get("token")
+                            or ""
+                        )
+                    if m.get("curated") or bool(tok) or sid.startswith("mcp_"):
+                        entries.append({
+                            "id": sid,
+                            "transport": m.get("transport", "http"),
+                            "command_or_url": m.get("command_or_url", ""),
+                            "token": tok,
+                        })
+                    if len(entries) >= 48:
+                        break
+            except Exception:
+                pass
+        return sync_agy_mcp_config(home=self.home, mcp_entries=entries, bridge_url=bridge_url)
+
     def start_job(
         self,
         prompt: str,
@@ -910,12 +1045,14 @@ class AgyManager:
         model: str = "",
         effort: str = "",
         conversation_id: str = "",
+        extra_mcps: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         agy_bin = find_agy_binary()
         if not agy_bin:
             return {"ok": False, "error": "agy CLI not installed"}
         if not self.is_signed_in():
             return {"ok": False, "error": "Antigravity not signed in. Open Account & CLI -> Google Sign-In."}
+        self.sync_mcp_config(extra_mcps=extra_mcps)
         clean_mod = (model or "gemini-4-hydrogen-xhigh").strip()
         if clean_mod in ("auto", "default"):
             clean_mod = "gemini-4-hydrogen-xhigh"

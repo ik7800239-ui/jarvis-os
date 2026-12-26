@@ -1744,6 +1744,69 @@ class JarvisCoreTests(unittest.TestCase):
         self.assertIn("AUTONOMOUS ZERO-TOGGLE RULE", sys_p)
         self.assertIn("AUTO-ACTIVATED CAPABILITIES", sys_p)
 
+    def test_ootto_meta_social_mcps_and_agy_mcp_bridge_endpoint(self) -> None:
+        from jarvis_os_core.agy_runner import sync_agy_mcp_config
+
+        mcps = {m["id"]: m for m in self.db.list_mcp_servers()}
+        for sid in ("ootto", "meta_official", "composio_rube", "meta_mcp_server", "ig_mcp", "facebook_pages_mcp", "monetag"):
+            self.assertIn(sid, mcps, f"Missing MCP: {sid}")
+
+        # Auto-match Hinglish social prompt -> enables Meta/Ootto/IG MCPs cleanly
+        self.db.toggle_mcp_server("ootto", False)
+        caps = self.agent._auto_activate_relevant_capabilities("bhai ootto aur instagram facebook page mcp automate kar")
+        m_ids = [m["id"] for m in caps["mcps"]]
+        self.assertTrue(any(x in m_ids for x in ("ootto", "meta_official", "ig_mcp", "facebook_pages_mcp", "composio_rube")), caps)
+
+        # Simulate 0-byte empty Termux mcp_config.json AND existing entries preserved
+        fake_home = Path(self.tmp.name) / "agy_home"
+        cfg_file = fake_home / ".gemini" / "config" / "mcp_config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_bytes(b"")
+        ant_file = fake_home / ".gemini" / "antigravity" / "mcp_config.json"
+        ant_file.parent.mkdir(parents=True, exist_ok=True)
+        ant_file.write_text(json.dumps({"mcpServers": {"keep_me": {"serverUrl": "http://127.0.0.1:9999/mcp"}}}), encoding="utf-8")
+
+        sync_agy_mcp_config(
+            home=fake_home,
+            mcp_entries=[{"id": "ootto", "transport": "http", "command_or_url": "https://mcp.ootto.ai/mcp", "token": "tok_ootto"}],
+            bridge_url="http://127.0.0.1:18765/mcp",
+        )
+        d_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(d_cfg["mcpServers"]["jarvis_os"]["serverUrl"], "http://127.0.0.1:18765/mcp")
+        self.assertEqual(d_cfg["mcpServers"]["ootto"]["headers"]["Authorization"], "Bearer tok_ootto")
+        d_ant = json.loads(ant_file.read_text(encoding="utf-8"))
+        self.assertIn("keep_me", d_ant["mcpServers"])
+        self.assertIn("jarvis_os", d_ant["mcpServers"])
+
+        # Live POST /mcp JSON-RPC test on local server
+        api_srv = create_server(port=0, db=self.db, vault=self.vault)
+        port = api_srv.server_address[1]
+        t = threading.Thread(target=api_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            import urllib.request
+            def _rpc(payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/mcp",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            init_r = _rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(init_r["result"]["serverInfo"]["name"], "jarvis_os")
+            tl_r = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            tnames = [t_["name"] for t_ in tl_r["result"]["tools"]]
+            self.assertIn("jarvis_mcp_search", tnames)
+            self.assertIn("jarvis_create_video", tnames)
+            sr_r = _rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "jarvis_mcp_search", "arguments": {"query": "ootto"}}})
+            self.assertIn("ootto", sr_r["result"]["content"][0]["text"])
+        finally:
+            api_srv.pty_mgr.close_all()
+            api_srv.shutdown()
+            api_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

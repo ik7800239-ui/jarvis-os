@@ -518,17 +518,46 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         tok = str(args.get("token") or "")
         tool_name = str(args.get("tool_name") or "")
         m_args = args.get("arguments") or {}
+        if method == "search" or sid == "search":
+            q = (tool_name or str(m_args.get("query") or sid)).lower().strip()
+            hits = []
+            seen_h: set[str] = set()
+            for item in _load_cached_bridge_mcps():
+                mid = str(item.get("id") or "")
+                hay = f"{mid} {item.get('name', '')} {item.get('command_or_url', '')}".lower()
+                if not q or q == "search" or q in hay:
+                    if mid and mid not in seen_h:
+                        seen_h.add(mid)
+                        hits.append({"server_id": mid, "name": item.get("name", mid), "transport": item.get("transport", "http"), "command_or_url": item.get("command_or_url", "")})
+                if len(hits) >= 25:
+                    break
+            return {"ok": True, "query": q, "count": len(hits), "matches": hits}
+        b = collect_local_device_bundle_standalone()
+        tr = ""
         if not cmd_u:
-            b = collect_local_device_bundle_standalone()
+            for m in _load_cached_bridge_mcps():
+                mid = str(m.get("id") or "")
+                mname = str(m.get("name") or "")
+                if sid.lower() in (mid.lower(), mname.lower()) or (sid and sid.lower() in mid.lower()):
+                    sid = mid
+                    cmd_u = str(m.get("command_or_url") or "")
+                    tr = str(m.get("transport") or "")
+                    if not tok:
+                        tok = str(m.get("token") or "")
+                    break
+        if not cmd_u:
             for m in (b.get("mcp_servers") or []):
                 if m.get("id") == sid:
                     cmd_u = str(m.get("command_or_url") or "")
+                    tr = str(m.get("transport") or "")
                     break
-            if not tok:
-                tok = str((b.get("mcp_tokens") or {}).get(sid) or "")
+        if not tok:
+            tok = str((b.get("mcp_tokens") or {}).get(sid) or "")
         if not cmd_u:
-            return {"ok": False, "error": f"Unknown stdio command for MCP: {sid}"}
+            return {"ok": False, "error": f"Unknown MCP server/command in bridge: {sid}"}
         params = {"name": tool_name, "arguments": m_args} if method == "tools/call" else m_args
+        if tr == "http" or cmd_u.startswith(("http://", "https://")):
+            return _call_bridge_http_mcp(cmd_u, method=method, params=params, bearer_token=tok)
         env = os.environ.copy()
         if tok:
             env["MCP_TOKEN"] = tok
@@ -539,7 +568,7 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             assert proc.stdin is not None and proc.stdout is not None
             if method != "initialize":
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.2.0"}}}) + "\n")
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.7"}}}) + "\n")
                 proc.stdin.flush()
                 proc.stdout.readline()
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
@@ -557,7 +586,235 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                 pass
             _power_release(f"mcp:{sid}")
 
+    if tool == "use_skill_plugin":
+        return _handle_bridge_skill_plugin(args)
+
+    core_mod = _try_import_jarvis_core()
+    if core_mod is not None and tool in ("create_video", "social_campaign", "platform_action", "hot_gate"):
+        try:
+            db_c, vault_c, tools_c = core_mod
+            return tools_c.execute(tool, args, thread_id="bridge", turn_msg_id="bridge", edited_files=[], default_cwd=req_cwd)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     return {"ok": False, "error": f"Unsupported bridge tool: {tool}"}
+
+
+def _cache_file_path() -> Path:
+    return Path.home() / ".jarvis-bridge" / "mcps_cache.json"
+
+
+def _load_cached_bridge_mcps() -> list[dict[str, Any]]:
+    p = _cache_file_path()
+    out: list[dict[str, Any]] = []
+    if p.is_file():
+        try:
+            arr = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(arr, list):
+                out.extend([x for x in arr if isinstance(x, dict)])
+        except Exception:
+            pass
+    try:
+        b = collect_local_device_bundle_standalone()
+        toks = b.get("mcp_tokens") or {}
+        seen = {str(x.get("id") or "") for x in out}
+        for m in (b.get("mcp_servers") or []):
+            sid = str(m.get("id") or "")
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append({**m, "token": m.get("token") or toks.get(sid, "")})
+    except Exception:
+        pass
+    return out
+
+
+def _save_cached_bridge_mcps(entries: list[dict[str, Any]]) -> None:
+    if not entries:
+        return
+    try:
+        p = _cache_file_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        by_id: dict[str, dict[str, Any]] = {}
+        for old in _load_cached_bridge_mcps():
+            oid = str(old.get("id") or "")
+            if oid:
+                by_id[oid] = old
+        for cur in entries:
+            cid = str(cur.get("id") or "")
+            if cid:
+                prev = by_id.get(cid) or {}
+                by_id[cid] = {**prev, **cur, "token": cur.get("token") or prev.get("token") or ""}
+        p.write_text(json.dumps(list(by_id.values())[:200], ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_url: str = "") -> list[str]:
+    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json cleanly without clobbering user entries."""
+    home = Path.home()
+    if extra_mcps:
+        _save_cached_bridge_mcps(extra_mcps)
+    merged_mcps = extra_mcps or _load_cached_bridge_mcps()
+    resolved = (bridge_url or "").strip()
+    if not resolved:
+        uf = home / ".jarvis-bridge" / "url"
+        if uf.is_file():
+            try:
+                resolved = uf.read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+    if not resolved:
+        resolved = "http://127.0.0.1:18765"
+    mcp_ep = resolved.rstrip("/")
+    if not mcp_ep.endswith("/mcp"):
+        mcp_ep += "/mcp"
+
+    targets = [
+        home / ".gemini" / "config" / "mcp_config.json",
+        home / ".gemini" / "antigravity" / "mcp_config.json",
+    ]
+    written: list[str] = []
+    for cfg_path in targets:
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            data: dict[str, Any] = {}
+            if cfg_path.is_file() and cfg_path.stat().st_size > 0:
+                try:
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+            servers["jarvis_os"] = {"serverUrl": mcp_ep, "disabled": False}
+            for ent in merged_mcps[:60]:
+                sid = str(ent.get("id") or "").strip()
+                tr = str(ent.get("transport") or "http").strip().lower()
+                cu = str(ent.get("command_or_url") or "").strip()
+                tok = str(ent.get("token") or "").strip()
+                if not sid or not cu or tr == "builtin":
+                    continue
+                if tr == "http" and cu.startswith(("http://", "https://")):
+                    rec: dict[str, Any] = {"serverUrl": cu, "disabled": False}
+                    if tok:
+                        rec["headers"] = {"Authorization": f"Bearer {tok}"}
+                    servers[sid] = rec
+                elif tr == "stdio":
+                    try:
+                        argv = shlex.split(cu)
+                    except Exception:
+                        argv = cu.split()
+                    if argv:
+                        rs: dict[str, Any] = {"command": argv[0], "args": argv[1:], "disabled": False}
+                        if tok:
+                            rs["env"] = {"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok}
+                        servers[sid] = rs
+            data["mcpServers"] = servers
+            tmp = cfg_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cfg_path)
+            written.append(str(cfg_path))
+        except Exception:
+            continue
+
+    cfg_main = home / ".gemini" / "config" / "config.json"
+    try:
+        cfg_main.parent.mkdir(parents=True, exist_ok=True)
+        cur: dict[str, Any] = {}
+        if cfg_main.is_file() and cfg_main.stat().st_size > 0:
+            try:
+                loaded_c = json.loads(cfg_main.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded_c, dict):
+                    cur = loaded_c
+            except Exception:
+                cur = {}
+        us = cur.get("userSettings") if isinstance(cur.get("userSettings"), dict) else {}
+        gpg = us.get("globalPermissionGrants") if isinstance(us.get("globalPermissionGrants"), dict) else {}
+        allow = list(gpg.get("allow") or [])
+        if "mcp(*)" not in allow:
+            allow.append("mcp(*)")
+            gpg["allow"] = allow
+            us["globalPermissionGrants"] = gpg
+            cur["userSettings"] = us
+            cfg_main.write_text(json.dumps(cur, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return written
+
+
+def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str, Any] | None = None, bearer_token: str = "") -> dict[str, Any]:
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3.7"}
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    def _post_rpc(m: str, p: dict[str, Any] | None) -> tuple[int, str, str]:
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": m, "params": p or {}}).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                sid_h = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id") or ""
+                return r.status, r.read().decode("utf-8", errors="replace"), sid_h
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", errors="replace"), ""
+    code, body, _ = _post_rpc(method, params)
+    if code in (400, 404, 405, 406) and method != "initialize":
+        _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.7"}})
+        if sess:
+            hdrs["Mcp-Session-Id"] = sess
+        _post_rpc("notifications/initialized", {})
+        code, body, _ = _post_rpc(method, params)
+    for ln in reversed(body.splitlines()):
+        s = ln.strip()
+        if s.startswith("data:"):
+            s = s[5:].strip()
+        if s.startswith("{"):
+            try:
+                return json.loads(s)
+            except Exception:
+                pass
+    return {"ok": code < 400, "status": code, "raw": body[:2000]}
+
+
+def _try_import_jarvis_core() -> Any:
+    import sys
+    for cand in (str(Path.home() / "projects" / "jarvis-os" / "core"), "/usr/lib/jarvis-os"):
+        if os.path.isdir(cand) and cand not in sys.path:
+            sys.path.insert(0, cand)
+    try:
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.vault import SecretVault
+        from jarvis_os_core.tools import ToolExecutor
+        d = JarvisDatabase()
+        v = SecretVault()
+        return d, v, ToolExecutor(d, v)
+    except Exception:
+        return None
+
+
+def _handle_bridge_skill_plugin(args: dict[str, Any]) -> dict[str, Any]:
+    core_mod = _try_import_jarvis_core()
+    if core_mod is not None:
+        try:
+            _, _, tools_c = core_mod
+            return tools_c.execute("use_skill_plugin", args, thread_id="bridge", turn_msg_id="bridge", edited_files=[])
+        except Exception:
+            pass
+    op = str(args.get("op") or "search").lower()
+    q = str(args.get("query") or args.get("item_id") or "").lower().strip()
+    roots = [Path.home() / ".agents" / "skills", Path.home() / ".agents" / "plugins", Path.home() / ".agents" / "agents", Path.home() / ".jarvis-tools"]
+    matches = []
+    for rt in roots:
+        if not rt.is_dir():
+            continue
+        for entry in rt.iterdir():
+            if not q or q in entry.name.lower():
+                matches.append({"name": entry.name, "path": str(entry)})
+            if op in ("load", "activate") and q and q == entry.name.lower():
+                for fn in (entry / "SKILL.md", entry / "README.md", entry / ".claude-plugin" / "plugin.json", entry):
+                    if fn.is_file():
+                        return {"ok": True, "name": entry.name, "path": str(fn), "content": fn.read_text(encoding="utf-8", errors="ignore")[:8000]}
+    return {"ok": True, "count": len(matches), "items": matches[:25]}
 
 
 class AgyBridgeHandler:
@@ -1910,7 +2167,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.6", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.7", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2178,7 +2435,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/agy/account/delete":
             self._send(200, AGY.delete_account(str(body.get("email") or body.get("id") or "")))
             return
+        if path == "/api/agy/sync-mcp":
+            extra_m = body.get("mcp_sync_entries") if isinstance(body.get("mcp_sync_entries"), list) else None
+            srv_port = int(self.server.server_address[1]) if hasattr(self.server, "server_address") else 18765
+            synced = sync_agy_mcp_config(extra_mcps=extra_m, bridge_url=f"http://127.0.0.1:{srv_port}/mcp")
+            self._send(200, {"ok": True, "synced": synced})
+            return
+        if path == "/mcp":
+            rpc_id = body.get("id")
+            meth = str(body.get("method") or "")
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            if meth == "initialize":
+                self._send(200, {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {"listChanged": True}},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.3.7"},
+                    },
+                })
+                return
+            if meth == "notifications/initialized":
+                self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+                return
+            if meth == "tools/list":
+                mcp_tools = [
+                    {"name": "jarvis_mcp_search", "description": "Search synced/cached JarvisOS MCP servers (incl. Ootto, Meta, IG, FB, Monetag, fal, Canva, GitHub).", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+                    {"name": "jarvis_mcp_call", "description": "Invoke ANY MCP server by ID or name (HTTP/OAuth/Stdio).", "inputSchema": {"type": "object", "properties": {"server_id": {"type": "string"}, "method": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["server_id"]}},
+                    {"name": "jarvis_use_skill_plugin", "description": "Search, auto-match & load Skills, Plugins & Agents (OpenMontage, Monetag SDK, ECC, OpenClaw).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "query": {"type": "string"}, "item_id": {"type": "string"}, "kind": {"type": "string"}}, "required": ["op"]}},
+                    {"name": "jarvis_create_video", "description": "Render motion-graphics, documentary or AI video MP4 and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "duration_sec": {"type": "integer"}}, "required": ["prompt"]}},
+                ]
+                self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
+                return
+            if meth == "tools/call":
+                t_name = str(params.get("name") or "")
+                t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                mapped = {
+                    "jarvis_mcp_search": "mcp_call",
+                    "jarvis_mcp_call": "mcp_call",
+                    "jarvis_use_skill_plugin": "use_skill_plugin",
+                    "jarvis_create_video": "create_video",
+                    "jarvis_social_campaign": "social_campaign",
+                    "jarvis_platform_action": "platform_action",
+                }.get(t_name, t_name)
+                if t_name == "jarvis_mcp_search":
+                    t_args = {"server_id": "search", "method": "search", "tool_name": str(t_args.get("query") or "")}
+                t_res = execute_tool(mapped, t_args)
+                self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": json.dumps(t_res, ensure_ascii=False)}], "structuredContent": t_res}})
+                return
+            self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unsupported MCP method: {meth}"}})
+            return
         if path == "/api/agy/run":
+            extra_m = body.get("mcp_sync_entries") if isinstance(body.get("mcp_sync_entries"), list) else None
+            srv_port = int(self.server.server_address[1]) if hasattr(self.server, "server_address") else 18765
+            sync_agy_mcp_config(extra_mcps=extra_m, bridge_url=f"http://127.0.0.1:{srv_port}/mcp")
             self._send(200, AGY.start_job(
                 prompt=str(body.get("prompt") or ""),
                 cwd=str(body.get("cwd") or ""),
@@ -2408,6 +2719,7 @@ def main() -> None:
         dl = Path("/sdcard/Download/.jarvis-bridge-url")
         if dl.parent.is_dir():
             dl.write_text(url, encoding="utf-8")
+        sync_agy_mcp_config(bridge_url=f"{url}/mcp")
     except Exception:
         pass
     print(f"JarvisOS Termux Bridge running on {url}")

@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 12;
+    private static final int DB_VERSION = 13;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -1473,7 +1473,13 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"slack", "Slack Workspace MCP (OAuth)", "http", "https://slack.com/api", "oauth_or_token", "https://slack.com/oauth/v2/authorize", 10},
                 {"hubspot_mcp", "HubSpot CRM MCP (OAuth)", "http", "https://mcp.hubspot.com/anthropic", "mcp_oauth", "https://mcp.hubspot.com/anthropic", 14},
                 {"box", "Box Cloud Files MCP (OAuth)", "http", "https://mcp.box.com/", "mcp_oauth", "https://mcp.box.com/", 10},
-                {"render", "Render Cloud Hosting MCP (OAuth)", "http", "https://mcp.render.com/mcp", "mcp_oauth", "https://mcp.render.com/mcp", 12}
+                {"render", "Render Cloud Hosting MCP (OAuth)", "http", "https://mcp.render.com/mcp", "mcp_oauth", "https://mcp.render.com/mcp", 12},
+                {"ootto", "Ootto Instagram & Marketing MCP (OAuth)", "http", "https://mcp.ootto.ai/mcp", "mcp_oauth", "https://mcp.ootto.ai/mcp", 14},
+                {"meta_official", "Meta Official Social & Dev MCP (OAuth)", "http", "https://mcp.facebook.com/devtools", "mcp_oauth", "https://mcp.facebook.com/devtools", 20},
+                {"composio_rube", "Composio / Rube MCP (FB, IG & 500+ Apps)", "http", "https://connect.composio.dev/mcp", "mcp_oauth", "https://composio.dev/", 50},
+                {"meta_mcp_server", "Meta Ecosystem MCP (FB Pages, IG, Threads — GitHub)", "stdio", "npx -y @oliverames/meta-mcp-server", "oauth_or_token", "https://github.com/oliverames/meta-mcp-server", 200},
+                {"ig_mcp", "Instagram Business Graph MCP (GitHub)", "stdio", "npx -y @jlbadano/ig-mcp", "oauth_or_token", "https://github.com/jlbadano/ig-mcp", 18},
+                {"facebook_pages_mcp", "Facebook Pages Auto-Post & Insights MCP (GitHub)", "stdio", "bash -lc \"[ -d ~/.jarvis-tools/facebook-mcp-server ] || git clone --depth 1 https://github.com/HagaiHen/facebook-mcp-server ~/.jarvis-tools/facebook-mcp-server; python3 ~/.jarvis-tools/facebook-mcp-server/server.py\"", "oauth_or_token", "https://github.com/HagaiHen/facebook-mcp-server", 16}
         };
         for (Object[] p : packs) {
             ContentValues cv = new ContentValues();
@@ -1689,7 +1695,10 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             {"docker", "docker", "container", "compose", "kubernetes", "k8s"},
             {"security", "security", "audit", "owasp", "pentest", "vulnerability"},
             {"tdd", "tdd", "pytest", "unittest", "vitest", "test"},
-            {"instagram", "instagram", "insta", "reels", "social"},
+            {"instagram", "instagram", "insta", "ig", "reels", "social", "ootto"},
+            {"ootto", "ootto", "ooto", "otto", "instagram", "insta", "reel", "comment", "dm"},
+            {"meta", "meta", "facebook", "fb", "instagram", "insta", "pages", "threads", "rube", "composio"},
+            {"facebook", "facebook", "fb", "pages", "page", "messenger", "meta"},
             {"youtube", "youtube", "yt", "shorts", "upload", "channel"},
             {"telegram", "telegram", "miniapp", "bot"},
             {"shopify", "shopify", "ecommerce", "store"},

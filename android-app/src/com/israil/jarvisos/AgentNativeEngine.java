@@ -84,7 +84,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.3.6";
+    public static final String BRIDGE_VERSION = "8.3.7";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -4575,6 +4575,42 @@ public class AgentNativeEngine {
                     promptSb.append("\n[Reply language preference: ").append(lang).append("]");
                 }
 
+                JSONArray mcpSyncEntries = new JSONArray();
+                try {
+                    Set<String> seenSync = new HashSet<>();
+                    Set<String> autoSyncIds = new HashSet<>();
+                    if (turnAutoCaps != null && turnAutoCaps.has("mcps")) {
+                        JSONArray aM = turnAutoCaps.optJSONArray("mcps");
+                        if (aM != null) {
+                            for (int i = 0; i < aM.length(); i++) {
+                                String aid = aM.optJSONObject(i) != null ? aM.optJSONObject(i).optString("id", "") : "";
+                                if (!aid.isEmpty()) autoSyncIds.add(aid);
+                            }
+                        }
+                    }
+                    JSONArray allMcps = db.listMcpServers();
+                    for (int i = 0; i < allMcps.length(); i++) {
+                        JSONObject m = allMcps.optJSONObject(i);
+                        if (m == null || !m.optBoolean("enabled", false) || "builtin".equals(m.optString("transport", ""))) continue;
+                        String msid = m.optString("id", "");
+                        if (msid.isEmpty() || seenSync.contains(msid)) continue;
+                        String mtok = db.getMcpAuthToken(msid);
+                        if (autoSyncIds.contains(msid) || m.optBoolean("curated", false) || !mtok.isEmpty() || msid.startsWith("mcp_")) {
+                            seenSync.add(msid);
+                            mcpSyncEntries.put(new JSONObject()
+                                    .put("id", msid)
+                                    .put("name", m.optString("name", msid))
+                                    .put("transport", m.optString("transport", "http"))
+                                    .put("command_or_url", m.optString("command_or_url", ""))
+                                    .put("token", mtok));
+                        }
+                        if (mcpSyncEntries.length() >= 48) break;
+                    }
+                    if (!savedConvId.isEmpty() || mcpSyncEntries.length() > 0) {
+                        promptSb.append("\n[JarvisOS MCP Bridge Live: `jarvis_os` MCP synced in ~/.gemini/config/mcp_config.json with `jarvis_mcp_search`, `jarvis_mcp_call`, `jarvis_use_skill_plugin`, `jarvis_create_video`, `jarvis_social_campaign`, `jarvis_platform_action` + enabled external MCPs]");
+                    }
+                } catch (Exception ignored) {}
+
                 emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
                         .put("step", 1).put("model", usedModel));
 
@@ -4584,7 +4620,8 @@ public class AgentNativeEngine {
                         .put("cwd", db.getSetting("terminal_cwd", ""))
                         .put("model", mappedModel)
                         .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high"), effectiveModelForEffort))
-                        .put("conversation_id", savedConvId);
+                        .put("conversation_id", savedConvId)
+                        .put("mcp_sync_entries", mcpSyncEntries);
                 JSONObject startRes = bridgePostAt(jobBridgeUrl, "/api/agy/run", startReq, 8000);
                 String jobId = startRes.optString("job_id", "");
                 if (!startRes.optBoolean("ok", false) || jobId.isEmpty()) {

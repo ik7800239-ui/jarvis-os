@@ -161,6 +161,38 @@ class JarvisAgent:
         self._turn_auto_caps = summary
         return summary
 
+    def _collect_agy_sync_mcps(self) -> list[dict[str, Any]]:
+        """Gather curated/auto-enabled/vaulted MCP entries to sync into ~/.gemini/config/mcp_config.json."""
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        auto_ids = {str(m.get("id") or "") for m in ((self._turn_auto_caps or {}).get("mcps") or [])}
+        try:
+            for m in self.db.list_mcp_servers():
+                if not m.get("enabled") or m.get("transport") == "builtin":
+                    continue
+                sid = str(m.get("id") or "")
+                if not sid or sid in seen:
+                    continue
+                tok = (
+                    (self.vault.get_platform_secret(f"mcp:{sid}") or {}).get("token")
+                    or self.vault.get_oauth_token(sid)
+                    or (self.vault.get_platform_secret(sid) or {}).get("token")
+                    or ""
+                )
+                if sid in auto_ids or m.get("curated") or bool(tok) or sid.startswith("mcp_"):
+                    seen.add(sid)
+                    out.append({
+                        "id": sid,
+                        "transport": str(m.get("transport") or "http"),
+                        "command_or_url": str(m.get("command_or_url") or ""),
+                        "token": str(tok or ""),
+                    })
+                if len(out) >= 48:
+                    break
+        except Exception:
+            pass
+        return out
+
     def _build_system_prompt(self, thread: dict[str, Any]) -> str:
         reply_lang = self.db.get_setting("ai_reply_language", "hinglish")
         active_agent = self.db.get_setting("active_agent", "antigravity")
@@ -430,6 +462,8 @@ class JarvisAgent:
             or (active_agent == "antigravity" and active_provider in ("auto", "antigravity", "agy", "google_oauth", ""))
         )
         if use_agy and self.agy.is_signed_in():
+            sync_mcps = self._collect_agy_sync_mcps()
+            self.agy.sync_mcp_config(db=self.db, vault=self.vault, extra_mcps=sync_mcps)
             agy_conv_key = f"agy_conv:{thread_id}"
             agy_conv_id = self.db.get_setting(agy_conv_key, "")
             hist_digest = ""
@@ -438,10 +472,18 @@ class JarvisAgent:
                 if len(prior) > 1:
                     hist_lines = [f"{m['role'].upper()}: {str(m['content'])[:320]}" for m in prior[:-1]]
                     hist_digest = "\n[Recent Chat Memory]\n" + "\n".join(hist_lines) + "\n"
+            cap_note = ""
+            if auto_caps.get("skills") or auto_caps.get("mcps"):
+                cap_note = (
+                    f"\n[JarvisOS Auto-Activated & Synced to mcp_config.json] "
+                    f"Skills: {', '.join(auto_caps.get('skills') or [])}; "
+                    f"MCPs: {', '.join(m['id'] for m in (auto_caps.get('mcps') or []))}; "
+                    f"Bridge MCP `jarvis_os` active with `jarvis_mcp_call`, `jarvis_use_skill_plugin`, `jarvis_create_video`."
+                )
             agy_prompt = (
                 f"{sys_prompt}{hist_digest}\n[User Message]\n{enriched_text}"
                 if not agy_conv_id
-                else f"[Pinned Goal: {pinned_goal}]\n{enriched_text}"
+                else f"[Pinned Goal: {pinned_goal}]{cap_note}\n{enriched_text}"
             )
             effort = self.db.get_setting("thinking_level", "extra_high").replace("extra_high", "xhigh").replace("fast", "low")
             agy_res = self.agy.run_sync(

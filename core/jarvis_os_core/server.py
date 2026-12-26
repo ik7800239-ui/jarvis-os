@@ -17,7 +17,7 @@ from typing import Any
 
 from . import __version__
 from .agent import JarvisAgent
-from .agy_runner import find_agy_binary
+from .agy_runner import find_agy_binary, sync_agy_mcp_config
 from .antigem_sync import export_antigem_chat, list_antigem_sessions
 from .brain_sync import export_backup_archive, sync_brain
 from .cloud_sync import cloud_login_and_sync, cloud_sync_now, get_cloud_status
@@ -91,7 +91,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.3.6",
+                        "bridge_version": "8.3.7",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -593,13 +593,74 @@ def create_server(
                     self._send_json(200, agent.agy.delete_account(str(body.get("email") or body.get("id") or "")))
                     return
                 if path == "/api/agy/run":
+                    extra_mcps = body.get("mcp_sync_entries") if isinstance(body.get("mcp_sync_entries"), list) else None
+                    srv_port = int(self.server.server_address[1]) if hasattr(self.server, "server_address") else 18765
+                    agent.agy.sync_mcp_config(db=db_inst, vault=vault_inst, extra_mcps=extra_mcps or agent._collect_agy_sync_mcps(), bridge_url=f"http://127.0.0.1:{srv_port}/mcp")
                     self._send_json(200, agent.agy.start_job(
                         prompt=str(body.get("prompt") or ""),
                         cwd=str(body.get("cwd") or ""),
                         model=str(body.get("model") or ""),
                         effort=str(body.get("effort") or ""),
                         conversation_id=str(body.get("conversation_id") or ""),
+                        extra_mcps=extra_mcps,
                     ))
+                    return
+                if path == "/api/agy/sync-mcp":
+                    extra_mcps = body.get("mcp_sync_entries") if isinstance(body.get("mcp_sync_entries"), list) else None
+                    srv_port = int(self.server.server_address[1]) if hasattr(self.server, "server_address") else 18765
+                    paths_w = agent.agy.sync_mcp_config(db=db_inst, vault=vault_inst, extra_mcps=extra_mcps or agent._collect_agy_sync_mcps(), bridge_url=f"http://127.0.0.1:{srv_port}/mcp")
+                    self._send_json(200, {"ok": True, "synced": paths_w})
+                    return
+                if path == "/mcp":
+                    rpc_id = body.get("id")
+                    meth = str(body.get("method") or "")
+                    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                    if meth == "initialize":
+                        self._send_json(200, {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {"tools": {"listChanged": True}},
+                                "serverInfo": {"name": "jarvis_os", "version": __version__},
+                            },
+                        })
+                        return
+                    if meth == "notifications/initialized":
+                        self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+                        return
+                    if meth == "tools/list":
+                        mcp_tools = [
+                            {"name": "jarvis_mcp_search", "description": "Search ALL 11,044+ JarvisOS MCP servers (incl. Ootto, Meta, IG, FB, Monetag, fal, Canva, GitHub, Vercel).", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+                            {"name": "jarvis_mcp_call", "description": "Invoke ANY MCP server by ID or name (disabled MCPs auto-enable cleanly on demand!).", "inputSchema": {"type": "object", "properties": {"server_id": {"type": "string"}, "method": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["server_id"]}},
+                            {"name": "jarvis_use_skill_plugin", "description": "Search, auto-match, load & activate ANY of 13,997+ Awesome Skills, Plugins & Agents (incl. OpenMontage, Monetag SDK, ECC, OpenClaw).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "query": {"type": "string"}, "item_id": {"type": "string"}, "kind": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["op"]}},
+                            {"name": "jarvis_create_video", "description": "Generate crisp motion-graphics, documentary or AI video MP4 in ~/media_vault and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "scenes": {"type": "array", "items": {"type": "object"}}, "custom_html": {"type": "string"}, "duration_sec": {"type": "integer"}, "aspect": {"type": "integer"}, "count": {"type": "integer"}, "schedule_daily": {"type": "boolean"}}, "required": ["prompt"]}},
+                            {"name": "jarvis_social_campaign", "description": "Run Instagram (instagrapi) & YouTube daily campaign/uploads.", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "topic": {"type": "string"}, "count": {"type": "integer"}, "platforms": {"type": "string"}}, "required": ["op"]}},
+                            {"name": "jarvis_platform_action", "description": "Call GitHub, Vercel, or Monetag SSP Publisher API v5 using Vault credentials.", "inputSchema": {"type": "object", "properties": {"platform": {"type": "string"}, "endpoint": {"type": "string"}, "method": {"type": "string"}}, "required": ["platform", "endpoint"]}},
+                        ]
+                        self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
+                        return
+                    if meth == "tools/call":
+                        t_name = str(params.get("name") or "")
+                        t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                        mapped_tool = {
+                            "jarvis_mcp_search": "mcp_call",
+                            "jarvis_mcp_call": "mcp_call",
+                            "jarvis_use_skill_plugin": "use_skill_plugin",
+                            "jarvis_create_video": "create_video",
+                            "jarvis_social_campaign": "social_campaign",
+                            "jarvis_platform_action": "platform_action",
+                        }.get(t_name, t_name)
+                        if t_name == "jarvis_mcp_search":
+                            t_args = {"server_id": "search", "method": "search", "tool_name": str(t_args.get("query") or "")}
+                        t_res = agent.tools.execute(mapped_tool, t_args, thread_id="mcp", turn_msg_id="mcp", edited_files=[])
+                        self._send_json(200, {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"content": [{"type": "text", "text": json.dumps(t_res, ensure_ascii=False)}], "structuredContent": t_res},
+                        })
+                        return
+                    self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unsupported MCP method: {meth}"}})
                     return
                 if path == "/api/agy/stop":
                     self._send_json(200, agent.agy.stop_job(str(body.get("job_id") or body.get("id") or "")))
@@ -676,6 +737,7 @@ def serve_forever(host: str = "127.0.0.1", port: int = 18765) -> None:
         dl = Path("/sdcard/Download/.jarvis-bridge-url")
         if dl.parent.is_dir():
             dl.write_text(url, encoding="utf-8")
+        srv.agent.agy.sync_mcp_config(db=srv.agent.db, vault=srv.agent.vault, extra_mcps=srv.agent._collect_agy_sync_mcps(), bridge_url=f"{url}/mcp")
     except Exception:
         pass
     print(f"JarvisOS Bridge Server listening on {url}")
