@@ -239,6 +239,7 @@ class JarvisDatabase:
                     "auth_type": m.get("auth_type", "none"),
                     "oauth_url": m.get("oauth_url", ""),
                     "category": m.get("category", "ai"),
+                    "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
                     "description": m.get("description", m.get("name", "")),
                     "icon_url": m.get("icon_url", ""),
                     "curated": bool(m.get("curated", False)),
@@ -251,21 +252,23 @@ class JarvisDatabase:
                 """,
                 mcp_rows,
             )
-            for m in BUILTIN_MCP_PACKS:
-                tr = m.get("transport", "builtin")
-                cmd_u = m.get("command_or_url") or f"builtin://{m['id']}"
-                meta = json.dumps({
+            curated_updates = [
+                (m["name"], json.dumps({
                     "auth_type": m.get("auth_type", "none"),
                     "oauth_url": m.get("oauth_url", ""),
-                    "category": "builtin" if tr == "builtin" else "curated",
-                    "description": m["name"],
+                    "category": m.get("category", "ai"),
+                    "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
+                    "description": m.get("description", m.get("name", "")),
+                    "icon_url": m.get("icon_url", ""),
                     "curated": True,
-                })
-                if m.get("auth_type") in ("mcp_oauth", "google_oauth"):
-                    conn.execute(
-                        "UPDATE mcp_servers SET command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
-                        (cmd_u, meta, m["id"]),
-                    )
+                }), m["id"])
+                for m in load_full_mcp_catalog() if m.get("curated")
+            ]
+            if curated_updates:
+                conn.executemany(
+                    "UPDATE mcp_servers SET name = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                    curated_updates,
+                )
             defaults = {
                 "theme_id": "starry_night",
                 "theme_mode": "dark",
@@ -916,6 +919,7 @@ class JarvisDatabase:
             d["auth_type"] = env.get("auth_type", "oauth_or_token" if d.get("transport") == "http" else "none")
             d["oauth_url"] = env.get("oauth_url", "")
             d["category"] = env.get("category", "builtin" if d.get("transport") == "builtin" else "ai")
+            d["pricing_tier"] = env.get("pricing_tier", "free" if d["auth_type"] == "none" else "freemium")
             d["description"] = env.get("description", d.get("name", ""))
             d["icon_url"] = env.get("icon_url", "")
             d["curated"] = bool(env.get("curated", False))

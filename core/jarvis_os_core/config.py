@@ -223,7 +223,7 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
     },
     {
         "id": "ollama",
-        "name": "Ollama / Local Server",
+        "name": "Ollama / Local Server (4GB+ RAM)",
         "short": "Ollama",
         "color": "#A3A3A3",
         "logo": "ollama",
@@ -231,9 +231,14 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
         "auth_type": "local",
         "base_url": "http://127.0.0.1:11434/v1",
         "models_url": "http://127.0.0.1:11434/api/tags",
-        "default_model": "qwen2.5-coder:7b",
+        "default_model": "qwen2.5:3b",
         "fallback_models": [
-            {"id": "qwen2.5-coder:7b", "name": "Qwen 2.5 Coder 7B (Local)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "qwen2.5:3b", "name": "Qwen 2.5 3B (4GB RAM Safe)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "qwen2.5-coder:3b", "name": "Qwen 2.5 Coder 3B (4GB RAM)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "qwen2.5:1.5b", "name": "Qwen 2.5 1.5B (2GB-4GB RAM)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "llama3.2:3b", "name": "Llama 3.2 3B (4GB RAM Tools)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
+            {"id": "gemma2:2b", "name": "Gemma 2 2B (3GB-4GB RAM)", "context": 8192, "tools": False, "vision": False, "tier": "fast"},
+            {"id": "qwen2.5-coder:7b", "name": "Qwen 2.5 Coder 7B (8GB+ RAM)", "context": 32768, "tools": True, "vision": False, "tier": "fast"},
         ],
         "priority": 13,
     },
@@ -414,6 +419,12 @@ BUILTIN_MCP_PACKS: list[dict[str, Any]] = [
     {"id": "figma", "name": "Figma Design MCP (OAuth / Token)", "tools_count": 14, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.figma.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.figma.com/mcp"},
     {"id": "canva", "name": "Canva Design Studio MCP (OAuth)", "tools_count": 12, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.canva.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.canva.com/mcp"},
     {"id": "huggingface", "name": "HuggingFace Models & Spaces MCP (OAuth)", "tools_count": 18, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://huggingface.co/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://huggingface.co/mcp"},
+    {"id": "fal", "name": "fal.ai Video & Image MCP (OAuth — Wan/Kling/Veo/LTX)", "tools_count": 12, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.fal.ai/mcp-relay", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.fal.ai/mcp-relay"},
+    {"id": "replicate", "name": "Replicate Video & AI MCP (OAuth — Wan2.2/LTX)", "tools_count": 14, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.replicate.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.replicate.com/mcp"},
+    {"id": "runway", "name": "Runway Gen-3/Gen-4 Video MCP (OAuth)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.runwayml.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.runwayml.com/mcp"},
+    {"id": "higgsfield", "name": "Higgsfield Cinema Video MCP (OAuth)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.higgsfield.ai/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.higgsfield.ai/mcp"},
+    {"id": "heygen", "name": "HeyGen AI Avatar Video MCP (OAuth)", "tools_count": 12, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.heygen.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.heygen.com/mcp"},
+    {"id": "apipod", "name": "APIPod 270+ Video/Image MCP (OAuth — Wan/Veo/Kling)", "tools_count": 14, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://api.apipod.ai/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://api.apipod.ai/mcp"},
     {"id": "supabase", "name": "Supabase Postgres & Edge MCP (OAuth)", "tools_count": 20, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.supabase.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.supabase.com/mcp"},
     {"id": "stripe", "name": "Stripe Payments & Invoices MCP (OAuth)", "tools_count": 16, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.stripe.com/", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.stripe.com/"},
     {"id": "atlassian", "name": "Atlassian Jira & Confluence MCP (OAuth)", "tools_count": 20, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.atlassian.com/v1/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.atlassian.com/v1/mcp"},
@@ -440,6 +451,14 @@ BUILTIN_MCP_PACKS: list[dict[str, Any]] = [
     {"id": "hubspot_mcp", "name": "HubSpot CRM MCP (OAuth)", "tools_count": 14, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.hubspot.com/anthropic", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.hubspot.com/anthropic"},
     {"id": "box", "name": "Box Cloud Files MCP (OAuth)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.box.com/", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.box.com/"},
     {"id": "render", "name": "Render Cloud Hosting MCP (OAuth)", "tools_count": 12, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.render.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.render.com/mcp"},
+    {"id": "elevenlabs", "name": "ElevenLabs Voice & Audio MCP (API Key)", "tools_count": 16, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.elevenlabs.io/mcp", "auth_type": "oauth_or_token", "oauth_url": "https://elevenlabs.io/app/settings/api-keys"},
+    {"id": "razorpay", "name": "Razorpay India Payments MCP (OAuth)", "tools_count": 16, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.razorpay.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.razorpay.com/mcp"},
+    {"id": "shopify_catalog", "name": "Shopify Global Catalog MCP (Zero-Auth)", "tools_count": 6, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://catalog.shopify.com/api/ucp/mcp", "auth_type": "none"},
+    {"id": "adweave_meta", "name": "AdWeave Meta / FB / IG Ads MCP (Token)", "tools_count": 14, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.adweave.ai/mcp", "auth_type": "oauth_or_token", "oauth_url": "https://adweave.ai"},
+    {"id": "monetag", "name": "Monetag Publisher MCP (OAuth / Token)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.monetag.com", "auth_type": "oauth_or_token", "oauth_url": "https://monetag.com/"},
+    {"id": "monetag_api", "name": "Monetag SSP Publisher API v5 (Token)", "tools_count": 8, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://api.monetag.com/v5", "auth_type": "oauth_or_token", "oauth_url": "https://monetag.com/"},
+    {"id": "playwright_mcp", "name": "Playwright Browser MCP (Zero-Auth Stdio)", "tools_count": 20, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y @playwright/mcp@latest", "auth_type": "none"},
+    {"id": "minimax_mcp", "name": "MiniMax Hailuo Video & Voice MCP (API Key)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "uvx minimax-mcp", "auth_type": "oauth_or_token"},
 ]
 
 PET_PRESETS: list[dict[str, Any]] = [
@@ -499,3 +518,144 @@ def load_full_mcp_catalog() -> list[dict[str, Any]]:
         except Exception:
             pass
     return BUILTIN_MCP_PACKS
+
+
+@functools.lru_cache(maxsize=1)
+def load_skills_plugins_catalog() -> dict[str, Any]:
+    """Load the 13,990+ Skills, Plugins, Specialist Agents & Top GitHub Packs catalog."""
+    cat_path = Path(__file__).with_name("skills_plugins_catalog.json.gz")
+    if cat_path.is_file():
+        try:
+            with gzip.open(cat_path, "rt", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                return data
+        except Exception:
+            pass
+    return {"stats": {"total": 0, "skills": 0, "plugins": 0, "agents": 0, "repos": 0}, "repos": [], "items": []}
+
+
+def get_skills_catalog_summary() -> dict[str, Any]:
+    cat = load_skills_plugins_catalog()
+    return {
+        "stats": dict(cat.get("stats") or {}),
+        "repos": list(cat.get("repos") or []),
+    }
+
+
+def search_skills_catalog(
+    query: str = "",
+    kind: str = "all",
+    limit: int = 40,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Fast token-based search over bundled Skills, Plugins & Agents plus local ~/.agents overrides."""
+    cat = load_skills_plugins_catalog()
+    items = list(cat.get("items") or [])
+    q_low = str(query or "").strip().lower()
+    k_low = str(kind or "all").strip().lower()
+    toks = [t for t in q_low.split() if t]
+    cap = max(1, min(100, int(limit or 40)))
+    off = max(0, int(offset or 0))
+
+    matched: list[tuple[int, dict[str, Any]]] = []
+    for it in items:
+        ik = str(it.get("k") or "skill").lower()
+        if k_low not in ("", "all") and ik != k_low:
+            continue
+        if not toks:
+            matched.append((1, it))
+            continue
+        iid = str(it.get("i") or "").lower()
+        nm = str(it.get("n") or "").lower()
+        src = str(it.get("s") or "").lower()
+        desc = str(it.get("d") or "").lower()
+        cat_s = str(it.get("c") or "").lower()
+        score = 0
+        ok_all = True
+        for tk in toks:
+            if iid == tk or nm == tk:
+                score += 40
+            elif tk in iid or tk in nm:
+                score += 18
+            elif tk in src or tk in cat_s:
+                score += 10
+            elif tk in desc:
+                score += 5
+            else:
+                ok_all = False
+                break
+        if ok_all:
+            matched.append((score, it))
+
+    if toks:
+        matched.sort(key=lambda kv: (-kv[0], str(kv[1].get("n") or "").lower()))
+    page = [m[1] for m in matched[off : off + cap]]
+    return {
+        "ok": True,
+        "total": len(matched),
+        "offset": off,
+        "limit": cap,
+        "items": page,
+        "stats": dict(cat.get("stats") or {}),
+    }
+
+
+def load_skill_plugin_detail(item_id: str, kind: str = "") -> dict[str, Any]:
+    """Resolve full SKILL.md / plugin.json / agent.md content from local disk or catalog."""
+    target = str(item_id or "").strip()
+    if not target:
+        return {"ok": False, "error": "item_id required"}
+    t_low = target.lower()
+    k_low = str(kind or "").strip().lower()
+    home = Path.home()
+
+    candidates: list[Path] = [
+        home / ".agents" / "skills" / target / "SKILL.md",
+        home / ".agents" / "plugins" / target / ".claude-plugin" / "plugin.json",
+        home / ".agents" / "plugins" / target / "plugin.json",
+        home / ".agents" / "plugins" / target / "README.md",
+        home / ".agents" / "agents" / f"{target}.md",
+        home / ".jarvis-tools" / target / "SKILL.md",
+        home / ".jarvis-tools" / target / "README.md",
+    ]
+    cat = load_skills_plugins_catalog()
+    match_entry: dict[str, Any] | None = None
+    for it in cat.get("items") or []:
+        if k_low and str(it.get("k") or "").lower() != k_low:
+            continue
+        if str(it.get("i") or "").lower() == t_low or str(it.get("n") or "").lower() == t_low:
+            match_entry = it
+            break
+    if not match_entry:
+        sr = search_skills_catalog(target, kind or "all", limit=1, offset=0)
+        if sr.get("items"):
+            match_entry = sr["items"][0]
+
+    if match_entry and match_entry.get("l"):
+        lp = Path(str(match_entry["l"]))
+        candidates.insert(0, lp / "SKILL.md" if lp.is_dir() else lp)
+        if lp.is_dir():
+            candidates.insert(1, lp / ".claude-plugin" / "plugin.json")
+            candidates.insert(2, lp / "plugin.json")
+            candidates.insert(3, lp / "README.md")
+
+    content = ""
+    scripts: list[str] = []
+    resolved_path = ""
+    for cand in candidates:
+        if cand.is_file():
+            resolved_path = str(cand)
+            content = cand.read_text(encoding="utf-8", errors="replace")[:16000]
+            sdir = cand.parent / "scripts"
+            if sdir.is_dir():
+                scripts = sorted(p.name for p in sdir.iterdir())[:25]
+            break
+
+    return {
+        "ok": bool(match_entry or content),
+        "entry": match_entry or {"i": target, "n": target, "k": kind or "skill"},
+        "resolved_path": resolved_path,
+        "scripts": scripts,
+        "content": content or (str((match_entry or {}).get("d") or "")),
+    }

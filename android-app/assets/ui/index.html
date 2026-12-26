@@ -846,6 +846,10 @@
     <span id="icDrSync" style="display:inline-flex"></span>
     <span>Import AntiGem Chats</span>
   </button>
+  <button class="btn-ghost" id="btnDrCloudSync" style="width:100%;min-height:36px;margin-top:6px;font-size:12px;justify-content:space-between;padding:6px 10px" onclick="toggleDrawer(false);openDetail('cloud_sync','Email Cloud Sync')">
+    <span id="drCloudLabel">☁ Email Sync: Sign In</span>
+    <span style="color:#38BDF8;font-weight:700">Chats + MCPs</span>
+  </button>
 
   <div id="threadsList" style="flex:1;overflow-y:auto"></div>
 
@@ -944,7 +948,7 @@ const DEFAULT_AGENTS = [
   {id:"gemini_cli",name:"Gemini CLI",subtitle:"Open-Source • Google/Gemini BYOK API or Termux gemini CLI",auth_type:"google_oauth_or_cli",badge:"Open-Source",kind:"open_source",cli:"gemini",supports_oauth:true,connected:false}
 ];
 
-let state = { settings:{}, providers:[], catalog_stats:{providers:333,models:10365}, agents:DEFAULT_AGENTS, mcp_servers:[], saved_accounts:[], skills:[], slash_commands:[], recent_checkpoints:[], platforms_summary:{}, permissions:{all_files_granted:false,overlay_granted:false,accessibility_enabled:false}, cliCaps:{}, agyStatus:null, threads:[], memories:[], notes:[], queue:[], attachments:[], currentThreadId:null, currentMsgs:[], generating:false, backendFilter:"all", groupByProj:false, modelFilterMode:"connected" };
+let state = { settings:{}, providers:[], catalog_stats:{providers:333,models:10365}, skills_catalog_stats:{total:13997,skills:12396,plugins:548,agents:1053,repos:22}, featured_skill_repos:[], cloud_auth:{logged_in:false,email:""}, agents:DEFAULT_AGENTS, mcp_servers:[], saved_accounts:[], skills:[], slash_commands:[], recent_checkpoints:[], platforms_summary:{}, permissions:{all_files_granted:false,overlay_granted:false,accessibility_enabled:false}, cliCaps:{}, agyStatus:null, threads:[], memories:[], notes:[], queue:[], attachments:[], currentThreadId:null, currentMsgs:[], generating:false, backendFilter:"all", groupByProj:false, modelFilterMode:"connected" };
 let petPhase = 0;
 
 function ico(name, sz, col) {
@@ -1108,6 +1112,9 @@ function boot() {
     state.settings = d.settings || {};
     state.providers = d.providers || [];
     state.catalog_stats = d.catalog_stats || state.catalog_stats;
+    state.skills_catalog_stats = d.skills_catalog_stats || state.skills_catalog_stats;
+    state.featured_skill_repos = d.featured_skill_repos || [];
+    state.cloud_auth = d.cloud_auth || state.cloud_auth;
     state.agents = (d.agents && d.agents.length) ? d.agents : DEFAULT_AGENTS;
     state.mcp_servers = d.mcp_servers || [];
     state.saved_accounts = d.saved_accounts || [];
@@ -1131,6 +1138,7 @@ function boot() {
   else selectThread(state.threads[0].id);
   renderNotes();
   renderSettingsHome();
+  updateDrawerCloudLabel();
   try { const rawAd = callBridge("getAdsStatusJson"); if (rawAd) window._adsStatus = JSON.parse(rawAd); } catch(e) {}
   renderDrawerSponsorCard();
   callBridge("probeTerminalCapsAsync");
@@ -2583,6 +2591,8 @@ function renderSettingsHome() {
   const agyLbl = (agy.connected && typeof agy.five_hour_left === "number")
     ? (`5h ${agy.five_hour_left}%`)
     : ((state.cliCaps && state.cliCaps.agy_version) ? state.cliCaps.agy_version : (activeGoogle ? "Signed in" : "Setup"));
+  const cl = state.cloud_auth || {};
+  const skSt = state.skills_catalog_stats || {total:13997};
 
   const cards = [
     [
@@ -2596,16 +2606,17 @@ function renderSettingsHome() {
       {id:"pc_connect", ic:ico("monitor",18,"#22D3EE"), bg:"rgba(34,211,238,0.14)", name:"Connect to PC", val:pcOn ? "On" : "Off", dot:pcOn}
     ],
     [
+      {id:"cloud_sync", ic:ico("globe",18,"#22D3EE"), bg:"rgba(34,211,238,0.18)", name:"Email Cloud Sync (Web + App)", val:cl.logged_in ? (cl.email || "Synced") : "Sign In", dot:!!cl.logged_in},
       {id:"agents", ic:ico("bot",18,"#818CF8"), bg:"rgba(99,102,241,0.22)", name:"Agents", val:(curAg ? curAg.name : "Antigravity"), dot:connCount > 0},
       {id:"antigravity_hub", ic:agentSvg("antigravity",19), bg:"rgba(99,102,241,0.16)", name:"Antigravity", val:agyLbl, dot:!!(bridgeOn || activeGoogle || gOauthDone)},
       {id:"providers", ic:ico("sparkle",18,"#38BDF8"), bg:"rgba(59,130,246,0.18)", name:"Providers & Models Hub", val:(state.catalog_stats.providers||333) + " Prov • " + connCount + " ON", dot:connCount > 0},
-      {id:"account_cli", ic:agentSvg("claude_code",20), bg:"rgba(249,115,22,0.18)", name:"Account & CLI", val:activeGoogle ? activeGoogle.email.split("@")[0] : (claudeDone ? "Signed in" : "Setup"), dot:!!(activeGoogle || claudeDone || gOauthDone)},
+      {id:"account_cli", ic:agentSvg("claude_code",20), bg:"rgba(249,115,22,0.18)", name:"Account & CLI", val:cl.logged_in ? cl.email.split("@")[0] : (activeGoogle ? activeGoogle.email.split("@")[0] : (claudeDone ? "Signed in" : "Setup")), dot:!!(cl.logged_in || activeGoogle || claudeDone || gOauthDone)},
       {id:"platforms", ic:ico("users",18,"#94A3B8"), bg:"rgba(148,163,184,0.18)", name:"Platforms Vault", val:platCount ? (platCount + " saved") : "Setup", dot:platCount > 0},
       {id:"jarvis_voice", ic:ico("mic",18,"#10B981"), bg:"rgba(16,185,129,0.18)", name:"Jarvis Voice", val:voiceOn ? "On" : "Off", dot:voiceOn && !!perm.mic_granted}
     ],
     [
       {id:"plugins", ic:ico("puzzle",18,"#F59E0B"), bg:"rgba(245,158,11,0.18)", name:"MCP Servers & OAuth", val:(state.mcp_servers||[]).length + "+ MCP • " + enabledMcpCount + " ON", dot:enabledMcpCount > 0},
-      {id:"skills_plugins", ic:ico("sparkle",18,"#FACC15"), bg:"rgba(250,204,21,0.16)", name:"Skills & Plugins", val:(state.skills||[]).length + " skills"},
+      {id:"skills_plugins", ic:ico("sparkle",18,"#FACC15"), bg:"rgba(250,204,21,0.16)", name:"Skills & Plugins", val:(skSt.total||13997).toLocaleString() + "+ • " + (state.skills||[]).length + " ON", dot:(state.skills||[]).length > 0},
       {id:"commands_perms", ic:ico("sliders",18,"#10B981"), bg:"rgba(16,185,129,0.16)", name:"Commands & Permissions", val:(state.settings.command_permission_mode === "restricted" ? "Restricted" : (state.settings.command_permission_mode === "ask" ? "Ask" : "Auto-run")), dot:(state.settings.command_permission_mode || "auto_run") !== "restricted"},
       {id:"slash", ic:ico("bolt",18,"#FACC15"), bg:"rgba(250,204,21,0.18)", name:"Slash Commands", val:(state.slash_commands||[]).length + " cmds"},
       {id:"checkpoints", ic:ico("history",18,"#38BDF8"), bg:"rgba(56,189,248,0.16)", name:"Project checkpoints", val:cpOn ? "On" : "Off", dot:cpOn}
@@ -2691,10 +2702,18 @@ function openDetail(id, title) {
         <span class="s-name">Commands &amp; Permissions</span>
         <span class="s-meta"><span class="${permLbl!=='Restricted'?'dot-live':'dot-off'}"></span>${permLbl} &rsaquo;</span>
       </div>
+      <div class="s-row" onclick="openDetail('hot_gate','Hot-Gate (No-Rebuild Tools & UI)')">
+        <span class="s-badge" style="background:rgba(34,211,238,0.18)">${ico("terminal",18,"#22D3EE")}</span>
+        <span class="s-name">Hot-Gate (No-Rebuild Tools &amp; UI)</span>
+        <span class="s-meta"><span class="dot-live"></span>Open Gate &rsaquo;</span>
+      </div>
     </div>`;
+  } else if (id === "cloud_sync") {
+    html += renderCloudEmailCardHtml();
   } else if (id === "account_cli") {
     const activeAc = (state.saved_accounts || []).find(a => a.is_active);
     const agy = state.agyStatus || {};
+    html += renderCloudEmailCardHtml();
     html += renderAgyLimitsCardHtml(false);
     html += `<div class="sub-card">
       <b>Antigravity CLI (agy) — Terminal Remote Control</b>
@@ -2705,12 +2724,14 @@ function openDetail(id, title) {
         <button class="btn-ind" onclick="runAgyCustom()">Run agy</button>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-ind" onclick="installAgyNativeUi()">Install Native agy (No Termux)</button>
+        <button class="btn-ghost" onclick="runHybridSetupUi(true)">1-Tap Super Setup (Termux+pkg+agy)</button>
         <button class="btn-ghost" onclick="runAgyCheck()">Check updates</button>
-        <button class="btn-ghost" onclick="runAgyCli('install_agy',[])">Install agy</button>
+        <button class="btn-ghost" onclick="runAgyCli('install_agy',[])">Install agy (Bridge)</button>
         <button class="btn-ghost" onclick="wakeTermuxBridge()">Start Termux Bridge</button>
         <button class="btn-ghost" onclick="callBridge('probeTerminalCapsAsync');refreshAgyLimits()">Refresh Status</button>
       </div>
-      <pre id="agyUpdMsg" style="font-size:11.5px;color:var(--cyan);margin-top:8px;white-space:pre-wrap;word-break:break-word;background:rgba(9,13,26,0.6);padding:8px;border-radius:10px;border:1px solid var(--border)">Run any agy command here — executes in Termux via JarvisOS Bridge.</pre>
+      <pre id="agyUpdMsg" style="font-size:11.5px;color:var(--cyan);margin-top:8px;white-space:pre-wrap;word-break:break-word;background:rgba(9,13,26,0.6);padding:8px;border-radius:10px;border:1px solid var(--border)">Tap Install Native agy (works without Termux!) or 1-Tap Super Setup for full Python + Git + Node + FFmpeg + agy.</pre>
     </div>`;
 
     html += `<div class="sub-card"><b>Antigravity Google Account</b>`;
@@ -2731,15 +2752,16 @@ function openDetail(id, title) {
       <button class="btn-ghost" style="flex:1" onclick="startAgyGoogleSignIn(true)">${agy.connected ? "Add Agy Account" : "Continue to Google Antigravity"}</button>
     </div>
     <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px">
-      <b>Google OAuth (YouTube &amp; Workspace)</b>
-      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">1-Tap Chrome Sign-In via JarvisOS verified reverse-DNS scheme (zero Error 400, no Client Secret required) OR sync from JARVIS AI / Desktop Client + Secret.</div>
+      <b>Google OAuth (Clean Login vs YouTube Upload vs Browser Studio)</b>
+      <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px"><b>Clean Login</b> uses basic email/profile only. For 2nd Gmail accounts without Google's unverified OAuth warning (waiting for GCP App Verification), either click <i>Advanced &rarr; Go to app (unsafe)</i> once OR use <b>Open YouTube Studio</b> directly in JarvisOS Browser!</div>
       <input id="gOauthCidIn" class="field" placeholder="Google OAuth Client ID" value="${esc(state.settings.google_oauth_client_id || '')}" />
       <input id="gOauthCsecIn" class="field" type="password" placeholder="Optional Client Secret (required only for Desktop Client IDs)" value="${esc(state.settings.google_oauth_client_secret || '')}" />
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn-ind" style="flex:1" onclick="startGoogleOAuthFlowUi('youtube')">Sign In Google + YouTube</button>
-        <button class="btn-ghost" onclick="syncGoogleCompanionUi()">Sync JARVIS AI Auth</button>
-        <button class="btn-ghost" onclick="startGoogleOAuthFlowUi('jarvis_ai')">Relay via JARVIS AI</button>
-        <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Vault &amp; JSONs</button>
+        <button class="btn-ind" style="flex:1" onclick="startGoogleOAuthFlowUi('basic')">Sign In Google (Clean Login)</button>
+        <button class="btn-ghost" style="flex:1" onclick="startGoogleOAuthFlowUi('youtube')">Sign In YouTube Upload</button>
+        <button class="btn-ghost" style="flex:1" onclick="callBridge('openYoutubeStudioBrowser')">Open YouTube Studio (Browser)</button>
+        <button class="btn-ghost" style="flex:1" onclick="syncGoogleCompanionUi()">Sync JARVIS AI Auth</button>
+        <button class="btn-ghost" style="flex:1" onclick="syncDeviceVaultUi()">Sync Vault &amp; JSONs</button>
       </div>
     </div>
     <div id="gSignMsg" style="font-size:12px;color:var(--cyan);margin-top:7px"></div></div>`;
@@ -2863,6 +2885,36 @@ function openDetail(id, title) {
         <label class="switch"><input type="checkbox" ${state.settings.banking_shield !== "0" ? "checked" : ""} onchange="toggleSettingFlag('banking_shield',this.checked)"><span class="slider"></span></label>
       </div>
     </div>`;
+  } else if (id === "hot_gate") {
+    let hg = {};
+    try { hg = JSON.parse(callBridge("getHotGateStatus") || "{}"); } catch (e) {}
+    const dTools = hg.dynamic_tools || [];
+    const exts = hg.extensions || [];
+    const mApps = hg.mini_apps || [];
+    html += `<div class="sub-card">
+      <b>Open Hot-Gate (Edit JarvisOS Without Rebuilding APK)</b>
+      <div style="font-size:12px;color:var(--muted);margin:6px 0 8px">Live UI: <b>${hg.hot_ui_enabled ? "Custom Override Active" : "Factory Base"}</b> • JS Extensions: <b>${exts.length}</b> • Custom Tools: <b>${dTools.length}</b> • Mini-Apps: <b>${mApps.length}</b><br>Native agy: <b style="color:${hg.agy_native_installed ? '#34D399' : '#FBBF24'}">${hg.agy_native_installed ? esc(hg.agy_native_version || "Ready") : "Not Installed"}</b></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn-ind" onclick="hotGateOpUi('seed_ui',{})">Seed Editable UI</button>
+        <button class="btn-ghost" onclick="hotGateOpUi('reload_ui',{})">Reload Live UI</button>
+        <button class="btn-ghost" style="color:#F87171" onclick="hotGateOpUi('reset_ui',{})">Safe Factory Reset</button>
+      </div>
+    </div>
+    <div class="sub-card">
+      <b>Live Custom System Rules (Applies Instantly Every Turn)</b>
+      <textarea id="hgRulesTxt" class="field" rows="3" style="margin-top:6px" placeholder="Add persistent rules/persona/commands here...">${esc(hg.custom_system_rules || "")}</textarea>
+      <button class="btn-ind" onclick="hotGateOpUi('edit_system_rules',{content:document.getElementById('hgRulesTxt').value})">Save Live Rules</button>
+    </div>
+    <div class="sub-card">
+      <b>Register Runtime Tool (No APK Rebuild!)</b>
+      <input id="hgToolName" class="field" style="margin-top:6px" placeholder="tool_name (lowercase, e.g. check_weather)" />
+      <input id="hgToolDesc" class="field" placeholder="Description for Jarvis AI" />
+      <select id="hgToolType" class="field"><option value="http">HTTP REST / Webhook ({{arg}})</option><option value="shell">Shell Command ({{arg}})</option></select>
+      <input id="hgToolTarget" class="field" placeholder="URL (https://.../{{city}}) or Command (echo {{city}})" />
+      <button class="btn-ind" onclick="hotGateRegisterToolUi()">Save Runtime Tool</button>
+      ${dTools.length ? `<div style="margin-top:10px;font-size:12px"><b>Active Custom Tools:</b>${dTools.map(t => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)"><code>${esc(t.name)} (${esc(t.type||'http')})</code><button class="btn-ghost" style="padding:2px 8px;color:#F87171" onclick="hotGateOpUi('remove_tool',{name:${JSON.stringify(t.name)}})">Del</button></div>`).join("")}</div>` : ""}
+    </div>
+    ${mApps.length ? `<div class="sub-card"><b>Interactive Mini-Apps</b>${mApps.map(a => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border)"><b>${esc(a.slug)}</b><button class="btn-ind" onclick="callBridge('openMiniApp',${JSON.stringify(a.slug)})">Launch</button></div>`).join("")}</div>` : ""}`;
   } else if (id === "files_apps") {
     const batOk = !!perm.battery_ignored;
     html += `<div class="sub-card">
@@ -2940,6 +2992,75 @@ function openDetail(id, title) {
             onclick="selectJarvisVoiceUi('${esc(tProv)}','${esc(elVid)}','${ev}')">${elbl}</button>`
         ).join("")}
       </div>
+      <div style="font-weight:700;font-size:13px;margin:10px 0 6px">Zero-Key Offline Neural AI (Sherpa Piper INT8 &amp; Kokoro-82M)</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">Runs 100% locally offline on CPU (Hindi/Hinglish) — never robotic!</div>
+      <div id="jarvisOfflineVoiceList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
+        ${(() => {
+          let packs = [];
+          try { packs = (JSON.parse(callBridge("getOfflineVoiceStatus") || "{}").packs) || []; } catch(e) {}
+          return packs.map(p => {
+            const pKey = "sherpa_" + p.id;
+            const active = tProv === pKey;
+            return `<button class="${active ? 'btn-ind' : 'btn-ghost'}" style="justify-content:space-between;text-align:left;padding:9px 12px"
+              onclick="installOfflinePackUi('${p.id}','${pKey}')">
+              <span><b>${esc(p.label)}</b><br><span style="font-size:11px;opacity:.85">${p.size_mb} MB · ${p.installed ? 'Ready Offline' : 'Tap to Download'}</span></span>
+              <span>${active ? 'Active' : (p.installed ? 'Use Offline' : 'Get')}</span>
+            </button>`;
+          }).join("");
+        })()}
+      </div>
+      <div id="jarvisOfflineVoiceProg" style="font-size:11.5px;color:var(--cyan);margin-bottom:8px"></div>
+      <div style="font-weight:700;font-size:13px;margin:12px 0 6px">Video Studio &amp; AI Video Generation Engine</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+        ${[
+          ["auto_cascade", "Auto Cascade (AI Video -> Motion + Docu)"],
+          ["html_motion", "HTML5 + WAAPI Motion Studio"],
+          ["wireflow_video", "Wireflow.ai Motion Workflow"],
+          ["kie_video", "Kie.ai Video (Veo 3.1 / Kling)"],
+          ["wavespeed_video", "WaveSpeed AI (Wan 2.1/3.0)"],
+          ["piapi_video", "PiAPI Video (Kling / Hailuo)"],
+          ["eachlabs_video", "EachLabs Video (Seedance / PixVerse)"],
+          ["fal_video", "fal.ai Video (Wan/Kling/Veo/LTX)"],
+          ["minimax_video", "MiniMax Hailuo Video"],
+          ["302ai_video", "302.AI Video (Wan / Kling)"],
+          ["luma_video", "Luma Dream Machine (Ray 2)"],
+          ["replicate_video", "Replicate Video (Wan2.2/LTX)"],
+          ["gemini_veo", "Google Veo (Gemini Key)"],
+          ["hf_video", "HuggingFace Wan2.1 Video"],
+          ["pollinations_video", "Pollinations AI Video"],
+          ["mcp_video", "Connected Video MCP (OAuth)"],
+          ["documentary_free", "Documentary (Free NASA + Wiki + Archive)"],
+          ["auto2d_pro", "Shotcraft 3D GPU (Offline)"],
+          ["pollinations_motion", "AI Motion Scenes"]
+        ].map(([vp, vlbl]) => {
+          const curVp = state.settings.video_provider || "auto_cascade";
+          return `<button class="${curVp===vp ? 'btn-ind' : 'btn-ghost'}" style="font-size:12px;padding:7px 10px"
+            onclick="state.settings.video_provider='${vp}';callBridge('saveSetting','video_provider','${vp}');showToast('Video Engine: ${vlbl}');openDetail('jarvis_voice','Jarvis Voice')">${vlbl}</button>`;
+        }).join("")}
+      </div>
+      <div style="font-weight:700;font-size:13px;margin:10px 0 6px">AI Video, GIF &amp; Stock Keys (Or Login via Video MCPs)</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">Paste any API key directly in Chat or below — OR connect <b>fal / Replicate / Runway / Higgsfield / APIPod / HuggingFace</b> in MCP Servers using 1-tap Browser OAuth!</div>
+      ${[
+        ["wireflow_api_key", "wireflow", "Wireflow API Key (sk-...) — Remotion Motion Workflow"],
+        ["wireflow_workflow_id", "", "Wireflow Workflow ID (blank = auto-pick Motion Graphic)"],
+        ["kie_api_key", "kie", "Kie.ai API Key (Veo 3.1 / Kling / Wan)"],
+        ["wavespeed_api_key", "wavespeed", "WaveSpeed API Key (wsk_live_... — Wan 2.1 / 3.0)"],
+        ["piapi_api_key", "piapi", "PiAPI X-API-Key (Kling / Hailuo)"],
+        ["eachlabs_api_key", "eachlabs", "EachLabs API Key (smk_... — Seedance / PixVerse)"],
+        ["minimax_api_key", "minimax", "MiniMax Hailuo Key (sk-api-...)"],
+        ["302ai_api_key", "302ai", "302.AI API Key (sk-...)"],
+        ["luma_api_key", "luma", "Luma Dream Machine Key (luma-api-...)"]
+      ].map(([sk, pk, ph]) => `<input class="field" type="${pk ? 'password' : 'text'}" placeholder="${ph}" value="${esc(state.settings[sk] || '')}" onchange="const v=this.value.replace(/\\s+/g,'').trim();state.settings['${sk}']=v;callBridge('saveSetting','${sk}',v);${pk ? `callBridge('savePlatformToken','${pk}',v);` : ''}showToast('${ph.split(' ')[0]} saved')" />`).join("")}
+      <input id="falKeyIn" class="field" type="password" placeholder="fal.ai Key (fal_... or id:secret for Wan/Kling/Veo)" value="${esc(state.settings.fal_api_key || '')}" onchange="state.settings.fal_api_key=this.value.trim();callBridge('saveSetting','fal_api_key',this.value.trim());callBridge('savePlatformToken','fal',this.value.trim());showToast('fal.ai Key saved')" />
+      <input id="falModelIn" class="field" placeholder="fal.ai model (default: fal-ai/wan/v2.2-a14b/text-to-video)" value="${esc(state.settings.fal_video_model || 'fal-ai/wan/v2.2-a14b/text-to-video')}" onchange="state.settings.fal_video_model=this.value.trim();callBridge('saveSetting','fal_video_model',this.value.trim());showToast('fal.ai model saved')" />
+      <input id="repKeyIn" class="field" type="password" placeholder="Replicate Token (r8_... for Wan2.2 / LTX-Video)" value="${esc(state.settings.replicate_api_key || '')}" onchange="state.settings.replicate_api_key=this.value.trim();callBridge('saveSetting','replicate_api_key',this.value.trim());callBridge('savePlatformToken','replicate',this.value.trim());showToast('Replicate Key saved')" />
+      <input id="pollVidKeyIn" class="field" type="password" placeholder="Pollinations Video Key (enter.pollinations.ai — Veo/Wan/Seedance)" value="${esc(state.settings.pollinations_api_key || '')}" onchange="state.settings.pollinations_api_key=this.value.trim();callBridge('saveSetting','pollinations_api_key',this.value.trim());callBridge('savePlatformToken','pollinations',this.value.trim());showToast('Pollinations Video Key saved')" />
+      <input id="hfVidModelIn" class="field" placeholder="HuggingFace Video Model (Wan-AI/Wan2.1-T2V-1.3B)" value="${esc(state.settings.hf_video_model || 'Wan-AI/Wan2.1-T2V-1.3B')}" onchange="state.settings.hf_video_model=this.value.trim();callBridge('saveSetting','hf_video_model',this.value.trim());showToast('HF Video model saved')" />
+      <input id="veoModelIn" class="field" placeholder="Google Veo Model (veo-2.0-generate-001 or veo-3.0-generate-001)" value="${esc(state.settings.veo_model || 'veo-2.0-generate-001')}" onchange="state.settings.veo_model=this.value.trim();callBridge('saveSetting','veo_model',this.value.trim());showToast('Veo model saved')" />
+      <input id="klipyKeyIn" class="field" type="password" placeholder="Klipy GIF/Sticker API Key (optional)" value="${esc(state.settings.klipy_api_key || '')}" onchange="state.settings.klipy_api_key=this.value.trim();callBridge('saveSetting','klipy_api_key',this.value.trim());callBridge('savePlatformToken','klipy',this.value.trim());showToast('Klipy GIF Key saved')" />
+      <input id="giphyKeyIn" class="field" type="password" placeholder="Giphy GIF/Sticker API Key (optional)" value="${esc(state.settings.giphy_api_key || '')}" onchange="state.settings.giphy_api_key=this.value.trim();callBridge('saveSetting','giphy_api_key',this.value.trim());callBridge('savePlatformToken','giphy',this.value.trim());showToast('Giphy GIF Key saved')" />
+      <input id="pexelsKeyIn" class="field" type="password" placeholder="Pexels HD Video Key (optional)" value="${esc(state.settings.pexels_api_key || '')}" onchange="state.settings.pexels_api_key=this.value.trim();callBridge('saveSetting','pexels_api_key',this.value.trim());callBridge('savePlatformToken','pexels',this.value.trim());showToast('Pexels Key saved')" />
+      <input id="pixabayKeyIn" class="field" type="password" placeholder="Pixabay Video Key (optional)" value="${esc(state.settings.pixabay_api_key || '')}" onchange="state.settings.pixabay_api_key=this.value.trim();callBridge('saveSetting','pixabay_api_key',this.value.trim());callBridge('savePlatformToken','pixabay',this.value.trim());showToast('Pixabay Key saved')" />
       <div style="font-weight:700;font-size:13px;margin:10px 0 6px">Optional ElevenLabs API Key (<code>sk_...</code>)</div>
       <input id="elKeyIn" class="field" type="password" placeholder="Paste ElevenLabs sk_... key (or paste directly in Chat)" />
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
@@ -2950,24 +3071,76 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "skills_plugins") {
-    html += `<div class="sub-card"><b>+ Install GitHub Repo as On-Demand Skill / Tool</b>
-      <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Clones/downloads repo into <code>~/.jarvis-tools</code> and saves it as a Skill — Jarvis ONLY uses it when you ask.</div>
-      <input id="gitRepoUrl" class="field" placeholder="https://github.com/owner/repo" />
-      <input id="gitRepoName" class="field" placeholder="Tool / Skill name (optional)" />
-      <input id="gitRepoHint" class="field" placeholder="When to use it (e.g. PDF extract, scraper...)" />
-      <input id="gitRepoSetup" class="field" placeholder="Optional setup cmd (e.g. pip install -r requirements.txt)" />
-      <button class="btn-ind" onclick="installGitToolUi()">Install Repo as Skill</button>
-      <div id="gitInstMsg" style="font-size:12px;color:var(--cyan);margin-top:6px"></div>
+    const st = state.skills_catalog_stats || {total:13997,skills:12396,plugins:548,agents:1053,repos:22};
+    const repos = (state.featured_skill_repos && state.featured_skill_repos.length) ? state.featured_skill_repos : FEATURED_SKILL_REPOS_FALLBACK;
+    window._featuredReposList = repos;
+    const attachedSet = new Set((state.skills || []).map(s => String(s.name || "").toLowerCase()));
+    html += `<div class="sub-card" style="border-color:rgba(34,211,238,0.35)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>🌟 ${(st.total || 13997).toLocaleString()}+ Skills, Plugins &amp; Agents</b>
+        <button class="btn-ind" onclick="activateTopSkillsPackUi()">⚡ Activate Top Pack</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:4px">${(st.skills||12396).toLocaleString()} Skills • ${(st.plugins||548).toLocaleString()} Official &amp; Community Plugins • ${(st.agents||1053).toLocaleString()} Agents • ${repos.length} GitHub Repos. Jarvis AI uses <code>use_skill_plugin</code> automatically across ALL of them!</div>
+      <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+        <button id="skf-all" class="btn-ind" onclick="searchSkillsCatalogUi('all',true)">Catalog (${(st.total||13997).toLocaleString()})</button>
+        <button id="skf-skill" class="btn-ghost" onclick="searchSkillsCatalogUi('skill',true)">Skills (${(st.skills||12396).toLocaleString()})</button>
+        <button id="skf-plugin" class="btn-ghost" onclick="searchSkillsCatalogUi('plugin',true)">Plugins (${(st.plugins||548).toLocaleString()})</button>
+        <button id="skf-agent" class="btn-ghost" onclick="searchSkillsCatalogUi('agent',true)">Agents (${(st.agents||1053).toLocaleString()})</button>
+        <button id="skf-repos" class="btn-ghost" onclick="showSkillsSubTab('repos')">Top Repos (${repos.length})</button>
+        <button id="skf-active" class="btn-ghost" onclick="showSkillsSubTab('active')">Active (${(state.skills||[]).length})</button>
+      </div>
+      <input id="skillCatalogSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search 13,997+ skills, plugins, OpenMontage, Monetag, OpenClaw..." oninput="searchSkillsCatalogUi(window._skKindFilter||'all',true)" />
     </div>
-    <div class="sub-card"><b>Add Manual Skill / Instruction Plugin</b>
-      <input id="skName" class="field" style="margin-top:8px" placeholder="Skill name (e.g. Kotlin Clean Code)" />
-      <input id="skDesc" class="field" placeholder="Short summary" />
-      <textarea id="skInstr" class="field" rows="3" placeholder="System instruction appended automatically when enabled..."></textarea>
-      <button class="btn-ind" onclick="addSkillUi()">Save Skill</button>
-    </div>` + ((state.skills||[]).map(s => `<div class="sub-card">
-      <div style="display:flex;justify-content:space-between;align-items:center"><b>${esc(s.name)}</b><button class="btn-ghost" style="color:#F87171" onclick="deleteSkillUi('${esc(s.id)}')">Delete</button></div>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">${esc(s.instructions)}</div>
-    </div>`).join("") || `<div class="sub-card" style="color:var(--muted)">No custom skills added yet.</div>`);
+    <div id="skillsCatalogRoot"></div>
+    <div id="skillsReposSection" style="display:none">
+      <div class="sub-card" style="border-color:rgba(168,85,247,0.35)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>🚀 OpenMontage, Monetag, Awesome Skills &amp; Media Packs (${repos.length})</b>
+          <button class="btn-ind" onclick="attachAllFeaturedPacksUi()">⚡ Attach All</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px">Instant symlink if already cloned in <code>~/projects/</code>, or 1-tap shallow clone into <code>~/.jarvis-tools/</code>:</div>
+        ${repos.map((pk, idx) => {
+          const slug = String(pk.id || pk.url.split("/").pop()).toLowerCase();
+          const isDone = attachedSet.has(String(pk.name||"").toLowerCase()) || attachedSet.has(slug);
+          return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-top:1px solid rgba(148,163,184,0.12)">
+            <div style="min-width:0;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <b style="font-size:12.5px">${esc(pk.name)}</b>
+                ${pk.stars ? `<span style="font-size:10px;background:rgba(250,204,21,0.16);color:#FACC15;padding:1px 6px;border-radius:6px">${esc(pk.stars)}★</span>` : ""}
+                ${isDone ? '<span class="badge-ok">Attached ✅</span>' : ''}
+              </div>
+              <div style="font-size:11px;color:#38BDF8;margin-top:2px">${esc(pk.count_label || "")}</div>
+              <div style="font-size:11px;color:#94A3B8;margin-top:2px;line-height:1.3">${esc(pk.hint || "")}</div>
+            </div>
+            <button class="${isDone ? 'btn-ghost' : 'btn-ind'}" onclick="attachFeaturedPackIdx(${idx})">${isDone ? 'Sync' : '1-Tap Attach'}</button>
+          </div>`;
+        }).join("")}
+      </div>
+    </div>
+    <div id="skillsActiveSection" style="display:none">
+      <div class="sub-card"><b>+ Install GitHub Repo as On-Demand Skill / Tool</b>
+        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Clones/links repo into <code>~/.jarvis-tools</code> and registers it cleanly in Jarvis.</div>
+        <input id="gitRepoUrl" class="field" placeholder="https://github.com/owner/repo" />
+        <input id="gitRepoName" class="field" placeholder="Tool / Skill name (optional)" />
+        <input id="gitRepoHint" class="field" placeholder="When to use it..." />
+        <input id="gitRepoSetup" class="field" placeholder="Optional setup cmd" />
+        <button class="btn-ind" onclick="installGitToolUi()">Install Repo as Skill</button>
+        <div id="gitInstMsg" style="font-size:12px;color:var(--cyan);margin-top:6px"></div>
+      </div>
+      <div class="sub-card"><b>Add Manual Skill / Plugin Instruction</b>
+        <input id="skName" class="field" style="margin-top:8px" placeholder="Skill name" />
+        <input id="skDesc" class="field" placeholder="Short summary" />
+        <textarea id="skInstr" class="field" rows="3" placeholder="System instruction appended automatically..."></textarea>
+        <button class="btn-ind" onclick="addSkillUi()">Save Skill</button>
+      </div>` + ((state.skills||[]).map(s => `<div class="sub-card">
+        <div style="display:flex;justify-content:space-between;align-items:center"><b>${esc(s.name)}</b><button class="btn-ghost" style="color:#F87171" onclick="deleteSkillUi('${esc(s.id)}')">Delete</button></div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px">${esc(s.instructions)}</div>
+      </div>`).join("") || `<div class="sub-card" style="color:var(--muted)">No pinned active skills yet — activate any from Catalog or Top Pack!</div>`) + `
+    </div>`;
+    body.innerHTML = html;
+    searchSkillsCatalogUi("all", true);
+    switchView("setting-detail");
+    return;
   } else if (id === "commands_perms") {
     const pm = state.settings.command_permission_mode || "auto_run";
     html += `<div class="sub-card"><b>Shell &amp; Tool Permission Policy</b>
@@ -3059,27 +3232,38 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "plugins" || id === "mcp") {
-    const totalMcpCnt = (state.mcp_servers || []).length;
-    const connectedMcpCnt = (state.mcp_servers || []).filter(m => m.signed_in).length;
-    const stdioCnt = (state.mcp_servers || []).filter(m => m.transport === "stdio").length;
+    const mcps = state.mcp_servers || [];
+    const totalMcpCnt = mcps.length;
+    const connectedMcpCnt = mcps.filter(m => m.signed_in).length;
+    const freeMcpCnt = mcps.filter(m => (m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid")) === "free").length;
+    const paidMcpCnt = mcps.filter(m => {
+      const t = m.pricing_tier || "";
+      return t === "paid" || t === "freemium" || (m.auth_type && m.auth_type !== "none");
+    }).length;
+    const stdioCnt = mcps.filter(m => m.transport === "stdio").length;
     const idleMode = (state.settings.background_mode || "smart_on_demand") !== "always_alive";
     html += `<div class="sub-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <b>JarvisOS ${totalMcpCnt.toLocaleString()}+ MCP &amp; Tool Hub</b>
+        <b>JarvisOS ${totalMcpCnt.toLocaleString()}+ Global MCP Store</b>
         <span class="badge-ok">${idleMode ? "Zero-Idle · 0% Drain" : "Always Alive"}</span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${stdioCnt} CLI/stdio (${idleMode ? "on-demand wake only" : "bridge active"}) • Cloud RFC 7591 OAuth + Google <code>project-749411115243</code> + Zero-Auth HTTP. Idle MCPs keep 0 background connections.</div>
-      <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${freeMcpCnt} Free • ${paidMcpCnt} Paid/OAuth • ${stdioCnt} CLI/Stdio. Har MCP ki <b>Khasyat</b>, pricing tier &amp; live OAuth 2.1 PKCE included.</div>
+      <div id="mcpFilterPills" style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
         <button class="btn-ind" onclick="callBridge('syncAntigemMcpAsync');showToast('Syncing AntiGem &amp; Device APIs...')">Sync APIs</button>
-        <button class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt})</button>
-        <button class="btn-ghost" onclick="renderMcpCards('open',true)">Zero-Auth</button>
-        <button class="btn-ghost" onclick="renderMcpCards('oauth',true)">OAuth Cloud</button>
-        <button class="btn-ghost" onclick="renderMcpCards('stdio',true)">CLI / Stdio</button>
-        <button class="btn-ghost" onclick="renderMcpCards('connected',true)">Ready (${connectedMcpCnt})</button>
-        <button class="btn-ghost" onclick="renderMcpCards('builtin',true)">Built-in</button>
+        <button class="btn-ind" style="background:linear-gradient(135deg,#0EA5E9,#6366F1)" onclick="searchLiveMcpNow()">🌐 Live Registry</button>
+        <button id="mcpf-all" class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt})</button>
+        <button id="mcpf-free" class="btn-ghost" onclick="renderMcpCards('free',true)">Free (${freeMcpCnt})</button>
+        <button id="mcpf-paid" class="btn-ghost" onclick="renderMcpCards('paid',true)">Paid / OAuth (${paidMcpCnt})</button>
+        <button id="mcpf-video" class="btn-ghost" onclick="renderMcpCards('video',true)">Video &amp; Image</button>
+        <button id="mcpf-social" class="btn-ghost" onclick="renderMcpCards('social',true)">Social / IG / FB</button>
+        <button id="mcpf-dev" class="btn-ghost" onclick="renderMcpCards('dev',true)">Dev &amp; Code</button>
+        <button id="mcpf-connected" class="btn-ghost" onclick="renderMcpCards('connected',true)">Ready (${connectedMcpCnt})</button>
+        <button id="mcpf-stdio" class="btn-ghost" onclick="renderMcpCards('stdio',true)">CLI / Stdio</button>
+        <button id="mcpf-builtin" class="btn-ghost" onclick="renderMcpCards('builtin',true)">Built-in</button>
       </div>
-      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt}+ MCPs (github, youtube, notion, postgres, docker, stripe, figma...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
+      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt}+ MCPs (canva, higgsfield, fal, runway, elevenlabs, insta, youtube, razorpay...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
     </div>
+    <div id="mcpLiveRoot"></div>
     <div id="mcpCardsRoot"></div>
     <div class="sub-card"><b>+ Add Custom MCP Server (HTTP / SSE / Stdio)</b>
       <input id="mcpNewName" class="field" style="margin-top:8px" placeholder="Name (e.g. Stripe MCP)" />
@@ -3182,7 +3366,8 @@ function launchExternalAuth(pid, customUrl) {
     return;
   }
   if (!customUrl && (pid === "google_oauth" || pid === "google" || pid === "youtube" || pid === "google_drive" || pid === "google_search_console" || pid === "stitch")) {
-    startGoogleOAuthFlowUi(pid === "google_oauth" || pid === "youtube" ? "youtube" : "workspace");
+    const scopeMap = {google_oauth: "basic", google: "basic", stitch: "basic", google_search_console: "search_analytics", google_drive: "drive", youtube: "youtube"};
+    startGoogleOAuthFlowUi(scopeMap[pid] || "basic");
     return;
   }
   let url = customUrl || "";
@@ -3480,6 +3665,59 @@ window.onAgyAccountSwitched = function(res) {
   if (el) el.textContent = (res && res.ok) ? ("Switched active agy account to " + (res.email || "")) : ((res && res.error) || "Switch failed");
 };
 
+function installAgyNativeUi() {
+  const el = document.getElementById("agyUpdMsg");
+  const box = document.getElementById("tmxConnBox");
+  if (el) el.textContent = "Starting Zero-Termux Native agy installer (ARM64 + SHA-512)...";
+  if (box) box.innerHTML = `<b>Installing Native Antigravity CLI (No Termux needed)...</b><div id="tmxNativePct" style="font-size:12px;color:var(--cyan);margin-top:6px">Fetching manifest...</div>`;
+  callBridge("installAgyNativeAsync");
+}
+function runHybridSetupUi(includeAgy) {
+  const el = document.getElementById("agyUpdMsg");
+  if (el) el.textContent = "Launching Hybrid 1-Tap Setup (Termux + python/git/node/ffmpeg" + (includeAgy ? " + agy" : "") + ")...";
+  callBridge("launchHybridSetupAsync", !!includeAgy);
+}
+function hotGateOpUi(op, argsObj) {
+  try {
+    const res = JSON.parse(callBridge("hotGateAction", op, JSON.stringify(argsObj || {})) || "{}");
+    showToast(res.ok ? (res.message || ("Hot-Gate " + op + " done!")) : ("Hot-Gate error: " + (res.error || "failed")));
+    openDetail("hot_gate", "Hot-Gate (No-Rebuild Tools & UI)");
+  } catch (e) {}
+}
+function hotGateRegisterToolUi() {
+  const name = (document.getElementById("hgToolName") ? document.getElementById("hgToolName").value : "").trim();
+  const desc = (document.getElementById("hgToolDesc") ? document.getElementById("hgToolDesc").value : "").trim();
+  const kind = (document.getElementById("hgToolType") ? document.getElementById("hgToolType").value : "http").trim();
+  const target = (document.getElementById("hgToolTarget") ? document.getElementById("hgToolTarget").value : "").trim();
+  if (!name || !target) { showToast("Enter tool_name and URL/Command"); return; }
+  const args = { name, description: desc || "Custom tool", tool_type: kind, parameters: { type: "object", properties: { arg: { type: "string" } } } };
+  if (kind === "shell") args.command_template = target;
+  else args.url = target;
+  hotGateOpUi("register_tool", args);
+}
+window.onNativeAgyProgress = function(ev) {
+  const msg = ev ? (`[${ev.pct || 0}%] ${ev.message || ""}`) : "Downloading...";
+  const el = document.getElementById("agyUpdMsg");
+  const pEl = document.getElementById("tmxNativePct");
+  if (el) el.textContent = msg;
+  if (pEl) pEl.textContent = msg;
+};
+window.onNativeAgyDone = function(res) {
+  const msg = (res && (res.output || res.error)) ? (res.output || res.error) : JSON.stringify(res || {});
+  const el = document.getElementById("agyUpdMsg");
+  const pEl = document.getElementById("tmxNativePct");
+  if (el) el.textContent = msg;
+  if (pEl) pEl.textContent = msg;
+  showToast(res && res.ok ? "Antigravity CLI installed cleanly!" : ("Install error: " + (res && res.error || "failed")));
+  callBridge("probeTerminalCapsAsync");
+  if (typeof refreshAgyLimits === "function") refreshAgyLimits();
+};
+window.onHybridSetupDone = function(res) {
+  const el = document.getElementById("agyUpdMsg");
+  if (el && res) el.textContent = res.message || res.output || res.error || "Done";
+  showToast(res && res.ok ? (res.message || "Hybrid setup launched!") : (res && res.error || "Setup issue"));
+  setTimeout(() => callBridge("probeTerminalCapsAsync"), 3500);
+};
 function runAgyCustom() {
   const raw = (document.getElementById("agyCliArgs") ? document.getElementById("agyCliArgs").value : "--version").trim();
   const parts = raw ? raw.split(/\s+/) : ["--version"];
@@ -3595,6 +3833,8 @@ function mcpLogoSvg(m) {
   const brands = [
     ["github", "#1F2937", "#F8FAFC", '<path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49v-1.72c-2.78.62-3.37-1.38-3.37-1.38-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.56 2.35 1.11 2.92.85.09-.67.35-1.11.64-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05a9.35 9.35 0 015 0c1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9v2.82c0 .27.18.59.69.49A10.26 10.26 0 0022 12.26C22 6.58 17.52 2 12 2z" fill="currentColor"/>'],
     ["youtube", "#7F1D1D", "#EF4444", '<rect x="2.5" y="5" width="19" height="14" rx="4" fill="currentColor"/><polygon points="10,9 16,12 10,15" fill="#fff"/>'],
+    ["fal|runway|higgsfield|apipod", "#312E81", "#38BDF8", '<polygon points="9,6 18,12 9,18" fill="currentColor"/><rect x="3" y="4" width="18" height="16" rx="4" stroke="currentColor" stroke-width="1.8" fill="none"/>'],
+    ["replicate", "#18181B", "#F43F5E", '<path d="M5 5h14v3H5zm0 5h14v3H5zm0 5h8v3H5z" fill="currentColor"/>'],
     ["instagram", "#831843", "#F472B6", '<rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="17.2" cy="6.8" r="1.2" fill="currentColor"/>'],
     ["google|gmail|drive|stitch|searchconsole", "#1E3A8A", "#60A5FA", '<path d="M12 11v3.6h5.1c-.2 1.3-1.5 3.8-5.1 3.8-3.1 0-5.6-2.6-5.6-5.8s2.5-5.8 5.6-5.8c1.8 0 2.9.8 3.6 1.4l2.5-2.4C16.5 4.3 14.4 3.4 12 3.4 7.1 3.4 3.2 7.4 3.2 12.4s3.9 9 8.8 9c5.1 0 8.5-3.6 8.5-8.7 0-.6-.1-1-.2-1.5H12z" fill="currentColor"/>'],
     ["vercel", "#0F172A", "#F8FAFC", '<polygon points="12,4 21,19 3,19" fill="currentColor"/>'],
@@ -3628,11 +3868,24 @@ function mcpLogoSvg(m) {
 function renderMcpCards(filterMode, resetPage) {
   window._mcpFilterMode = filterMode || "all";
   if (resetPage || !window._mcpShowLimit) window._mcpShowLimit = 60;
+  document.querySelectorAll("#mcpFilterPills button[id^='mcpf-']").forEach(btn => {
+    const active = btn.id === ("mcpf-" + window._mcpFilterMode);
+    btn.style.borderColor = active ? "#60A5FA" : "";
+    btn.style.background = active ? "rgba(59,130,246,0.2)" : "";
+    btn.style.color = active ? "#F8FAFC" : "";
+  });
   const root = document.getElementById("mcpCardsRoot");
   if (!root) return;
   const q = (document.getElementById("mcpSearchIn") ? document.getElementById("mcpSearchIn").value : "").trim().toLowerCase();
   const list = (state.mcp_servers || []).filter(m => {
-    if (q && !(String(m.name||"").toLowerCase().includes(q) || String(m.id||"").toLowerCase().includes(q) || String(m.description||"").toLowerCase().includes(q) || String(m.category||"").toLowerCase().includes(q) || String(m.command_or_url||"").toLowerCase().includes(q))) return false;
+    const hay = `${m.name||""} ${m.id||""} ${m.description||""} ${m.category||""} ${m.command_or_url||""}`.toLowerCase();
+    if (q && !hay.includes(q)) return false;
+    const tier = m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid");
+    if (filterMode === "free") return tier === "free";
+    if (filterMode === "paid") return tier === "paid" || tier === "freemium" || (m.auth_type && m.auth_type !== "none");
+    if (filterMode === "video") return /video|image|fal|runway|higgsfield|heygen|apipod|replicate|luma|kling|veo|minimax|eachlabs|51studio|clipflare|elevenlabs|audio|canva|figma|design/.test(hay);
+    if (filterMode === "social") return /social|insta|instagram|facebook|meta|youtube|tiktok|twitter|reddit|linkedin|14all|adweave|telegram|whatsapp|discord|slack/.test(hay);
+    if (filterMode === "dev") return m.category === "dev" || m.category === "data" || /github|vercel|cloudflare|supabase|neon|prisma|postgres|docker|sentry|playwright|linear|atlassian|gitmcp|context7/.test(hay);
     if (filterMode === "oauth") return m.auth_type && m.auth_type !== "none";
     if (filterMode === "open") return m.transport === "http" && (!m.auth_type || m.auth_type === "none");
     if (filterMode === "stdio") return m.transport === "stdio";
@@ -3643,30 +3896,48 @@ function renderMcpCards(filterMode, resetPage) {
   const slice = list.slice(0, window._mcpShowLimit);
   let outHtml = slice.map(m => {
     const isAuth = m.auth_type && m.auth_type !== "none";
-    const statusText = m.transport === "stdio"
-      ? "CLI / Stdio MCP (Termux Bridge)"
-      : isAuth
-        ? (m.signed_in ? "Connected / Signed In" : (m.auth_type === "google_oauth" ? "Google OAuth Ready" : "RFC 7591 OAuth / Token"))
-        : (m.transport === "http" ? "Zero-Auth Open MCP" : "Built-in Ready");
+    const tier = m.pricing_tier || (!isAuth ? "free" : "paid");
+    const tierBadge = tier === "free"
+      ? `<span style="font-size:10px;font-weight:700;color:#34D399;background:rgba(52,211,153,0.14);padding:1px 6px;border-radius:6px">FREE</span>`
+      : (tier === "freemium"
+        ? `<span style="font-size:10px;font-weight:700;color:#38BDF8;background:rgba(56,189,248,0.14);padding:1px 6px;border-radius:6px">FREEMIUM</span>`
+        : `<span style="font-size:10px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.14);padding:1px 6px;border-radius:6px">PAID / OAUTH</span>`);
+    const statusText = m.transport === "builtin"
+      ? "Built-in Ready ✅"
+      : (isAuth && !m.has_token)
+        ? (m.auth_type === "google_oauth" ? "Google OAuth Required · Tap Sign In" : (m.auth_type === "oauth_or_token" ? "OAuth / API Key Required" : "RFC 7591 OAuth · Tap Sign In"))
+        : (m.has_token && m.probed_ready)
+          ? `Connected &amp; Verified ✅ (${m.tools_count || 0} tools)`
+          : m.has_token
+            ? "Connected · Token Saved ✅"
+            : m.probed_ready
+              ? `Free MCP Verified ✅ (${m.tools_count || 0} tools)`
+              : m.transport === "stdio"
+                ? "CLI / Stdio MCP (Termux Bridge)"
+                : "Free Zero-Auth HTTP · Tap Probe";
     return `<div class="sub-card">
-      <div style="display:flex;align-items:center;gap:10px">
+      <div style="display:flex;align-items:flex-start;gap:10px">
         ${mcpLogoSvg(m)}
         <div style="flex:1;min-width:0">
-          <b>${esc(m.name)}</b> <span style="font-size:10.5px;color:#94A3B8;background:rgba(148,163,184,0.12);padding:1px 6px;border-radius:6px">${esc((m.category||"ai").toUpperCase())}</span>
-          <div id="mcpst-${m.id}" style="font-size:11.5px;color:${m.signed_in ? '#34D399' : 'var(--muted)'}">${m.tools_count || 0} tools • ${statusText}</div>
-          ${m.description && m.description !== m.name ? `<div style="font-size:11px;color:#94A3B8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.description)}</div>` : ""}
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <b>${esc(m.name)}</b>
+            ${tierBadge}
+            <span style="font-size:10px;color:#94A3B8;background:rgba(148,163,184,0.12);padding:1px 6px;border-radius:6px">${esc((m.category||"ai").toUpperCase())}</span>
+          </div>
+          <div id="mcpst-${m.id}" style="font-size:11.5px;margin-top:2px;color:${m.signed_in ? '#34D399' : 'var(--muted)'}">${m.tools_count || 0} tools • ${statusText}</div>
+          ${m.description ? `<div style="font-size:11.5px;color:#CBD5E1;margin-top:4px;line-height:1.38;white-space:normal">${esc(m.description)}</div>` : ""}
         </div>
         <label class="switch"><input type="checkbox" ${m.enabled ? "checked" : ""} onchange="toggleMcpUi('${esc(m.id)}',this.checked)"><span class="slider"></span></label>
       </div>
       ${m.transport !== "builtin" ? `
       <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all">${esc(m.command_or_url || "")}</div>
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
-        ${m.transport !== "stdio" ? `<button class="btn-ind" onclick="connectMcpAuthUi('${esc(m.id)}')">${m.signed_in ? 'Reconnect (Chrome)' : (isAuth ? 'Sign In (Chrome)' : 'Connect &amp; Probe')}</button>` : ""}
+        ${m.transport !== "stdio" ? `<button class="btn-ind" onclick="connectMcpAuthUi('${esc(m.id)}')">${m.has_token ? 'Reconnect (Chrome)' : (isAuth ? 'Sign In (Chrome)' : 'Connect &amp; Probe')}</button>` : ""}
         ${isAuth ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Bearer / API Key</button>` : ""}
         <button class="btn-ghost" onclick="probeMcpNow('${esc(m.id)}')">Probe Tools</button>
       </div>
       <div id="mcptok-${m.id}" style="display:none;margin-top:8px">
-        <input id="mcptokin-${m.id}" class="field" type="password" placeholder="Paste ${esc(m.name)} token..." />
+        <input id="mcptokin-${m.id}" class="field" type="password" placeholder="Paste ${esc(m.name)} API Key / Token (or Redirect URL ?code=...)..." />
         <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">Save Token</button>
       </div>` : ""}
     </div>`;
@@ -3674,27 +3945,80 @@ function renderMcpCards(filterMode, resetPage) {
   if (list.length > slice.length) {
     outHtml += `<button class="btn-ghost" style="width:100%;margin-top:6px" onclick="window._mcpShowLimit+=60;renderMcpCards(window._mcpFilterMode,false)">Load More (${list.length - slice.length} remaining of ${list.length})</button>`;
   }
-  root.innerHTML = outHtml || `<div class="sub-card">No MCP servers match filter.</div>`;
+  if (q && list.length < 10) {
+    outHtml += `<button class="btn-ind" style="width:100%;margin-top:8px" onclick="searchLiveMcpNow()">🌐 Search Live Official MCP Registry &amp; npm for &quot;${esc(q)}&quot;</button>`;
+  }
+  root.innerHTML = outHtml || `<div class="sub-card">No local MCP matched &quot;${esc(q)}&quot;.<div style="margin-top:8px"><button class="btn-ind" onclick="searchLiveMcpNow()">🌐 Search Live World Registries</button></div></div>`;
+}
+
+function searchLiveMcpNow() {
+  const q = (document.getElementById("mcpSearchIn") ? document.getElementById("mcpSearchIn").value : "").trim();
+  const box = document.getElementById("mcpLiveRoot");
+  if (box) box.innerHTML = `<div class="sub-card" style="color:#60A5FA">🌐 Querying Official MCP Registry &amp; npm${q ? (' for &quot;' + esc(q) + '&quot;') : ''}...</div>`;
+  callBridge("searchLiveMcpRegistryAsync", q);
+}
+
+window.onLiveMcpSearch = function(res) {
+  const box = document.getElementById("mcpLiveRoot");
+  if (!box) return;
+  const items = (res && Array.isArray(res.items)) ? res.items : [];
+  window._liveMcpItems = items;
+  if (!items.length) {
+    box.innerHTML = `<div class="sub-card" style="color:var(--muted)">No live online matches found. Check internet or add via + Add Custom MCP below.</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="sub-card" style="border-color:rgba(56,189,248,0.4)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <b>🌐 Live Global Registry (${items.length} results)</b>
+      <button class="btn-ghost" onclick="document.getElementById('mcpLiveRoot').innerHTML=''">Close</button>
+    </div>` + items.map((it, idx) => `
+    <div style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.14)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div style="min-width:0;flex:1">
+          <b>${esc(it.name)}</b> <span style="font-size:10px;color:#38BDF8;background:rgba(56,189,248,0.12);padding:1px 6px;border-radius:6px">${esc(it.source || it.transport)}</span>
+          <div style="font-size:11.5px;color:#CBD5E1;margin-top:3px;line-height:1.35">${esc(it.description || "")}</div>
+          <div style="font-family:monospace;font-size:10.5px;color:var(--muted);margin-top:3px;word-break:break-all">${esc(it.command_or_url || "")}</div>
+        </div>
+        <button class="btn-ind" onclick="installLiveMcp(${idx})">+ Add</button>
+      </div>
+    </div>`).join("") + `</div>`;
+};
+
+function installLiveMcp(idx) {
+  const it = (window._liveMcpItems || [])[idx];
+  if (!it) return;
+  const raw = callBridge("addCustomMcp", it.name || "Live MCP", it.command_or_url || "", it.oauth_url || "", "");
+  if (raw) try { state.mcp_servers = JSON.parse(raw); } catch(e) {}
+  showToast("Added " + (it.name || "MCP") + " to Store!");
+  openDetail("plugins", "MCP Servers & OAuth");
 }
 
 function connectMcpAuthUi(sid) {
   const el = document.getElementById("mcpst-" + sid);
-  if (el) el.textContent = "Discovering OAuth / Connecting...";
+  if (el) { el.textContent = "Discovering OAuth / Connecting..."; el.style.color = "#60A5FA"; }
   callBridge("connectMcpAuthAsync", sid);
 }
 
 window.onMcpAuthDone = function(sid, res) {
-  const el = document.getElementById("mcpst-" + sid);
-  if (el && res) {
-    el.textContent = res.message || res.error || (res.ok ? "Connected" : "Auth required");
-  }
-  if (res && res.mode === "token_required") {
-    const tokBox = document.getElementById("mcptok-" + sid);
-    if (tokBox) tokBox.style.display = "block";
-  }
   const raw = callBridge("bootstrap");
   if (raw) {
     try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  }
+  if (res && (res.mode === "direct_open" || res.token_saved)) {
+    renderMcpCards(window._mcpFilterMode || "all", false);
+  }
+  const el = document.getElementById("mcpst-" + sid);
+  if (el && res) {
+    el.textContent = res.message || res.error || (res.ok ? "Connected" : "Auth required");
+    el.style.color = res.ok ? "#34D399" : "#FBBF24";
+  }
+  if (res && res.mode === "token_required") {
+    const tokBox = document.getElementById("mcptok-" + sid);
+    if (tokBox) {
+      tokBox.style.display = "block";
+      const inp = document.getElementById("mcptokin-" + sid);
+      if (inp) inp.focus();
+    }
   }
 };
 
@@ -3710,9 +4034,14 @@ function saveMcpTok(sid) {
   if (!v) return;
   callBridge("saveMcpToken", sid, v);
   const raw = callBridge("bootstrap");
-  if (raw) state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers;
+  if (raw) {
+    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  }
   renderSettingsHome();
+  const keepMode = window._mcpFilterMode || "all";
   openDetail("plugins", "MCP Servers & OAuth");
+  if (keepMode !== "all") renderMcpCards(keepMode, false);
+  probeMcpNow(sid);
 }
 
 function saveNewMcpServer() {
@@ -3733,10 +4062,21 @@ function probeMcpNow(sid) {
   callBridge("probeMcpAsync", sid);
 }
 window.onMcpProbed = function(sid, res) {
-  const el = document.getElementById("mcpst-" + sid);
-  if (el) el.textContent = res.ok ? `Connected (${res.status || 200})` : (`Status ${res.status || "Err"}: ` + (res.error || "Check Auth"));
   const raw = callBridge("bootstrap");
-  if (raw) state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers;
+  if (raw) {
+    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  }
+  if (window._lastDetail && window._lastDetail.id === "plugins") {
+    renderMcpCards(window._mcpFilterMode || "all", false);
+  }
+  const el = document.getElementById("mcpst-" + sid);
+  if (el && res) {
+    const tCnt = res.tools_count || 0;
+    el.textContent = res.ok
+      ? (tCnt ? `Connected & Verified ✅ (${tCnt} tools)` : `Connected ✅ (HTTP ${res.status || 200})`)
+      : (`Status ${res.status || "Err"}: ` + (res.error || res.message || "Check Auth"));
+    el.style.color = res.ok ? "#34D399" : "#F87171";
+  }
 };
 function openAccountExternalSignIn() {
   document.getElementById("sheetTitle").textContent = "Antigravity & Accounts";
@@ -3755,8 +4095,38 @@ function openAccountExternalSignIn() {
   document.getElementById("bottomSheet").classList.add("open");
 }
 window.onExternalAuthCompleted = function(prov, ok, msg) {
+  const p = String(prov || "");
+  const sid = p.startsWith("mcp:") ? p.slice(4) : ((state.mcp_servers || []).some(m => m.id === p) ? p : "");
+  const onPlugins = !!(window._lastDetail && window._lastDetail.id === "plugins");
+  if (p === "mcp" || p.startsWith("mcp:") || sid || (p === "google_oauth" && onPlugins)) {
+    const raw = callBridge("bootstrap");
+    if (raw) {
+      try {
+        const d = JSON.parse(raw);
+        if (d.mcp_servers) state.mcp_servers = d.mcp_servers;
+        if (d.platforms_summary) state.platforms_summary = d.platforms_summary;
+      } catch (e) {}
+    }
+    renderSettingsHome();
+    const keepMode = window._mcpFilterMode || "all";
+    openDetail("plugins", "MCP Servers & OAuth");
+    if (keepMode !== "all") renderMcpCards(keepMode, false);
+    if (sid) {
+      const el = document.getElementById("mcpst-" + sid);
+      if (el) {
+        el.textContent = msg || (ok ? "Connected ✅" : "Auth issue");
+        el.style.color = ok ? "#34D399" : "#F87171";
+      }
+      if (!ok) {
+        const tokBox = document.getElementById("mcptok-" + sid);
+        if (tokBox) tokBox.style.display = "block";
+      }
+    }
+    showToast(msg || (ok ? "MCP Connected!" : "MCP Sign-In issue"));
+    return;
+  }
   boot();
-  if (prov === "github_oauth") openDetail("github_auth", "GitHub");
+  if (p === "github_oauth") openDetail("github_auth", "GitHub");
   else openDetail("account_cli", "Account & CLI");
   const el = document.getElementById("gSignMsg");
   if (el && msg) el.textContent = msg;
@@ -3778,6 +4148,31 @@ function selectJarvisVoiceUi(prov, elVid, edgeV) {
   callBridge("setVoiceConfig", state.settings.tts_provider, state.settings.elevenlabs_voice_id, state.settings.jarvis_voice_name, "");
   openDetail("jarvis_voice", "Jarvis Voice");
 }
+
+function installOfflinePackUi(packId, provKey) {
+  state.settings.tts_provider = provKey;
+  callBridge("setVoiceConfig", provKey, state.settings.elevenlabs_voice_id || "K24eC7JpUgk8zMtQYrpV", state.settings.jarvis_voice_name || "hi-IN-MadhurNeural", "");
+  let packs = [];
+  try { packs = (JSON.parse(callBridge("getOfflineVoiceStatus") || "{}").packs) || []; } catch(e) {}
+  const found = packs.find(p => p.id === packId);
+  if (found && found.installed) {
+    showToast("Offline neural voice activated!");
+    openDetail("jarvis_voice", "Jarvis Voice");
+    return;
+  }
+  const el = document.getElementById("jarvisOfflineVoiceProg");
+  if (el) el.textContent = "Downloading " + packId + "...";
+  callBridge("downloadOfflineVoicePack", packId);
+}
+
+window.onOfflineVoiceProgress = function(packId, pct, msg) {
+  const el = document.getElementById("jarvisOfflineVoiceProg");
+  if (el) el.textContent = (pct < 0 ? "Error: " : (pct >= 100 ? "Ready: " : pct + "% · ")) + (msg || "");
+  if (pct >= 100) {
+    showToast("Offline neural voice ready!");
+    if (document.getElementById("jarvisOfflineVoiceList")) openDetail("jarvis_voice", "Jarvis Voice");
+  }
+};
 
 function saveAndTestVoiceUi() {
   const key = (document.getElementById("elKeyIn") ? document.getElementById("elKeyIn").value : "").trim();
@@ -3802,7 +4197,7 @@ function openShareChatSheet() {
           <b>${signedLbl ? esc(signedLbl) : "Zero-Key Ready on Any Phone"}</b>
           <div style="font-size:12px;color:var(--muted)">${signedLbl ? "Google Account Signed In" : "Instant free chat active. Sign in with Google anytime:"}</div>
         </div>
-        <button class="btn-ind" onclick="document.getElementById('bottomSheet').classList.remove('open');startGoogleOAuthFlowUi('youtube')">${signedLbl ? "Switch Google" : "Sign In Google"}</button>
+        <button class="btn-ind" onclick="document.getElementById('bottomSheet').classList.remove('open');startGoogleOAuthFlowUi('basic')">${signedLbl ? "Switch Google" : "Sign In Google"}</button>
       </div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -3959,6 +4354,191 @@ function snapshotBrowserToChat() {
   }
 }
 window.onBrowserUrlChange = function(u) { if (u && !u.startsWith("data:")) document.getElementById("brUrl").value = u; };
+
+const FEATURED_SKILL_REPOS_FALLBACK = [
+  {id:"OpenMontage", name:"OpenMontage (91k⭐ Agentic Video Studio)", url:"https://github.com/OpenMontageInc/OpenMontage", stars:"91.1k", count_label:"141 Skills + 12 Video Pipelines", hint:"Agentic video editor: explainers, reels, documentaries, Remotion & FFmpeg."},
+  {id:"monetag-tg-sdk", name:"Monetag Official SDK + MCP & Publisher API", url:"https://github.com/propellerads/monetag-tg-sdk", stars:"Official", count_label:"SDK + MCP (mcp.monetag.com) + API v5", hint:"Monetag Rewarded Interstitial/Popup/In-App SDK + MCP zones & stats."},
+  {id:"awesome-openclaw-skills", name:"VoltAgent Awesome OpenClaw Skills (54k⭐)", url:"https://github.com/VoltAgent/awesome-openclaw-skills", stars:"54.5k", count_label:"5,089+ Categorized Skills", hint:"Massive OpenClaw/ClawHub skills collection across 30 categories."},
+  {id:"claude-plugins-official", name:"Anthropic Claude Plugins Official (50k⭐)", url:"https://github.com/anthropics/claude-plugins-official", stars:"50.6k", count_label:"57 Plugins + 62 Skills + 48 Agents", hint:"Official Anthropic plugins: LSP, GitHub, Playwright, Firebase, Figma."},
+  {id:"awesome-claude-code-plugins", name:"CCPlugins Awesome Claude Plugins (189+)", url:"https://github.com/ccplugins/awesome-claude-code-plugins", stars:"1.1k", count_label:"189 Plugins + 132 Agents", hint:"Community slash commands, subagents, hooks & automation packs."},
+  {id:"everything-claude-code", name:"Everything Claude Code / ECC (329k⭐)", url:"https://github.com/affaan-m/ECC", stars:"329k", count_label:"1,143 Skills + 395 Agents", hint:"Full harness with TDD, security, code review & subagent workflows."}
+];
+
+function updateDrawerCloudLabel() {
+  const lbl = document.getElementById("drCloudLabel");
+  if (!lbl) return;
+  const cl = state.cloud_auth || {};
+  lbl.textContent = cl.logged_in ? ("☁ " + (cl.email || "Synced")) : "☁ Email Sync: Sign In";
+}
+
+function renderCloudEmailCardHtml() {
+  const cl = state.cloud_auth || {};
+  const logged = !!cl.logged_in;
+  return `<div class="sub-card" style="border-color:rgba(34,211,238,0.4)">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <b>☁ Email Account Cloud Sync (Website + App + .deb)</b>
+      <span class="${logged ? 'badge-ok' : 'badge-err'}">${logged ? 'Synced ✅' : 'Not Signed In'}</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin:5px 0 8px">Sign in with Email + Password — wahi Chats, MCPs, Skills &amp; Keys har phone, Linux PC aur <a href="javascript:void(0)" onclick="callBridge('openMediaOrFile','https://ik7800239-ui.github.io/Jarvis-app/app.html')" style="color:#38BDF8">github.io Web App</a> par khulenge!</div>
+    ${logged ? `
+      <div style="padding:8px 10px;border-radius:10px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.28);margin-bottom:8px;font-size:12.5px">
+        Signed in as <b style="color:#34D399">${esc(cl.email)}</b> (${esc(cl.display_name || "Israil")})
+      </div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap">
+        <button class="btn-ind" onclick="cloudSyncOpUi('sync')">Sync Chats &amp; MCPs Now</button>
+        <button class="btn-ghost" onclick="callBridge('openMediaOrFile','https://ik7800239-ui.github.io/Jarvis-app/app.html')">Open Web App ↗</button>
+        <button class="btn-ghost" style="color:#F87171" onclick="cloudSyncOpUi('logout')">Sign Out</button>
+      </div>
+    ` : `
+      <input id="cloudEmailIn" class="field" type="email" placeholder="Email (e.g. name@gmail.com)" value="${esc(cl.email || '')}" />
+      <input id="cloudPassIn" class="field" type="password" placeholder="Password (min 4 chars — creates account if new)" />
+      <input id="cloudNameIn" class="field" placeholder="Display Name (optional, e.g. Israil)" />
+      <div style="display:flex;gap:7px;flex-wrap:wrap">
+        <button class="btn-ind" style="flex:1" onclick="cloudEmailSignInUi()">Sign In / Create Cloud Account</button>
+        <button class="btn-ghost" onclick="callBridge('openMediaOrFile','https://ik7800239-ui.github.io/Jarvis-app/app.html')">Open Web App ↗</button>
+      </div>
+    `}
+    <div id="cloudSyncMsg" style="font-size:12px;color:var(--cyan);margin-top:7px"></div>
+  </div>`;
+}
+
+function cloudEmailSignInUi() {
+  const email = (document.getElementById("cloudEmailIn") ? document.getElementById("cloudEmailIn").value : "").trim();
+  const pass = (document.getElementById("cloudPassIn") ? document.getElementById("cloudPassIn").value : "");
+  const name = (document.getElementById("cloudNameIn") ? document.getElementById("cloudNameIn").value : "").trim();
+  const msg = document.getElementById("cloudSyncMsg");
+  if (!email || !pass) { if (msg) msg.textContent = "Enter both email and password."; return; }
+  if (msg) msg.textContent = "Encrypting & syncing chats, MCPs & skills with cloud...";
+  callBridge("cloudEmailLoginAsync", email, pass, name, "login");
+}
+
+function cloudSyncOpUi(op) {
+  const msg = document.getElementById("cloudSyncMsg");
+  if (msg) msg.textContent = op === "logout" ? "Signing out..." : "Merging & syncing chats, MCPs, skills...";
+  callBridge("cloudSyncNowAsync", op);
+}
+
+window.onCloudSyncCompleted = function(res) {
+  const msg = document.getElementById("cloudSyncMsg");
+  if (res && res.ok) {
+    if (msg) msg.textContent = res.message || "Cloud Sync Complete!";
+    showToast(res.message || "Cloud Synced!");
+    const keepDet = window._lastDetail;
+    const wasInDetail = document.getElementById("view-setting-detail") && document.getElementById("view-setting-detail").classList.contains("active");
+    boot();
+    if (wasInDetail && keepDet) setTimeout(() => openDetail(keepDet.id, keepDet.title), 150);
+  } else {
+    if (msg) msg.textContent = (res && res.error) ? ("Error: " + res.error) : "Cloud sync failed.";
+    showToast((res && res.error) || "Cloud sync failed");
+  }
+};
+
+function showSkillsSubTab(tab) {
+  window._skKindFilter = tab;
+  ["all","skill","plugin","agent","repos","active"].forEach(k => {
+    const b = document.getElementById("skf-" + k);
+    if (b) b.className = (k === tab) ? "btn-ind" : "btn-ghost";
+  });
+  const catRoot = document.getElementById("skillsCatalogRoot");
+  const repRoot = document.getElementById("skillsReposSection");
+  const actRoot = document.getElementById("skillsActiveSection");
+  if (catRoot) catRoot.style.display = (tab === "repos" || tab === "active") ? "none" : "block";
+  if (repRoot) repRoot.style.display = (tab === "repos") ? "block" : "none";
+  if (actRoot) actRoot.style.display = (tab === "active") ? "block" : "none";
+}
+
+function searchSkillsCatalogUi(kind, resetLimit) {
+  showSkillsSubTab(kind || "all");
+  if (resetLimit || !window._skShowLimit) window._skShowLimit = 40;
+  const q = (document.getElementById("skillCatalogSearchIn") ? document.getElementById("skillCatalogSearchIn").value : "").trim();
+  const root = document.getElementById("skillsCatalogRoot");
+  if (!root) return;
+  let res = {};
+  try { res = JSON.parse(callBridge("searchSkillsCatalog", q, kind || "all", window._skShowLimit, 0) || "{}"); } catch(e) {}
+  const items = res.items || [];
+  const total = res.total || items.length;
+  const activeNames = new Set((state.skills || []).map(s => String(s.name || "").toLowerCase()));
+  let outHtml = items.map(it => {
+    const isAct = activeNames.has(String(it.n || "").toLowerCase()) || activeNames.has(String(it.i || "").toLowerCase());
+    const kBadge = it.k === "plugin"
+      ? `<span style="font-size:10px;font-weight:700;color:#F59E0B;background:rgba(245,158,11,0.14);padding:1px 6px;border-radius:6px">PLUGIN</span>`
+      : (it.k === "agent"
+        ? `<span style="font-size:10px;font-weight:700;color:#A855F7;background:rgba(168,85,247,0.14);padding:1px 6px;border-radius:6px">AGENT</span>`
+        : `<span style="font-size:10px;font-weight:700;color:#22D3EE;background:rgba(34,211,238,0.14);padding:1px 6px;border-radius:6px">SKILL</span>`);
+    return `<div class="sub-card">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <b>${esc(it.n || it.i)}</b> ${kBadge} ${isAct ? '<span class="badge-ok">ON</span>' : ''}
+          </div>
+          <div style="font-size:11px;color:#38BDF8;margin-top:2px">${esc(it.s || "catalog")} • ${esc(it.c || "")}</div>
+          <div style="font-size:11.5px;color:#CBD5E1;margin-top:4px;line-height:1.35">${esc(it.d || "")}</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
+        <button class="${isAct ? 'btn-ghost' : 'btn-ind'}" onclick='activateCatalogSkillUi(${JSON.stringify(it.i)}, ${JSON.stringify(it.k || "skill")})'>${isAct ? 'Activated ✅' : '⚡ Activate'}</button>
+        <button class="btn-ghost" onclick='useCatalogItemInChat(${JSON.stringify(it.i)}, ${JSON.stringify(it.n || it.i)}, ${JSON.stringify(it.k || "skill")})'>▶ Use in Chat</button>
+      </div>
+    </div>`;
+  }).join("");
+  if (total > items.length) {
+    outHtml += `<button class="btn-ghost" style="width:100%;margin-top:6px" onclick="window._skShowLimit+=40;searchSkillsCatalogUi(window._skKindFilter||'all',false)">Load More (${total - items.length} more)</button>`;
+  }
+  root.innerHTML = outHtml || `<div class="sub-card">No matching skills or plugins for "${esc(q)}".</div>`;
+}
+
+function activateCatalogSkillUi(itemId, kind) {
+  const raw = callBridge("activateCatalogSkill", itemId, kind || "");
+  if (raw) {
+    try {
+      const r = JSON.parse(raw);
+      if (r.skills) state.skills = r.skills;
+      showToast(r.ok ? ("Activated " + itemId + "!") : (r.error || "Failed"));
+    } catch(e) {}
+  }
+  searchSkillsCatalogUi(window._skKindFilter || "all", false);
+  renderSettingsHome();
+}
+
+function useCatalogItemInChat(itemId, name, kind) {
+  callBridge("activateCatalogSkill", itemId, kind || "");
+  switchView("chat");
+  const box = document.getElementById("chatInput");
+  if (box) {
+    box.value = `Use skill/plugin "${name}" (${itemId}) via use_skill_plugin(op='load', item_id='${itemId}') and help me with: `;
+    box.focus();
+  }
+  showToast("Ready in Chat: " + name);
+}
+
+function activateTopSkillsPackUi() {
+  const topIds = ["OpenMontage", "monetag-sdk-mcp", "superpowers-plan-verify", "openmontage-video-director", "ai-video-gen", "frontend-design", "mcp-builder", "skill-creator", "systematic-debugging"];
+  topIds.forEach(id => { try { callBridge("activateCatalogSkill", id, ""); } catch(e) {} });
+  boot();
+  openDetail("skills_plugins", "Skills & Plugins");
+  showToast("Activated OpenMontage, Monetag & Top Pro Skills Pack!");
+}
+
+function attachFeaturedPackIdx(idx) {
+  const pk = (window._featuredReposList || FEATURED_SKILL_REPOS_FALLBACK)[idx];
+  if (!pk) return;
+  callBridge("installGitToolAsync", pk.url, pk.name, pk.hint || "", "");
+  showToast("Attaching " + pk.name + "...");
+}
+
+function attachAllFeaturedPacksUi() {
+  const list = window._featuredReposList || FEATURED_SKILL_REPOS_FALLBACK;
+  list.forEach((pk, idx) => {
+    setTimeout(() => attachFeaturedPackIdx(idx), idx * 250);
+  });
+}
+
+function attachMediaPackIdx(idx) {
+  attachFeaturedPackIdx(idx);
+}
+function attachAllMediaGitPacks() {
+  attachAllFeaturedPacksUi();
+}
 
 function installGitToolUi() {
   const u = (document.getElementById("gitRepoUrl") ? document.getElementById("gitRepoUrl").value : "").trim();
@@ -4143,7 +4723,9 @@ window.onTermuxConnectState = function(st) {
       <div style="font-size:12px;color:var(--muted);margin:6px 0 8px">Run this once in Termux to enable <code>allow-external-apps = true</code> + boot auto-start. After that JarvisOS runs Termux commands directly in background without ever opening Termux!</div>
       <div style="font-family:monospace;font-size:11px;background:rgba(9,13,26,0.7);padding:9px;border-radius:10px;border:1px solid var(--border);word-break:break-all;margin-bottom:10px">${esc(cmd)}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn-ind" onclick="callBridge('connectTermuxAsync', true)">Copy &amp; Open Termux</button>
+        <button class="btn-ind" onclick="runHybridSetupUi(true)">1-Tap Super Setup (Termux + pkg + agy)</button>
+        <button class="btn-ghost" onclick="installAgyNativeUi()">Install Native agy (No Termux)</button>
+        <button class="btn-ghost" onclick="callBridge('connectTermuxAsync', true)">Copy &amp; Open Termux</button>
         <button class="btn-ghost" onclick="callBridge('openTerminalAppPkg','ai.antigem')">Open AntiGem</button>
         <button class="btn-ghost" onclick="callBridge('connectTermuxAsync', false)">Check Connection</button>
       </div>`;

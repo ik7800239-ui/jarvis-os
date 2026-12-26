@@ -33,6 +33,7 @@ from .coding_tools import (
     exec_multi_edit,
     exec_project_check,
 )
+from .config import get_skills_catalog_summary, load_skill_plugin_detail, search_skills_catalog
 from .db import JarvisDatabase
 from .vault import SecretVault
 
@@ -537,13 +538,32 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "use_skill_plugin",
+        "description": "Search, load full SKILL.md/plugin.json/agent playbooks, activate, or list stats across 13,990+ installed & cataloged Skills, Plugins, Agent Personas, OpenMontage & Monetag SDK.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "description": "search | load | activate | deactivate | stats"},
+                "query": {"type": "string"},
+                "item_id": {"type": "string"},
+                "kind": {"type": "string", "description": "all | skill | plugin | agent"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["op"],
+        },
+    },
+    {
         "name": "create_video",
-        "description": "Create playable HD MP4 videos in chat or batch-schedule 1..100 videos daily onto Instagram & YouTube (optionally cloning style from reference URL).",
+        "description": "Create crisp motion-graphics (default html_motion) or B-roll HD MP4 videos in chat, or batch-schedule 1..100 videos daily. Pass varied `scenes` ({badge, narration, subtitle, recipe, duration_weight}) or `custom_html` so every video looks fresh! Recipes: phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group. Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.",
         "parameters": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string"},
                 "reference_url": {"type": "string"},
+                "voice_persona": {"type": "string"},
+                "video_engine": {"type": "string"},
+                "scenes": {"type": "array", "items": {"type": "object"}},
+                "custom_html": {"type": "string"},
                 "count": {"type": "integer"},
                 "aspect": {"type": "integer"},
                 "duration_sec": {"type": "integer"},
@@ -574,7 +594,96 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["op"],
         },
     },
+    {
+        "name": "hot_gate",
+        "description": "Open No-Rebuild Self-Extensibility Gate: register/remove/list runtime HTTP or Shell custom tools, create/list mini-apps, or edit live system prompt rules without rebuilding.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string"},
+                "name": {"type": "string"},
+                "code": {"type": "string"},
+                "content": {"type": "string"},
+                "description": {"type": "string"},
+                "tool_type": {"type": "string"},
+                "url": {"type": "string"},
+                "method": {"type": "string"},
+                "headers": {"type": "object"},
+                "body_template": {"type": "string"},
+                "command_template": {"type": "string"},
+                "parameters": {"type": "object"},
+            },
+            "required": ["op"],
+        },
+    },
 ]
+
+_VALID_CUSTOM_TOOL = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+_VALID_MINI_SLUG = re.compile(r"^[a-z0-9_-]{1,48}$")
+_HOT_RESERVED = {
+    "read_file", "write_file", "edit_file", "multi_edit", "find_files", "code_symbols",
+    "git_tool", "project_check", "list_files", "grep_search", "run_command", "manage_task",
+    "search_web", "fetch_url", "browser_action", "platform_action", "memory_and_notes",
+    "mcp_call", "install_git_tool", "use_skill_plugin", "create_video", "social_campaign", "hot_gate",
+}
+
+
+def _hot_home() -> Path:
+    return Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os")))
+
+
+def load_live_tools_list() -> list[dict[str, Any]]:
+    fp = _hot_home() / "live_tools.json"
+    if not fp.is_file():
+        return []
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        if isinstance(raw, dict) and isinstance(raw.get("tools"), list):
+            return [x for x in raw["tools"] if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def load_dynamic_tool_schemas() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for t in load_live_tools_list():
+        tname = str(t.get("name") or "").strip()
+        if not _VALID_CUSTOM_TOOL.match(tname) or tname in _HOT_RESERVED:
+            continue
+        params = t.get("parameters") if isinstance(t.get("parameters"), dict) else {"type": "object", "properties": {}}
+        out.append({
+            "name": tname,
+            "description": str(t.get("description") or "Custom runtime tool"),
+            "parameters": params,
+        })
+    return out
+
+
+def load_live_system_rules(db: JarvisDatabase | None = None) -> str:
+    parts: list[str] = []
+    if db is not None:
+        r = str(db.get_setting("custom_system_rules", "") or "").strip()
+        if r:
+            parts.append(r)
+    rf = _hot_home() / "system_rules.txt"
+    if rf.is_file():
+        try:
+            ft = rf.read_text(encoding="utf-8").strip()
+            if ft and ft not in parts:
+                parts.append(ft)
+        except Exception:
+            pass
+    return "\n".join(parts).strip()
+
+
+def _subst_template(tpl: str, args: dict[str, Any], shell_safe: bool = False) -> str:
+    def _rep(m: re.Match[str]) -> str:
+        val = str(args.get(m.group(1), ""))
+        return shlex.quote(val) if shell_safe else val
+    return re.sub(r"\{\{([A-Za-z0-9_.-]+)\}\}", _rep, tpl)
 
 
 _YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com")
@@ -1117,7 +1226,14 @@ class ToolExecutor:
                 tools_dir = Path.home() / ".jarvis-tools"
                 tools_dir.mkdir(parents=True, exist_ok=True)
                 dest = tools_dir / repo_name
-                if (dest / ".git").is_dir():
+                proj_src = Path.home() / "projects" / repo_name
+                if (proj_src / ".git").is_dir() and not dest.exists():
+                    try:
+                        dest.symlink_to(proj_src)
+                        c_res = {"ok": True, "stdout": f"Linked existing local repo {proj_src}"}
+                    except Exception:
+                        c_res = self.tasks.run(f"git clone --depth 1 {shlex.quote(repo_url)} {shlex.quote(str(dest))}", timeout_sec=180)
+                elif (dest / ".git").is_dir():
                     c_res = self.tasks.run(f"git -C {shlex.quote(str(dest))} pull --ff-only", timeout_sec=180)
                 else:
                     c_res = self.tasks.run(f"git clone --depth 1 {shlex.quote(repo_url)} {shlex.quote(str(dest))}", timeout_sec=180)
@@ -1151,133 +1267,96 @@ class ToolExecutor:
                     "setup_output": (s_res.get("stdout", "") + s_res.get("stderr", ""))[:600],
                 }
 
+            if name == "use_skill_plugin":
+                op = str(args.get("op") or "search").strip().lower()
+                if op == "stats":
+                    return {"ok": True, **get_skills_catalog_summary()}
+                if op == "search":
+                    return search_skills_catalog(
+                        query=str(args.get("query") or args.get("item_id") or ""),
+                        kind=str(args.get("kind") or "all"),
+                        limit=int(args.get("limit") or 20),
+                        offset=int(args.get("offset") or 0),
+                    )
+                item_id = str(args.get("item_id") or args.get("query") or "").strip()
+                if op == "deactivate":
+                    self.db.delete_skill(item_id)
+                    return {"ok": True, "deactivated": item_id}
+                det = load_skill_plugin_detail(item_id, kind=str(args.get("kind") or ""))
+                if op == "activate" and det.get("ok"):
+                    ent = det.get("entry") or {}
+                    sname = str(ent.get("n") or item_id)
+                    sdesc = f"[{ent.get('s', 'catalog')}] {ent.get('d', '')}"[:240]
+                    sinst = (
+                        f"Catalog {ent.get('k', 'skill')} '{sname}' ({ent.get('s', '')}). "
+                        + (f"Path: {det['resolved_path']}. " if det.get("resolved_path") else "")
+                        + (f"Scripts: {', '.join(det['scripts'])}. " if det.get("scripts") else "")
+                        + str(det.get("content") or ent.get("d") or "")[:900]
+                    )
+                    sk = self.db.save_skill(sname, sdesc, sinst)
+                    det["activated"] = True
+                    det["saved_skill"] = sk
+                return det
+
             if name == "create_video":
                 from .social_automation import build_batch_schedule_items
-                import math, struct, tempfile, wave
+                from .video_engine import apply_voice_and_video_overrides, render_studio_video
                 prompt = str(args.get("prompt") or "JarvisOS Creator Short").strip()
                 ref_url = str(args.get("reference_url") or "").strip()
+                explicit_ve = str(args.get("video_engine") or "").strip()
+                custom_html = str(args.get("custom_html") or "")
+                prev_vp = str(self.db.get_setting("video_provider", "auto_cascade") or "auto_cascade").strip().lower()
+                ve = explicit_ve
+                if not ve:
+                    pl = prompt.lower()
+                    ai_vid_modes = (
+                        "wireflow_video", "kie_video", "wavespeed_video", "piapi_video",
+                        "eachlabs_video", "fal_video", "replicate_video", "minimax_video",
+                        "302ai_video", "luma_video", "gemini_veo", "hf_video",
+                        "pollinations_video", "mcp_video", "custom_video_api",
+                        "pexels_stock", "pixabay_stock", "documentary_free",
+                    )
+                    wants_motion = bool(custom_html.strip()) or any(k in pl for k in ("motion graphic", "infographic", "chart", "hud", "explainer", "html_motion", "dashboard"))
+                    has_video_keys = any(bool((self.vault.get_platform_secret(p) or {}).get("token")) for p in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "replicate", "fal", "mcp:fal", "mcp:runway", "mcp:higgsfield", "mcp:heygen", "mcp:apipod"))
+                    if any(k in pl for k in ("documentary", "history", "space", "nasa", "science", "mystery")):
+                        ve = "documentary_free"
+                    elif wants_motion:
+                        ve = "html_motion"
+                    elif any(k in pl for k in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "hailuo", "302", "luma", "fal", "replicate", "veo", "runway", "higgsfield", "wan", "kling", "ai video", "real video", "realistic", "cinematic", "anime", "scene")) or has_video_keys:
+                        ve = "auto_cascade" if prev_vp in ("", "auto_cascade", "html_motion") else prev_vp
+                    else:
+                        ve = prev_vp or "html_motion"
+                apply_voice_and_video_overrides(
+                    self.db,
+                    str(args.get("voice_persona") or ""),
+                    ve,
+                    prompt,
+                )
                 count = max(1, min(100, int(args.get("count") or 1)))
                 sched = bool(args.get("schedule_daily", False)) or count > 1
                 dtime = str(args.get("schedule_time") or self.db.get_setting("social_schedule_time", "19:00"))
                 plats = str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube"))
                 aspect = int(args.get("aspect") or 0)
                 dur = max(6, min(30, int(args.get("duration_sec") or 16)))
-                out_dir = Path(os.environ.get("JARVIS_OS_HOME", Path.home() / ".jarvis-os")) / "media_vault"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                rendered_path = ""
-                if shutil.which("ffmpeg"):
-                    from .voice_tts import estimate_word_timings, synthesize_best_voice
-                    fname = f"jarvis_vid_{int(time.time())}.mp4"
-                    mp4_file = out_dir / fname
-                    w, h = (720, 1280) if aspect == 0 else (1280, 720)
-                    scene_count = 6
-                    seg_dur = max(1.0, dur / float(scene_count))
-                    with tempfile.TemporaryDirectory() as td:
-                        tdp = Path(td)
-                        # 1. Human Neural Voiceover (ElevenLabs Viraj/Bunty/Laksh or Zero-Key Edge Neural v2)
-                        voice_mp3, words, _vprov = synthesize_best_voice(prompt, vault=self.vault, db=self.db)
-                        voice_path = tdp / "voice.mp3"
-                        has_voice = len(voice_mp3) > 512
-                        if has_voice:
-                            voice_path.write_bytes(voice_mp3)
-                        if not words:
-                            words = estimate_word_timings(prompt, dur)
-
-                        # 2. Pollinations AI images cropped bottom 13% to strip watermark, else dark studio gradients
-                        clip_paths = []
-                        pw, ph = w // 2, h // 2
-                        palettes = [
-                            ((11, 16, 32), (30, 27, 75), (34, 211, 238)),
-                            ((16, 20, 44), (49, 46, 129), (99, 102, 241)),
-                            ((8, 28, 44), (15, 52, 96), (56, 189, 248)),
-                            ((24, 14, 38), (88, 28, 135), (244, 114, 182)),
-                            ((12, 28, 36), (17, 68, 72), (52, 211, 153)),
-                            ((15, 23, 42), (30, 41, 59), (251, 146, 60)),
-                        ]
-                        for si in range(scene_count):
-                            got_ai = False
-                            raw_img = tdp / f"ai_{si}.jpg"
-                            crop_img = tdp / f"s_{si}.jpg"
-                            try:
-                                q_enc = urllib.parse.quote(f"{prompt}, shot {si + 1}, dark editorial studio photography, zero text, zero watermark")
-                                req_h = min(1440, int(h * 1.14))
-                                iu = f"https://image.pollinations.ai/prompt/{q_enc}?width={w}&height={req_h}&model=flux&nologo=true&seed={1000 + si * 77}"
-                                r_img = urllib.request.Request(iu, headers={"User-Agent": "Mozilla/5.0 JarvisOS/7.9.5"})
-                                with urllib.request.urlopen(r_img, timeout=4) as resp:
-                                    b = resp.read()
-                                    if len(b) > 2048:
-                                        raw_img.write_bytes(b)
-                                        cp_res = subprocess.run(
-                                            ["ffmpeg", "-y", "-i", str(raw_img), "-vf", f"crop=iw:ih*0.87:0:0,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}", "-q:v", "2", str(crop_img)],
-                                            capture_output=True, timeout=15,
-                                        )
-                                        if cp_res.returncode == 0 and crop_img.is_file():
-                                            clip_paths.append(crop_img)
-                                            got_ai = True
-                            except Exception:
-                                pass
-                            if not got_ai:
-                                c_top, c_bot, c_acc = palettes[si % len(palettes)]
-                                ppm_p = tdp / f"s_{si}.ppm"
-                                rows_b = bytearray(f"P6\n{pw} {ph}\n255\n".encode("ascii"))
-                                cy, cx = int(ph * (0.35 + 0.06 * si)), int(pw * (0.38 + 0.1 * (si % 3)))
-                                for py in range(ph):
-                                    t_y = py / float(max(1, ph - 1))
-                                    r0 = int(c_top[0] * (1 - t_y) + c_bot[0] * t_y)
-                                    g0 = int(c_top[1] * (1 - t_y) + c_bot[1] * t_y)
-                                    b0 = int(c_top[2] * (1 - t_y) + c_bot[2] * t_y)
-                                    for px in range(pw):
-                                        dist = math.hypot(px - cx, py - cy)
-                                        glow = max(0.0, 1.0 - dist / (pw * 0.62))
-                                        rows_b.append(min(255, int(r0 + c_acc[0] * 0.36 * glow)))
-                                        rows_b.append(min(255, int(g0 + c_acc[1] * 0.36 * glow)))
-                                        rows_b.append(min(255, int(b0 + c_acc[2] * 0.36 * glow)))
-                                ppm_p.write_bytes(bytes(rows_b))
-                                clip_paths.append(ppm_p)
-
-                        # 3. Studio warm pad + sub-bass BGM WAV
-                        wav_p = tdp / "bgm.wav"
-                        sr_rate = 22050
-                        chords = [(220.0, 277.18, 329.63), (196.0, 246.94, 293.66), (174.61, 220.0, 261.63), (164.81, 207.65, 246.94)]
-                        total_smp = int(dur * sr_rate)
-                        pcm = bytearray()
-                        for k in range(total_smp):
-                            t = k / float(sr_rate)
-                            ch = chords[int(t / max(0.8, seg_dur)) % len(chords)]
-                            pad = sum(math.sin(2.0 * math.pi * f * t) + 0.25 * math.sin(4.0 * math.pi * f * t) for f in ch) / (len(ch) * 1.25)
-                            sub = 0.4 * math.sin(2.0 * math.pi * (ch[0] * 0.5) * t)
-                            env = (0.14 if has_voice else 0.28) * min(1.0, t * 2.5, max(0.0, (dur - t) * 1.6))
-                            pcm.extend(struct.pack("<h", max(-32000, min(32000, int((pad * 0.7 + sub * 0.3) * env * 22000)))))
-                        with wave.open(str(wav_p), "wb") as wf:
-                            wf.setnchannels(1)
-                            wf.setsampwidth(2)
-                            wf.setframerate(sr_rate)
-                            wf.writeframes(bytes(pcm))
-
-                        list_txt = tdp / "clips.txt"
-                        list_txt.write_text("".join(f"file '{cp}'\nduration {seg_dur:.2f}\n" for cp in clip_paths) + f"file '{clip_paths[-1]}'\n")
-                        clean_lbl = re.sub(r"[^a-zA-Z0-9 .,!?-]", " ", prompt)[:48].strip() or "JarvisOS Video"
-                        vf_expr = f"scale={w}:{h},zoompan=z='min(zoom+0.0014,1.14)':d=1:s={w}x{h}:fps=24"
-                        if has_voice:
-                            ff_cmd = [
-                                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
-                                "-i", str(voice_path), "-i", str(wav_p),
-                                "-filter_complex", "[1:a]volume=1.0[va];[2:a]volume=0.28[ba];[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                                "-map", "0:v", "-map", "[aout]", "-t", str(dur), "-vf", vf_expr,
-                                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
-                            ]
-                        else:
-                            ff_cmd = [
-                                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_txt),
-                                "-i", str(wav_p), "-t", str(dur), "-vf", vf_expr,
-                                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-shortest", "-metadata", f"title={clean_lbl}", str(mp4_file),
-                            ]
-                        subprocess.run(ff_cmd, capture_output=True, timeout=75)
-                    if mp4_file.is_file():
-                        rendered_path = str(mp4_file)
-                        edited_files.append(rendered_path)
+                out_dir = _hot_home() / "media_vault"
+                vres = render_studio_video(
+                    prompt=prompt,
+                    out_dir=out_dir,
+                    vault=self.vault,
+                    db=self.db,
+                    aspect=aspect,
+                    dur=dur,
+                    scenes_override=args.get("scenes") if isinstance(args.get("scenes"), list) else None,
+                    custom_html=custom_html,
+                )
+                if not explicit_ve and prev_vp:
+                    self.db.set_setting("video_provider", prev_vp)
+                rendered_path = str(vres.get("video_path") or "")
+                motion_html_path = str(vres.get("motion_html_path") or "")
+                if rendered_path:
+                    edited_files.append(rendered_path)
+                if motion_html_path and Path(motion_html_path).is_file():
+                    edited_files.append(motion_html_path)
                 if sched:
                     items = build_batch_schedule_items(prompt, ref_url, count, dtime, plats, aspect, dur)
                     if rendered_path and items:
@@ -1293,6 +1372,8 @@ class ToolExecutor:
                         "scheduled_count": len(saved),
                         "video_path": rendered_path,
                         "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
+                        "motion_html_path": motion_html_path,
+                        "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
                         "stats": self.db.get_social_stats(),
                     }
                 return {
@@ -1301,6 +1382,8 @@ class ToolExecutor:
                     "title": prompt[:80],
                     "video_path": rendered_path,
                     "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
+                    "motion_html_path": motion_html_path,
+                    "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
                 }
 
             if name == "social_campaign":
@@ -1387,13 +1470,20 @@ class ToolExecutor:
                 )
 
             if name == "platform_action":
-                plat = args["platform"]
+                plat = str(args["platform"]).strip().lower()
                 secrets = self.vault.get_platform_secret(plat)
                 tok = secrets.get("token", "")
+                if not tok and plat == "monetag":
+                    tok = self.vault.get_platform_secret("mcp:monetag").get("token", "")
                 if not tok:
                     return {"ok": False, "error": f"{plat} token not configured in Vault yet"}
                 ep = args["endpoint"].lstrip("/")
-                base = "https://api.github.com" if plat == "github" else "https://api.vercel.com"
+                if plat == "github":
+                    base = "https://api.github.com"
+                elif plat == "monetag":
+                    base = "https://api.monetag.com/v5"
+                else:
+                    base = "https://api.vercel.com"
                 hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": "JarvisOS/1.0"}
                 data = json.dumps(args["body"]).encode("utf-8") if args.get("body") else None
                 if data is not None:
@@ -1471,9 +1561,120 @@ class ToolExecutor:
                     return call_stdio_mcp(srv["command_or_url"], method, params, token=tok)
                 return call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
 
+            if name == "hot_gate":
+                return self._handle_hot_gate(args)
+
+            for custom_def in load_live_tools_list():
+                if custom_def.get("name") == name:
+                    return self._exec_dynamic_tool(custom_def, args, default_cwd)
+
             return {"ok": False, "error": f"Unknown tool: {name}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def _handle_hot_gate(self, args: dict[str, Any]) -> dict[str, Any]:
+        op = str(args.get("op") or "status").strip().lower()
+        home = _hot_home()
+        home.mkdir(parents=True, exist_ok=True)
+        tools_fp = home / "live_tools.json"
+        mini_dir = home / "mini_apps"
+        rules_fp = home / "system_rules.txt"
+
+        if op == "status":
+            apps = []
+            if mini_dir.is_dir():
+                for d in sorted(mini_dir.iterdir()):
+                    idx = d / "index.html"
+                    if d.is_dir() and idx.is_file():
+                        apps.append({"slug": d.name, "path": str(idx), "bytes": idx.stat().st_size})
+            return {
+                "ok": True,
+                "dynamic_tools": load_live_tools_list(),
+                "mini_apps": apps,
+                "custom_system_rules": load_live_system_rules(self.db),
+            }
+        if op == "list_tools":
+            return {"ok": True, "tools": load_live_tools_list()}
+        if op == "register_tool":
+            tname = str(args.get("name") or "").strip().lower()
+            if not _VALID_CUSTOM_TOOL.match(tname) or tname in _HOT_RESERVED:
+                return {"ok": False, "error": f"Invalid or reserved custom tool name: {tname}"}
+            spec: dict[str, Any] = {
+                "name": tname,
+                "description": str(args.get("description") or "Custom runtime tool"),
+                "type": str(args.get("tool_type") or ("http" if args.get("url") else "shell")).strip().lower(),
+            }
+            for k in ("url", "method", "headers", "body_template", "command_template", "parameters", "cwd"):
+                if k in args and args[k] is not None:
+                    spec[k] = args[k]
+            cur = [t for t in load_live_tools_list() if t.get("name") != tname]
+            cur.append(spec)
+            tools_fp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            return {"ok": True, "tool": spec, "count": len(cur)}
+        if op == "remove_tool":
+            tname = str(args.get("name") or "").strip()
+            cur = load_live_tools_list()
+            nxt = [t for t in cur if t.get("name") != tname]
+            tools_fp.write_text(json.dumps(nxt, indent=2), encoding="utf-8")
+            return {"ok": len(nxt) < len(cur), "count": len(nxt)}
+        if op == "create_mini_app":
+            slug = re.sub(r"[^a-z0-9_-]", "_", str(args.get("name") or "miniapp").strip().lower())
+            if not _VALID_MINI_SLUG.match(slug):
+                slug = f"mini_{int(time.time())}"
+            code = str(args.get("code") or args.get("content") or "")
+            if not code.strip():
+                return {"ok": False, "error": "Empty HTML content"}
+            target_dir = mini_dir / slug
+            target_dir.mkdir(parents=True, exist_ok=True)
+            idx = target_dir / "index.html"
+            idx.write_text(code, encoding="utf-8")
+            return {"ok": True, "slug": slug, "path": str(idx)}
+        if op == "list_mini_apps":
+            apps = []
+            if mini_dir.is_dir():
+                for d in sorted(mini_dir.iterdir()):
+                    idx = d / "index.html"
+                    if d.is_dir() and idx.is_file():
+                        apps.append({"slug": d.name, "path": str(idx)})
+            return {"ok": True, "mini_apps": apps}
+        if op == "edit_system_rules":
+            rules = str(args.get("content") or args.get("code") or "")
+            rules_fp.write_text(rules, encoding="utf-8")
+            self.db.set_setting("custom_system_rules", rules)
+            return {"ok": True, "bytes": len(rules), "path": str(rules_fp)}
+        return {"ok": False, "error": f"Unknown hot_gate op: {op}"}
+
+    def _exec_dynamic_tool(self, spec: dict[str, Any], args: dict[str, Any], default_cwd: str) -> dict[str, Any]:
+        kind = str(spec.get("type") or "http").strip().lower()
+        if kind == "shell":
+            tpl = str(spec.get("command_template") or spec.get("command") or "")
+            if not tpl:
+                return {"ok": False, "error": "Empty shell command_template"}
+            cmd = _subst_template(tpl, args, shell_safe=True)
+            return self.tasks.run(cmd, cwd=str(args.get("cwd") or spec.get("cwd") or default_cwd), timeout_sec=60)
+        if kind == "http":
+            url_tpl = str(spec.get("url") or "")
+            if not url_tpl:
+                return {"ok": False, "error": "Empty http url"}
+            url = _subst_template(url_tpl, args, shell_safe=False)
+            method = str(spec.get("method") or "GET").upper()
+            hdrs = {"User-Agent": "JarvisOS/8.3"}
+            if isinstance(spec.get("headers"), dict):
+                for hk, hv in spec["headers"].items():
+                    hdrs[str(hk)] = _subst_template(str(hv), args, shell_safe=False)
+            data_bytes = None
+            if method in ("POST", "PUT", "PATCH"):
+                bt = str(spec.get("body_template") or "")
+                body_str = _subst_template(bt, args, shell_safe=False) if bt else json.dumps(args)
+                data_bytes = body_str.encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    return {"ok": r.status < 400, "status": r.status, "body": r.read().decode("utf-8", errors="replace")[:12000]}
+            except urllib.error.HTTPError as he:
+                return {"ok": False, "status": he.code, "body": he.read().decode("utf-8", errors="replace")[:4000]}
+        return {"ok": False, "error": f"Unsupported custom tool type: {kind}"}
 
 
 def call_http_mcp(
@@ -1499,29 +1700,40 @@ def call_http_mcp(
             sid_hdr = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
             raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw.startswith("data:") or "\ndata:" in raw:
+                cand: dict[str, Any] | None = None
                 for line in raw.splitlines():
                     if line.startswith("data:"):
                         chunk = line[5:].strip()
                         if chunk and chunk != "[DONE]":
-                            return json.loads(chunk), sid_hdr
+                            obj = json.loads(chunk)
+                            cand = obj
+                            if "result" in obj or "error" in obj:
+                                return obj, sid_hdr
+                if cand is not None:
+                    return cand, sid_hdr
             return (json.loads(raw) if raw else {"ok": True}), sid_hdr
 
     try:
-        out, sid_hdr = _post(method, params or {})
+        out, _ = _post(method, params or {})
         return out
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")[:1200]
-        if e.code in (400, 404) and method != "initialize":
+        if e.code in (400, 404, 405, 406) and method != "initialize":
             try:
                 _, sid_hdr = _post("initialize", {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "jarvis-os", "version": "7.9.5"},
+                    "clientInfo": {"name": "jarvis-os", "version": "8.3.1"},
                 })
                 if sid_hdr:
                     hdrs["Mcp-Session-Id"] = sid_hdr
-                    out2, _ = _post(method, params or {})
-                    return out2
+                try:
+                    notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+                    urllib.request.urlopen(urllib.request.Request(endpoint_url, data=notif, headers=hdrs, method="POST"), timeout=6).read()
+                except Exception:
+                    pass
+                out2, _ = _post(method, params or {})
+                return out2
             except Exception:
                 pass
         return {"ok": False, "status": e.code, "error": err_body}
@@ -1547,7 +1759,7 @@ def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None
     try:
         assert proc.stdin is not None and proc.stdout is not None
         if method != "initialize":
-            init_req = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.5"}}}) + "\n"
+            init_req = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.0.0"}}}) + "\n"
             proc.stdin.write(init_req)
             proc.stdin.flush()
             proc.stdout.readline()

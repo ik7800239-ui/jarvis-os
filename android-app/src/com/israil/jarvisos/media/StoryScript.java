@@ -53,24 +53,30 @@ public class StoryScript {
         public String narration;
         public String subtitle;
         public String visualPrompt = "";
+        public String recipe = "";
         public float durationWeight = 1.0f;
         public int mood;
 
         public Scene(String badge, String narration, String subtitle, int mood) {
-            this(badge, narration, subtitle, "", mood, 1.0f);
+            this(badge, narration, subtitle, "", mood, 1.0f, "");
         }
 
         public Scene(String badge, String narration, String subtitle, String visualPrompt, int mood) {
-            this(badge, narration, subtitle, visualPrompt, mood, 1.0f);
+            this(badge, narration, subtitle, visualPrompt, mood, 1.0f, "");
         }
 
         public Scene(String badge, String narration, String subtitle, String visualPrompt, int mood, float durationWeight) {
+            this(badge, narration, subtitle, visualPrompt, mood, durationWeight, "");
+        }
+
+        public Scene(String badge, String narration, String subtitle, String visualPrompt, int mood, float durationWeight, String recipe) {
             this.badge = badge;
             this.narration = narration;
             this.subtitle = subtitle;
             this.visualPrompt = visualPrompt == null ? "" : visualPrompt;
             this.mood = mood;
             this.durationWeight = durationWeight > 0.05f ? durationWeight : 1.0f;
+            this.recipe = recipe == null ? "" : recipe.trim();
         }
     }
 
@@ -81,6 +87,7 @@ public class StoryScript {
     public int aspectMode;
     public int bgmMood;
     public int durationSec = 16;
+    public String customHtml = "";
     public VideoStyleCloner.StyleBlueprint blueprint;
     public List<Scene> scenes = new ArrayList<>();
 
@@ -106,6 +113,7 @@ public class StoryScript {
                     .put("narration", sc.narration)
                     .put("subtitle", sc.subtitle)
                     .put("duration_weight", sc.durationWeight)
+                    .put("recipe", sc.recipe == null ? "" : sc.recipe)
                     .put("visual", sc.visualPrompt == null ? "" : sc.visualPrompt));
             }
             obj.put("scenes", arr);
@@ -148,7 +156,8 @@ public class StoryScript {
                 sc.optString("subtitle", narr),
                 sc.optString("visual", ""),
                 i,
-                dw
+                dw,
+                sc.optString("recipe", "")
             ));
         }
         return script.scenes.isEmpty() ? null : script;
@@ -304,11 +313,13 @@ public class StoryScript {
             String langName = "en".equals(prefs.getLang()) ? "English" : "Hindi / natural Hinglish (spoken cleanly, Devanagari or crisp Roman Hindi)";
             int wordsPerScene = Math.max(8, Math.min(18, prefs.getDurationSec() / 3));
             String prompt = "You are a top viral Shorts/Reels director and ad film editor. "
-                + "Write a completely original, high-retention 6-scene fast-cut promo video script in " + langName
+                + "Write a completely original, high-retention 6-scene fast-cut motion-graphics reel script in " + langName
                 + " (~" + prefs.getDurationSec() + " seconds total, ~" + wordsPerScene + " words per scene) specifically tailored to:\n" + topic
-                + "\nStructure: Shot 1 = Hook, Shot 2 = Problem/Twist, Shot 3 = Feature Reveal, Shot 4 = Proof/Action, Shot 5 = Benefit Climax, Shot 6 = Sharp CTA. "
+                + "\nCRITICAL VARIETY & FLOW RULE: Narrations across scenes 1..6 must read like ONE smooth continuous voiceover (no awkward robotic resets or long stops). "
+                + "Give every video a fresh distinct per-scene 'recipe' mix (NEVER use the same template sequence twice). "
+                + "Pick each scene's recipe dynamically from: kinetic_hook_split, phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, documentary_cut, bento_stagger, metric_counter, terminal_code, hero_spotlight, finale_group. "
                 + "Return STRICT JSON only: "
-                + "{\"title\":\"short catchy title\",\"scenes\":[{\"badge\":\"HOOK\",\"duration_weight\":1.0,\"narration\":\"engaging natural spoken line\",\"subtitle\":\"bold 3-5 word caption\",\"visual\":\"detailed English photoreal/3D image prompt with camera lighting & subject, zero text inside image\"}]} "
+                + "{\"title\":\"short catchy title\",\"scenes\":[{\"badge\":\"HOOK\",\"recipe\":\"phone_hud_orb\",\"duration_weight\":1.0,\"narration\":\"smooth continuous spoken line\",\"subtitle\":\"bold 3-4 word hook\",\"visual\":\"detailed English motion-graphic or photoreal prompt, zero text\"}]} "
                 + "with 6 fast brisk scenes. NEVER output generic filler.";
 
             String raw = AiProviderClient.generateTextSimple(prefs, prompt, 24000);

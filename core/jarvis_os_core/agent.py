@@ -14,7 +14,7 @@ from typing import Any, Callable
 from .agy_runner import AgyManager
 from .db import JarvisDatabase
 from .providers import FailoverRouter, ProviderClient
-from .tools import CORE_TOOL_SCHEMAS, ToolExecutor, smart_fetch_url
+from .tools import CORE_TOOL_SCHEMAS, ToolExecutor, load_dynamic_tool_schemas, load_live_system_rules, smart_fetch_url
 from .vault import SecretVault
 
 
@@ -105,27 +105,44 @@ class JarvisAgent:
             "codex": "Mode: Codex Agent — Autonomous sandboxed implementation & test runner.",
             "gemini_cli": "Mode: Gemini CLI Agent — Full file/terminal/web workflow via Google OAuth or API.",
         }.get(active_agent, "Mode: Autonomous Coding & Browser Agent.")
+        custom_rules = load_live_system_rules(self.db)
+        custom_rules_block = f"\n\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n{custom_rules}" if custom_rules else ""
         return (
             f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
             f"{agent_rules}\n"
             f"Preferred reply language: {reply_lang}.\n"
-            f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, create_video, social_campaign) across 1,240+ MCP servers.\n"
-            f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 1,240+ built-in/HTTP/stdio MCP servers.\n"
+            f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, use_skill_plugin, create_video, social_campaign, hot_gate) across dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents (OpenMontage, Monetag SDK/MCP, OpenClaw, Anthropic Plugins, Superpowers, ECC) & 11,038+ MCP servers.\n"
+            f"Use `use_skill_plugin(op='search'|'load'|'activate', query='...')` whenever you want specialized workflows, plugins, subagent instructions, OpenMontage pipelines, or Monetag integration! "
+            f"Use hot_gate to register NEW HTTP/Shell runtime tools, build interactive mini-apps, or edit live system rules cleanly without rebuilding! "
+            f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 11,038+ built-in/HTTP/stdio MCP servers (including `monetag` / `platform_action(platform='monetag', ...)`).\n"
             f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
             f"When the user pastes API keys or tokens in chat, they are automatically saved in the local Vault & ready to use immediately. "
             f"When giving apps, APKs, videos, or files in chat, ALWAYS include clickable `[Name](/abs/path_or_https_url)` links or `[JARVIS_MEDIA:{...}]` JSON blocks.\n"
+            f"Built-in `create_video` Director (MATCH WHAT THE USER ASKED — NEVER copy-paste templates!): When user describes realistic scenes, stories, characters, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` with per-scene `scenes[].visual` shots. When user asks for motion graphics / HUD / charts / vector animations, write custom animated SVG+HTML5 WAAPI inside `custom_html` (`window.__seekTo(tSec, energy, wordIdx)`) OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). Voice Personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n"
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool and use that skill ONLY when requested. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
             f"When the user pastes ANY YouTube/video/website link, short clip, image, or small file/snippet and says 'iski tarah bana' / 'copy this', deeply study its extracted transcript/description/palette/layout/content and build a complete working original implementation matching their request.\n"
-            f"{anchor_block}\n\n"
+            f"{anchor_block}{custom_rules_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
         )
 
     def _auto_ingest_pasted_credentials(self, user_text: str) -> str:
-        """Detect API keys or platform tokens pasted directly in chat, save to Vault cleanly, and return a redacted summary note."""
-        if not user_text or len(user_text) < 16:
+        """Detect API keys or platform tokens pasted directly in chat (fixing OCR wrap spaces), save to Vault, and return redacted note."""
+        if not user_text or len(user_text) < 12:
             return ""
+        # Rejoin line-wrapped / OCR split token fragments without glueing normal English prose words
+        norm_text = user_text
+        for _ in range(4):
+            nxt = re.sub(
+                r"\b([A-Za-z0-9_:-]*[0-9_:-][A-Za-z0-9_:-]{4,})[ \t]+(?!(?:gsk_|sk-|nvapi-|AIza|AQ\.|hf_|wsk_|smk_|luma-api-|r8_|fal_|ghp_|github_pat_|vcp_))((?:[A-Za-z0-9_:-]*[0-9_-][A-Za-z0-9_:-]*|[0-9a-fA-F]{6,}))(?=\s|$)",
+                r"\1\2",
+                norm_text,
+            )
+            if nxt == norm_text:
+                break
+            norm_text = nxt
+        scan_text = norm_text
         notes: list[str] = []
         rules = [
             ("groq", r"\bgsk_[A-Za-z0-9]{20,}\b", "provider", "Groq"),
@@ -135,27 +152,64 @@ class JarvisAgent:
             ("anthropic", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", "provider", "Anthropic Claude"),
             ("xai", r"\bxai-[A-Za-z0-9_-]{20,}\b", "provider", "xAI Grok"),
             ("huggingface", r"\bhf_[A-Za-z0-9]{20,}\b", "provider_mcp", "HuggingFace"),
+            ("wavespeed", r"\bwsk_live_[A-Za-z0-9_-]{16,}\b", "video_api", "WaveSpeed AI"),
+            ("eachlabs", r"\bsmk_[A-Za-z0-9_-]{16,}\b", "video_api", "EachLabs Video AI"),
+            ("luma", r"\bluma-api-[A-Za-z0-9_-]{16,}\b", "video_api", "Luma Dream Machine"),
+            ("minimax", r"\bsk-api-[A-Za-z0-9_-]{24,}\b", "video_api", "MiniMax Hailuo Video"),
+            ("replicate", r"\br8_[A-Za-z0-9]{20,}\b", "video_mcp", "Replicate Video AI"),
+            ("fal", r"\b(?:fal_[A-Za-z0-9_:-]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9a-fA-F]{20,})\b", "video_mcp", "fal.ai Video AI"),
             ("elevenlabs", r"\bsk_[A-Za-z0-9]{32,}\b", "platform_mcp", "ElevenLabs"),
             ("github", r"\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b", "oauth_mcp", "GitHub"),
             ("vercel", r"\bvcp_[A-Za-z0-9]{20,}\b", "platform_mcp", "Vercel"),
             ("stripe", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", "mcp", "Stripe"),
         ]
+        seen_vals: set[str] = set()
         for pid, pat, kind, label in rules:
-            for val in dict.fromkeys(re.findall(pat, user_text)):
+            for val in dict.fromkeys(re.findall(pat, scan_text)):
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
                 masked = val[:5] + "***" + val[-4:]
                 if kind in ("provider", "provider_mcp"):
                     self.vault.add_provider_key(pid, val)
                     self.db.ensure_catalog_provider_in_db(pid) if hasattr(self.db, "ensure_catalog_provider_in_db") else None
-                if kind in ("oauth_mcp", "platform_mcp", "provider_mcp", "mcp"):
+                if kind in ("oauth_mcp", "platform_mcp", "provider_mcp", "mcp", "video_mcp"):
                     self.vault.set_platform_secret(f"mcp:{pid}", {"token": val})
                     self.vault.set_platform_secret(pid, {"token": val})
                     self.db.toggle_mcp_server(pid, True)
+                elif kind == "video_api":
+                    self.vault.set_platform_secret(pid, {"token": val})
+                    self.db.set_setting(f"{pid}_api_key", val)
                 if pid == "github":
                     self.vault.set_oauth_token("github_oauth", {"access_token": val})
                     self.vault.set_oauth_token("github", {"access_token": val})
                 if pid == "elevenlabs":
                     self.db.set_setting("tts_provider", "auto_neural")
                 notes.append(f"[Auto-Vaulted: Saved {label} credential ({masked}) into Vault & activated immediately]")
+        low_u = scan_text.lower()
+        ctx_pats = [
+            ("wireflow", r"(?:wireflow)[\s\S]{0,60}?(sk-[0-9a-f]{32,})", "Wireflow Video"),
+            ("302ai", r"(?:302\.ai|302ai)[^A-Za-z0-9_-]{1,20}(sk-[A-Za-z0-9]{24,})", "302.AI Video"),
+            ("piapi", r"(?:piapi)[^A-Za-z0-9_-]{1,20}([0-9a-f]{32,})", "PiAPI Video"),
+            ("kie", r"(?:kie\.ai|\bkie\b)[^A-Za-z0-9_-]{1,20}([0-9a-f]{24,})", "Kie.ai Video"),
+            ("pexels", r"(?:pexels)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{28,})", "Pexels HD Video"),
+            ("pixabay", r"(?:pixabay)[^A-Za-z0-9_-]{1,16}([0-9]{5,}-[a-f0-9]{16,})", "Pixabay Video"),
+            ("klipy", r"(?:klipy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9_-]{18,})", "Klipy GIF"),
+            ("giphy", r"(?:giphy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{24,})", "Giphy Sticker"),
+            ("pollinations", r"(?:pollinations)[^A-Za-z0-9_-]{1,16}((?:pk|sk)_[A-Za-z0-9]{16,}|[A-Za-z0-9_-]{24,})", "Pollinations Video"),
+            ("monetag", r"(?:monetag)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9._-]{24,})", "Monetag Publisher API"),
+        ]
+        for pid, pat, label in ctx_pats:
+            if pid not in low_u and not (pid == "302ai" and "302.ai" in low_u):
+                continue
+            for val in dict.fromkeys(re.findall(pat, scan_text, flags=re.I)):
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
+                masked = val[:5] + "***" + val[-4:]
+                self.vault.set_platform_secret(pid, {"token": val})
+                self.db.set_setting(f"{pid}_api_key", val)
+                notes.append(f"[Auto-Vaulted: Saved {label} key ({masked}) into Vault & activated immediately]")
         return "\n".join(notes)
 
     def _enrich_turn_references(self, user_text: str) -> str:
@@ -324,18 +378,24 @@ class JarvisAgent:
             failover_log.append(f"agy->{agy_res.get('error', 'quota/error')}")
             auto_switched = True
 
+        wrote_since_verify = False
+        did_verify_nudge = False
+        pending_verify_prompt = ""
         for _step in range(max_steps):
             if self._stop_event.is_set():
                 final_text = final_text or "Generation stopped by user."
                 break
             emit({"type": "thinking", "step": _step + 1, "model": active_model or active_provider or "Auto"})
             history = self.db.get_messages(thread_id)
+            if pending_verify_prompt:
+                history = [*history, {"role": "user", "content": pending_verify_prompt}]
+                pending_verify_prompt = ""
             cp = self.db.get_task_checkpoint(thread_id)
             res = self.router.invoke_with_failover(
                 thread_id=thread_id,
                 canonical_messages=history,
                 system_prompt=sys_prompt,
-                tool_schemas=CORE_TOOL_SCHEMAS,
+                tool_schemas=[*CORE_TOOL_SCHEMAS, *load_dynamic_tool_schemas()],
                 preferred_provider=active_provider,
                 preferred_model=active_model,
                 rolling_digest=cp.get("rolling_digest", ""),
@@ -355,8 +415,20 @@ class JarvisAgent:
 
             tcs = res.get("tool_calls") or []
             if not tcs:
+                if wrote_since_verify and not did_verify_nudge and not self._stop_event.is_set():
+                    did_verify_nudge = True
+                    files_str = ", ".join(edited_files[-5:]) if edited_files else "edited files"
+                    pending_verify_prompt = f"[SELF-VERIFY GATE] Verify edited files ({files_str}) cleanly via project_check or run_command before finalizing your answer."
+                    emit({"type": "notice", "text": "Self-Verify Gate: verifying edits before finalizing..."})
+                    continue
                 final_text = res.get("content") or "(No text returned)"
                 break
+            for tc_chk in tcs:
+                tname_chk = tc_chk.get("name", "")
+                if tname_chk in ("write_file", "edit_file", "multi_edit"):
+                    wrote_since_verify = True
+                elif tname_chk in ("project_check", "run_command", "git_tool"):
+                    wrote_since_verify = False
 
             # Execute tools locally & record protocol-clean tool sequence
             step_results: list[dict[str, Any]] = []

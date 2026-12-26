@@ -66,6 +66,65 @@ def poll_github_device_token(vault: SecretVault, client_id: str, device_code: st
     return {"ok": False, "error": "Device auth timed out"}
 
 
+GOOGLE_SCOPE_PRESETS: dict[str, list[str]] = {
+    "basic": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+    ],
+    "stitch": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+    ],
+    "search_analytics": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/webmasters.readonly",
+        "https://www.googleapis.com/auth/analytics.readonly",
+    ],
+    "drive": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/drive.readonly",
+    ],
+    "youtube": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/youtube.upload",
+        "https://www.googleapis.com/auth/youtube.readonly",
+    ],
+    "workspace": [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/youtube.upload",
+        "https://www.googleapis.com/auth/youtube.readonly",
+        "https://www.googleapis.com/auth/webmasters.readonly",
+        "https://www.googleapis.com/auth/analytics.readonly",
+    ],
+}
+
+
+def resolve_google_scopes(scope_mode: str = "basic", scopes: list[str] | None = None) -> list[str]:
+    """Return least-privilege Google OAuth scope list from preset table."""
+    if scopes:
+        return list(scopes)
+    mode = (scope_mode or "basic").strip().lower()
+    aliases = {
+        "google_search_console": "search_analytics",
+        "google_analytics": "search_analytics",
+        "google_drive": "drive",
+        "yt_only": "youtube",
+    }
+    key = aliases.get(mode, mode)
+    return list(GOOGLE_SCOPE_PRESETS.get(key, GOOGLE_SCOPE_PRESETS["youtube"]))
+
+
 def build_google_pkce_auth_url(
     client_id: str,
     redirect_uri: str = "http://127.0.0.1:48123/oauth2callback",
@@ -79,30 +138,7 @@ def build_google_pkce_auth_url(
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = secrets.token_urlsafe(16)
-    mode = (scope_mode or "youtube").strip().lower()
-    if scopes:
-        chosen_scopes = list(scopes)
-    elif mode == "basic":
-        chosen_scopes = ["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"]
-    elif mode == "workspace":
-        chosen_scopes = [
-            "openid",
-            "https://www.googleapis.com/auth/userinfo.email",
-            "https://www.googleapis.com/auth/userinfo.profile",
-            "https://www.googleapis.com/auth/drive.readonly",
-            "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.readonly",
-            "https://www.googleapis.com/auth/webmasters.readonly",
-            "https://www.googleapis.com/auth/analytics.readonly",
-        ]
-    else:
-        chosen_scopes = [
-            "openid",
-            "https://www.googleapis.com/auth/userinfo.email",
-            "https://www.googleapis.com/auth/userinfo.profile",
-            "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.readonly",
-        ]
+    chosen_scopes = resolve_google_scopes(scope_mode, scopes)
     scope_str = " ".join(chosen_scopes)
     params = urllib.parse.urlencode({
         "client_id": cid,
@@ -121,6 +157,7 @@ def build_google_pkce_auth_url(
         "state": state,
         "redirect_uri": redirect_uri,
         "client_id": cid,
+        "scope": scope_str,
     }
 
 
@@ -176,6 +213,7 @@ def wait_google_pkce_callback(
     port: int = 48123,
     client_secret: str = "",
     timeout_sec: int = 120,
+    expected_scope: str = "",
 ) -> dict[str, Any]:
     """Wait on 127.0.0.1 loopback HTTP server for Google OAuth code and exchange for tokens."""
     import urllib.error
@@ -234,9 +272,10 @@ def wait_google_pkce_callback(
                         name = str(uj.get("name") or email)
                     except Exception:
                         pass
-                vault.set_oauth_token("google_oauth", {**tok, "email": email, "name": name, "obtained_at": time.time()})
+                granted_scope = str(tok.get("scope") or expected_scope or "")
+                vault.set_oauth_token("google_oauth", {**tok, "scope": granted_scope, "email": email, "name": name, "obtained_at": time.time()})
                 result.clear()
-                result.update({"ok": True, "provider": "google_oauth", "email": email, "name": name})
+                result.update({"ok": True, "provider": "google_oauth", "email": email, "name": name, "scope": granted_scope})
             except urllib.error.HTTPError as he:
                 raw_e = he.read().decode("utf-8", errors="replace")[:400]
                 try:
@@ -300,7 +339,7 @@ def discover_mcp_oauth_metadata(mcp_url: str, www_auth: str = "") -> dict[str, A
     prm_urls.append(f"{origin}/.well-known/oauth-protected-resource")
     for u in prm_urls:
         try:
-            with urllib.request.urlopen(urllib.request.Request(u, headers={"Accept": "application/json"}), timeout=4) as r:
+            with urllib.request.urlopen(urllib.request.Request(u, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}), timeout=8) as r:
                 data = json.loads(r.read().decode("utf-8"))
                 if isinstance(data, dict) and data.get("authorization_servers"):
                     prm = data
@@ -314,11 +353,12 @@ def discover_mcp_oauth_metadata(mcp_url: str, www_auth: str = "") -> dict[str, A
     meta: dict[str, Any] | None = None
     for cu in (
         f"{as_origin}/.well-known/oauth-authorization-server{as_path}",
+        f"{as_origin}/.well-known/openid-configuration{as_path}",
         f"{auth_server}/.well-known/oauth-authorization-server",
         f"{auth_server}/.well-known/openid-configuration",
     ):
         try:
-            with urllib.request.urlopen(urllib.request.Request(cu, headers={"Accept": "application/json"}), timeout=4) as r:
+            with urllib.request.urlopen(urllib.request.Request(cu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}), timeout=8) as r:
                 data = json.loads(r.read().decode("utf-8"))
                 if isinstance(data, dict) and data.get("authorization_endpoint") and data.get("token_endpoint"):
                     meta = data
@@ -326,7 +366,7 @@ def discover_mcp_oauth_metadata(mcp_url: str, www_auth: str = "") -> dict[str, A
         except Exception:
             pass
     m_sc = re.search(r'scope="([^"]+)"', www_auth or "", re.I)
-    scopes = m_sc.group(1).split() if m_sc else ((prm or {}).get("scopes_supported") or (meta or {}).get("scopes_supported") or [])
+    scopes = [s for s in m_sc.group(1).split() if s] if m_sc else ((prm or {}).get("scopes_supported") or (meta or {}).get("scopes_supported") or [])
     return {"prm": prm, "meta": meta, "resource": (prm or {}).get("resource") or mcp_url, "scopes": scopes}
 
 
@@ -335,9 +375,9 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
     import urllib.error
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.5"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
-        with urllib.request.urlopen(req, timeout=6) as r:
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.1"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3"}, method="POST")
+        with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 return {"ok": True, "mode": "direct_open", "id": mcp_id}
     except urllib.error.HTTPError as he:
@@ -358,10 +398,11 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
     for payload in (
         {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
         {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
+        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
     ):
         try:
-            r_req = urllib.request.Request(reg_ep, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
-            with urllib.request.urlopen(r_req, timeout=6) as resp:
+            r_req = urllib.request.Request(reg_ep, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"}, method="POST")
+            with urllib.request.urlopen(r_req, timeout=8) as resp:
                 rj = json.loads(resp.read().decode("utf-8"))
                 client_id = str(rj.get("client_id") or "")
                 client_secret = str(rj.get("client_secret") or "")
@@ -384,7 +425,7 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
         "code_challenge_method": "S256",
     }
     if disc.get("scopes"):
-        qp["scope"] = " ".join(str(s) for s in disc["scopes"][:12])
+        qp["scope"] = " ".join(str(s) for s in disc["scopes"][:40])
     if disc.get("resource"):
         qp["resource"] = str(disc["resource"])
     sep = "&" if "?" in meta["authorization_endpoint"] else "?"
@@ -406,30 +447,56 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
 
 def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: int = 48123, timeout_sec: int = 120) -> dict[str, Any]:
     """Listen on 127.0.0.1 for /oauth/mcp-callback and exchange PKCE code for MCP Bearer token."""
+    global _ACTIVE_OAUTH_SERVER
     result: dict[str, Any] = {"ok": False, "error": "MCP OAuth timed out"}
     done_evt = threading.Event()
     mcp_id = str(pending.get("id") or "")
 
     class McpCb(http.server.BaseHTTPRequestHandler):
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path != "/oauth/mcp-callback":
-                self.send_response(404)
+                # Browsers always request /favicon.ico; ignore without ending listener loop
+                self.send_response(204 if parsed.path == "/favicon.ico" else 404)
+                self._send_cors_headers()
                 self.end_headers()
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             code = (qs.get("code") or [""])[0]
             state = (qs.get("state") or [""])[0]
             err = (qs.get("error") or [""])[0]
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            if err or not code or (pending.get("state") and state != pending.get("state")):
-                result["error"] = err or "Invalid state or missing code"
-                self.wfile.write(f"<h2>MCP Auth Error: {result['error']}</h2>".encode("utf-8"))
+            err_desc = (qs.get("error_description") or [""])[0]
+            if not err and not code:
+                # Tolerate portal health-ping before real OAuth redirect
+                body = b'{"ok":true,"app":"jarvis-os"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self._send_cors_headers()
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if err or (pending.get("state") and state != pending.get("state")):
+                result["error"] = f"{err}: {err_desc}".strip(": ") or "Invalid OAuth state"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._send_cors_headers()
+                self.end_headers()
+                self.wfile.write(f"<h2>MCP Auth Error: {result['error']}</h2><p>Return to JarvisOS.</p>".encode("utf-8"))
                 done_evt.set()
                 return
-            self.wfile.write(b"<h2>MCP Connected! Return to JarvisOS.</h2><script>setTimeout(function(){window.close();},1200);</script>")
             try:
                 form = {
                     "grant_type": "authorization_code",
@@ -445,7 +512,7 @@ def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: i
                 t_req = urllib.request.Request(
                     str(pending["token_endpoint"]),
                     data=urllib.parse.urlencode(form).encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"},
                     method="POST",
                 )
                 with urllib.request.urlopen(t_req, timeout=20) as resp:
@@ -454,20 +521,47 @@ def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: i
                 if tok:
                     vault.set_platform_secret(f"mcp:{mcp_id}", {"token": tok, "refresh_token": str(tj.get("refresh_token") or "")})
                     result.clear()
-                    result.update({"ok": True, "id": mcp_id, "signed_in": True})
+                    result.update({"ok": True, "id": mcp_id, "signed_in": True, "token_saved": True, "message": f"Connected {mcp_id}!"})
                 else:
                     result["error"] = tj.get("error_description") or tj.get("error") or "No access_token returned"
             except Exception as exc:
                 result["error"] = str(exc)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if result.get("ok"):
+                self.wfile.write(b"<h2>MCP Connected! Return to JarvisOS.</h2><script>setTimeout(function(){window.close();},1200);</script>")
+            else:
+                self.wfile.write(f"<h2>MCP Auth Issue</h2><p>{result.get('error', 'Failed')}</p>".encode("utf-8"))
             done_evt.set()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = http.server.HTTPServer(("127.0.0.1", port), McpCb)
-    t = threading.Thread(target=lambda: server.handle_request(), daemon=True)
+    stop_active_google_oauth_server()
+    server = _ReusableOAuthHTTPServer(("127.0.0.1", port), McpCb)
+    server.timeout = 0.5
+    with _ACTIVE_OAUTH_SERVER_LOCK:
+        _ACTIVE_OAUTH_SERVER = server
+    deadline = time.time() + timeout_sec
+
+    def _serve() -> None:
+        while not done_evt.is_set() and time.time() < deadline:
+            with _ACTIVE_OAUTH_SERVER_LOCK:
+                if _ACTIVE_OAUTH_SERVER is not server:
+                    break
+            try:
+                server.handle_request()
+            except Exception:
+                break
+        done_evt.set()
+
+    t = threading.Thread(target=_serve, daemon=True)
     t.start()
     done_evt.wait(timeout_sec)
+    with _ACTIVE_OAUTH_SERVER_LOCK:
+        if _ACTIVE_OAUTH_SERVER is server:
+            _ACTIVE_OAUTH_SERVER = None
     try:
         server.server_close()
     except Exception:

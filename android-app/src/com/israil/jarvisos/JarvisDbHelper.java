@@ -5,6 +5,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -30,11 +31,12 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 7;
+    private static final int DB_VERSION = 12;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
     private static Map<String, JSONObject> cachedMcpMetaById = null;
+    private static JSONObject cachedSkillsCatalog = null;
     private final Context appCtx;
 
     public JarvisDbHelper(Context ctx) {
@@ -172,6 +174,39 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 db.execSQL("UPDATE settings SET value='hi-IN-MadhurNeural' WHERE key='jarvis_voice_name' AND (value='' OR value LIKE 'en-IN-Chirp3%')");
             } catch (Exception ignored) {}
         }
+        if (oldVersion < 8) {
+            try {
+                seedMcpServers(db);
+                db.execSQL("UPDATE settings SET value='Wan-AI/Wan2.1-T2V-1.3B' WHERE key='hf_video_model' AND (value='' OR value='ali-vilab/text-to-video-ms-1.7b')");
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 9) {
+            try {
+                seedMcpServers(db);
+                seedProvider(db, "ollama", "Ollama / Local (4GB+ RAM)", "Ollama", "#64748B", "openai", "local",
+                        "http://127.0.0.1:11434/v1",
+                        "http://127.0.0.1:11434/api/tags",
+                        "qwen2.5:3b", 13,
+                        new String[]{"qwen2.5:3b", "qwen2.5-coder:3b", "qwen2.5:1.5b", "llama3.2:3b", "gemma2:2b", "qwen2.5-coder:7b"});
+                db.execSQL("UPDATE providers SET default_model='qwen2.5:3b', models_json=? WHERE id='ollama'",
+                        new Object[]{"[\"qwen2.5:3b\",\"qwen2.5-coder:3b\",\"qwen2.5:1.5b\",\"llama3.2:3b\",\"gemma2:2b\",\"qwen2.5-coder:7b\"]"});
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 10) {
+            try {
+                seedMcpServers(db);
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 11) {
+            try {
+                seedMcpServers(db);
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 12) {
+            try {
+                seedMcpServers(db);
+            } catch (Exception ignored) {}
+        }
     }
 
     private void seedDefaults() {
@@ -282,11 +317,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                     "Qwen/Qwen2.5-Coder-32B-Instruct", 12,
                     new String[]{"Qwen/Qwen2.5-Coder-32B-Instruct"});
 
-            seedProvider(db, "ollama", "Ollama / Local LAN", "Ollama", "#64748B", "openai", "local",
+            seedProvider(db, "ollama", "Ollama / Local (4GB+ RAM)", "Ollama", "#64748B", "openai", "local",
                     "http://127.0.0.1:11434/v1",
                     "http://127.0.0.1:11434/api/tags",
-                    "qwen2.5-coder:7b", 13,
-                    new String[]{"qwen2.5-coder:7b"});
+                    "qwen2.5:3b", 13,
+                    new String[]{"qwen2.5:3b", "qwen2.5-coder:3b", "qwen2.5:1.5b", "llama3.2:3b", "gemma2:2b", "qwen2.5-coder:7b"});
 
             seedProvider(db, "pollinations", "Pollinations Free AI (Zero-Key)", "Pollinations", "#06B6D4", "openai", "none",
                     "https://text.pollinations.ai/openai",
@@ -1320,24 +1355,47 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         JSONArray mcpCat = loadMcpCatalogFromAssets();
         if (mcpCat.length() > 0) {
             db.beginTransaction();
-            try {
+            try (
+                SQLiteStatement insStmt = db.compileStatement(
+                    "INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, auth_type, oauth_url, enabled, tools_count) VALUES (?,?,?,?,?,?,?,?)");
+                SQLiteStatement updMeta = db.compileStatement(
+                    "UPDATE mcp_servers SET name=?, auth_type=?, oauth_url=? WHERE id=? AND command_or_url NOT LIKE 'http://127.0.0.1%'");
+                SQLiteStatement updUrl = db.compileStatement(
+                    "UPDATE mcp_servers SET command_or_url=? WHERE id=? AND command_or_url NOT LIKE 'http://127.0.0.1%'")
+            ) {
                 for (int i = 0; i < mcpCat.length(); i++) {
                     JSONObject m = mcpCat.optJSONObject(i);
                     if (m == null) continue;
-                    ContentValues cv = new ContentValues();
-                    cv.put("id", m.optString("id"));
-                    cv.put("name", m.optString("name", m.optString("id")));
-                    cv.put("transport", m.optString("transport", "http"));
-                    cv.put("command_or_url", m.optString("command_or_url", ""));
-                    cv.put("auth_type", m.optString("auth_type", "none"));
-                    cv.put("oauth_url", m.optString("oauth_url", ""));
-                    cv.put("enabled", m.optBoolean("enabled", false) ? 1 : 0);
-                    cv.put("tools_count", m.optInt("tools_count", 0));
-                    db.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+                    String id = m.optString("id", "");
+                    if (id.isEmpty()) continue;
+                    String name = m.optString("name", id);
+                    String tr = m.optString("transport", "http");
+                    String cmdUrl = m.optString("command_or_url", "");
                     String aType = m.optString("auth_type", "none");
-                    if (m.optBoolean("curated", false) && ("mcp_oauth".equals(aType) || "google_oauth".equals(aType))) {
-                        db.execSQL("UPDATE mcp_servers SET command_or_url=?, auth_type=?, oauth_url=? WHERE id=? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
-                                new Object[]{m.optString("command_or_url"), aType, m.optString("oauth_url"), m.optString("id")});
+                    String oUrl = m.optString("oauth_url", "");
+                    insStmt.clearBindings();
+                    insStmt.bindString(1, id);
+                    insStmt.bindString(2, name);
+                    insStmt.bindString(3, tr);
+                    insStmt.bindString(4, cmdUrl);
+                    insStmt.bindString(5, aType);
+                    insStmt.bindString(6, oUrl);
+                    insStmt.bindLong(7, m.optBoolean("enabled", false) ? 1L : 0L);
+                    insStmt.bindLong(8, m.optInt("tools_count", 0));
+                    insStmt.executeInsert();
+                    if (m.optBoolean("curated", false)) {
+                        updMeta.clearBindings();
+                        updMeta.bindString(1, name);
+                        updMeta.bindString(2, aType);
+                        updMeta.bindString(3, oUrl);
+                        updMeta.bindString(4, id);
+                        updMeta.executeUpdateDelete();
+                        if ("mcp_oauth".equals(aType) || "google_oauth".equals(aType)) {
+                            updUrl.clearBindings();
+                            updUrl.bindString(1, cmdUrl);
+                            updUrl.bindString(2, id);
+                            updUrl.executeUpdateDelete();
+                        }
                     }
                 }
                 db.setTransactionSuccessful();
@@ -1377,6 +1435,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"figma", "Figma Design MCP (OAuth / Token)", "http", "https://mcp.figma.com/mcp", "mcp_oauth", "https://mcp.figma.com/mcp", 14},
                 {"canva", "Canva Design Studio MCP (OAuth)", "http", "https://mcp.canva.com/mcp", "mcp_oauth", "https://mcp.canva.com/mcp", 12},
                 {"huggingface", "HuggingFace Models & Spaces MCP (OAuth)", "http", "https://huggingface.co/mcp", "mcp_oauth", "https://huggingface.co/mcp", 18},
+                {"fal", "fal.ai Video & Image MCP (OAuth — Wan/Kling/Veo/LTX)", "http", "https://mcp.fal.ai/mcp-relay", "mcp_oauth", "https://mcp.fal.ai/mcp-relay", 12},
+                {"replicate", "Replicate Video & AI MCP (OAuth — Wan2.2/LTX)", "http", "https://mcp.replicate.com/mcp", "mcp_oauth", "https://mcp.replicate.com/mcp", 14},
+                {"runway", "Runway Gen-3/Gen-4 Video MCP (OAuth)", "http", "https://mcp.runwayml.com/mcp", "mcp_oauth", "https://mcp.runwayml.com/mcp", 10},
+                {"higgsfield", "Higgsfield Cinema Video MCP (OAuth)", "http", "https://mcp.higgsfield.ai/mcp", "mcp_oauth", "https://mcp.higgsfield.ai/mcp", 10},
+                {"heygen", "HeyGen AI Avatar Video MCP (OAuth)", "http", "https://mcp.heygen.com/mcp", "mcp_oauth", "https://mcp.heygen.com/mcp", 12},
+                {"apipod", "APIPod 270+ Video/Image MCP (OAuth — Wan/Veo/Kling)", "http", "https://api.apipod.ai/mcp", "mcp_oauth", "https://api.apipod.ai/mcp", 14},
                 {"supabase", "Supabase Postgres & Edge MCP (OAuth)", "http", "https://mcp.supabase.com/mcp", "mcp_oauth", "https://mcp.supabase.com/mcp", 20},
                 {"stripe", "Stripe Payments & Invoices MCP (OAuth)", "http", "https://mcp.stripe.com/", "mcp_oauth", "https://mcp.stripe.com/", 16},
                 {"atlassian", "Atlassian Jira & Confluence MCP (OAuth)", "http", "https://mcp.atlassian.com/v1/mcp", "mcp_oauth", "https://mcp.atlassian.com/v1/mcp", 20},
@@ -1561,15 +1625,184 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONArray saveSkill(String name, String description, String instructions) throws JSONException {
+        String cleanName = name == null ? "Skill" : name.trim();
+        String sid = "";
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT id FROM skills WHERE LOWER(name)=LOWER(?)", new String[]{cleanName})) {
+            if (c.moveToFirst()) sid = c.getString(0);
+        } catch (Exception ignored) {}
+        if (sid.isEmpty()) sid = "sk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
         ContentValues cv = new ContentValues();
-        cv.put("id", "sk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10));
-        cv.put("name", name == null ? "Skill" : name.trim());
+        cv.put("id", sid);
+        cv.put("name", cleanName);
         cv.put("description", description == null ? "" : description.trim());
         cv.put("instructions", instructions == null ? "" : instructions.trim());
         cv.put("enabled", 1);
         cv.put("updated_at", System.currentTimeMillis() / 1000.0);
         getWritableDatabase().insertWithOnConflict("skills", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         return listSkills();
+    }
+
+    private synchronized JSONObject loadSkillsCatalogFromAssets() {
+        if (cachedSkillsCatalog != null) return cachedSkillsCatalog;
+        JSONObject root = new JSONObject();
+        try (GZIPInputStream gzis = new GZIPInputStream(appCtx.getAssets().open("skills_plugins_catalog.json.gz"));
+             BufferedReader br = new BufferedReader(new InputStreamReader(gzis, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String ln;
+            while ((ln = br.readLine()) != null) sb.append(ln);
+            root = new JSONObject(sb.toString());
+        } catch (Exception ignored) {}
+        cachedSkillsCatalog = root;
+        return cachedSkillsCatalog;
+    }
+
+    public JSONObject getSkillsCatalogStatsJson() {
+        JSONObject stats = loadSkillsCatalogFromAssets().optJSONObject("stats");
+        return stats != null ? stats : new JSONObject();
+    }
+
+    public JSONArray getFeaturedSkillReposJson() {
+        JSONArray repos = loadSkillsCatalogFromAssets().optJSONArray("repos");
+        return repos != null ? repos : new JSONArray();
+    }
+
+    private static String readSkillDocIfPresent(File f) {
+        try {
+            if (f == null || !f.isFile()) return "";
+            byte[] buf = new byte[(int) Math.min(f.length(), 14000)];
+            try (FileInputStream fis = new FileInputStream(f)) {
+                int n = fis.read(buf);
+                return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public JSONObject loadSkillPluginDetailJson(String itemId, String kind) throws JSONException {
+        JSONObject root = loadSkillsCatalogFromAssets();
+        JSONArray items = root.optJSONArray("items");
+        String target = itemId == null ? "" : itemId.trim().toLowerCase(java.util.Locale.US);
+        String kFilter = kind == null ? "" : kind.trim().toLowerCase(java.util.Locale.US);
+        JSONObject match = null;
+        if (items != null && !target.isEmpty()) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.getJSONObject(i);
+                if (!kFilter.isEmpty() && !"all".equals(kFilter) && !kFilter.equals(it.optString("k", "").toLowerCase(java.util.Locale.US))) {
+                    continue;
+                }
+                if (target.equals(it.optString("i", "").toLowerCase(java.util.Locale.US))
+                        || target.equals(it.optString("n", "").toLowerCase(java.util.Locale.US))) {
+                    match = it;
+                    break;
+                }
+            }
+            if (match == null) {
+                JSONObject sr = searchSkillsCatalogJson(itemId, kFilter.isEmpty() ? "all" : kFilter, 1, 0);
+                JSONArray sItems = sr.optJSONArray("items");
+                if (sItems != null && sItems.length() > 0) match = sItems.getJSONObject(0);
+            }
+        }
+        String content = "";
+        String resolvedPath = "";
+        if (match != null) {
+            String lp = match.optString("l", "");
+            if (!lp.isEmpty()) {
+                File f = new File(lp);
+                for (File cand : f.isDirectory()
+                        ? new File[]{new File(f, "SKILL.md"), new File(f, ".claude-plugin/plugin.json"), new File(f, "plugin.json"), new File(f, "README.md")}
+                        : new File[]{f}) {
+                    String txt = readSkillDocIfPresent(cand);
+                    if (!txt.isEmpty()) {
+                        content = txt;
+                        resolvedPath = cand.getAbsolutePath();
+                        break;
+                    }
+                }
+            }
+            if (content.isEmpty()) content = match.optString("d", "");
+        }
+        return new JSONObject()
+                .put("ok", match != null)
+                .put("entry", match != null ? match : new JSONObject().put("i", itemId).put("n", itemId).put("k", kind))
+                .put("resolved_path", resolvedPath)
+                .put("content", content);
+    }
+
+    public JSONObject searchSkillsCatalogJson(String query, String kind, int limit, int offset) throws JSONException {
+        JSONObject root = loadSkillsCatalogFromAssets();
+        JSONArray items = root.optJSONArray("items");
+        String qLow = query == null ? "" : query.trim().toLowerCase(java.util.Locale.US);
+        String kLow = kind == null ? "all" : kind.trim().toLowerCase(java.util.Locale.US);
+        String[] toks = qLow.isEmpty() ? new String[0] : qLow.split("\\s+");
+        int cap = Math.max(1, Math.min(100, limit <= 0 ? 40 : limit));
+        int off = Math.max(0, offset);
+        List<int[]> scored = new ArrayList<>();
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.getJSONObject(i);
+                String ik = it.optString("k", "skill").toLowerCase(java.util.Locale.US);
+                if (!kLow.isEmpty() && !"all".equals(kLow) && !kLow.equals(ik)) continue;
+                if (toks.length == 0) {
+                    scored.add(new int[]{1, i});
+                    continue;
+                }
+                String iid = it.optString("i", "").toLowerCase(java.util.Locale.US);
+                String nm = it.optString("n", "").toLowerCase(java.util.Locale.US);
+                String src = it.optString("s", "").toLowerCase(java.util.Locale.US);
+                String catS = it.optString("c", "").toLowerCase(java.util.Locale.US);
+                String desc = it.optString("d", "").toLowerCase(java.util.Locale.US);
+                int sc = 0;
+                boolean okAll = true;
+                for (String tk : toks) {
+                    if (tk.isEmpty()) continue;
+                    if (iid.equals(tk) || nm.equals(tk)) sc += 40;
+                    else if (iid.contains(tk) || nm.contains(tk)) sc += 18;
+                    else if (src.contains(tk) || catS.contains(tk)) sc += 10;
+                    else if (desc.contains(tk)) sc += 5;
+                    else { okAll = false; break; }
+                }
+                if (okAll) scored.add(new int[]{sc, i});
+            }
+        }
+        if (toks.length > 0) {
+            scored.sort((a, b) -> Integer.compare(b[0], a[0]));
+        }
+        JSONArray page = new JSONArray();
+        int end = Math.min(scored.size(), off + cap);
+        if (items != null) {
+            for (int idx = off; idx < end; idx++) {
+                page.put(items.getJSONObject(scored.get(idx)[1]));
+            }
+        }
+        return new JSONObject()
+                .put("ok", true)
+                .put("total", scored.size())
+                .put("offset", off)
+                .put("limit", cap)
+                .put("items", page)
+                .put("stats", getSkillsCatalogStatsJson())
+                .put("repos", getFeaturedSkillReposJson());
+    }
+
+    public JSONObject activateCatalogSkillJson(String itemId, String kind) throws JSONException {
+        JSONObject det = loadSkillPluginDetailJson(itemId, kind);
+        if (!det.optBoolean("ok", false)) {
+            return det.put("error", "Catalog item not found: " + itemId);
+        }
+        JSONObject ent = det.optJSONObject("entry");
+        String sname = ent.optString("n", itemId);
+        String sdesc = "[" + ent.optString("s", "catalog") + "] " + ent.optString("d", "");
+        if (sdesc.length() > 240) sdesc = sdesc.substring(0, 240);
+        String content = det.optString("content", ent.optString("d", ""));
+        if (content.length() > 900) content = content.substring(0, 900);
+        String rp = det.optString("resolved_path", "");
+        String sinst = "Catalog " + ent.optString("k", "skill") + " '" + sname + "' (" + ent.optString("s", "") + "). "
+                + (rp.isEmpty() ? "" : ("Path: " + rp + ". "))
+                + (!ent.optString("u", "").isEmpty() ? ("URL: " + ent.optString("u") + ". ") : "")
+                + content;
+        JSONArray skills = saveSkill(sname, sdesc, sinst);
+        return det.put("ok", true).put("activated", true).put("skills", skills);
     }
 
     public JSONArray deleteSkill(String sid) throws JSONException {
@@ -1624,25 +1857,72 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         return out;
     }
 
+    private static String resolveMcpTokenFromMap(Map<String, String> secMap, String sid) {
+        if (sid == null || sid.isEmpty()) return "";
+        String t = secMap.get("mcp_token:" + sid);
+        if (t != null && !t.isEmpty()) return t;
+        t = secMap.get("oauth_token:" + sid);
+        if (t != null && !t.isEmpty()) return t;
+        t = secMap.get("plat:" + sid);
+        if (t != null && !t.isEmpty()) return t;
+        if ("github".equals(sid)) {
+            t = secMap.get("oauth_token:github_oauth");
+            return t == null ? "" : t;
+        }
+        if (sid.startsWith("google_") || "stitch".equals(sid)) {
+            String g = secMap.get("oauth_token:google_oauth");
+            if (g != null && !g.isEmpty()) {
+                String sc = secMap.get("oauth_scopes:google_oauth");
+                if (sc == null || sc.isEmpty() || "stitch".equals(sid)
+                        || ("google_drive".equals(sid) && sc.contains("drive"))
+                        || ("google_search_console".equals(sid) && sc.contains("webmasters"))
+                        || ("google_analytics".equals(sid) && sc.contains("analytics"))) {
+                    return g;
+                }
+            }
+        }
+        return "";
+    }
+
     public JSONArray listMcpServers() throws JSONException {
         loadMcpCatalogFromAssets();
+        SQLiteDatabase db = getReadableDatabase();
+        Map<String, String> secMap = new HashMap<>();
+        try (Cursor sc = db.rawQuery(
+                "SELECT key, value FROM secrets WHERE key LIKE 'mcp_token:%' OR key LIKE 'oauth_token:%' OR key LIKE 'plat:%' OR key='oauth_scopes:google_oauth'", null)) {
+            while (sc.moveToNext()) secMap.put(sc.getString(0), sc.getString(1));
+        } catch (Exception ignored) {}
+        Map<String, String> probedMap = new HashMap<>();
+        try (Cursor pc = db.rawQuery(
+                "SELECT key, value FROM settings WHERE key LIKE 'mcp_probed:%'", null)) {
+            while (pc.moveToNext()) probedMap.put(pc.getString(0), pc.getString(1));
+        } catch (Exception ignored) {}
         JSONArray arr = new JSONArray();
-        try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM mcp_servers ORDER BY enabled DESC, transport ASC, id ASC", null)) {
+        try (Cursor c = db.rawQuery("SELECT * FROM mcp_servers ORDER BY enabled DESC, transport ASC, id ASC", null)) {
             while (c.moveToNext()) {
                 JSONObject o = cursorRowToJson(c);
                 String sid = o.optString("id");
-                String tok = getMcpAuthToken(sid);
+                String tok = resolveMcpTokenFromMap(secMap, sid);
+                String authType = o.optString("auth_type", "none");
+                boolean isBuiltin = "builtin".equals(o.optString("transport"));
+                boolean hasTok = !tok.isEmpty();
+                String pVal = probedMap.get("mcp_probed:" + sid);
+                boolean probedLive = isBuiltin || (pVal != null && !pVal.isEmpty());
                 o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
-                o.put("signed_in", "none".equals(o.optString("auth_type")) || !tok.isEmpty());
+                o.put("has_token", hasTok);
+                o.put("probed_ready", probedLive);
+                o.put("signed_in", isBuiltin || hasTok || ("http".equals(o.optString("transport")) && "none".equals(authType) && probedLive));
                 JSONObject meta = cachedMcpMetaById != null ? cachedMcpMetaById.get(sid) : null;
                 if (meta != null) {
                     o.put("category", meta.optString("category", "ai"));
                     o.put("description", meta.optString("description", o.optString("name")));
+                    o.put("pricing_tier", meta.optString("pricing_tier", "none".equals(o.optString("auth_type")) ? "free" : "freemium"));
                     o.put("icon_url", meta.optString("icon_url", ""));
                     o.put("curated", meta.optBoolean("curated", false));
                 } else {
                     o.put("category", "builtin".equals(o.optString("transport")) ? "builtin" : "custom");
                     o.put("description", o.optString("name"));
+                    o.put("pricing_tier", "none".equals(o.optString("auth_type")) ? "free" : "freemium");
                     o.put("icon_url", "");
                     o.put("curated", true);
                 }
@@ -1673,9 +1953,17 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         t = getSecret("plat:" + sid);
         if (!t.isEmpty()) return t;
         if ("github".equals(sid)) return getSecret("oauth_token:github_oauth");
-        if (sid != null && sid.startsWith("google_") || "stitch".equals(sid)) {
+        if ((sid != null && sid.startsWith("google_")) || "stitch".equals(sid)) {
             String g = getSecret("oauth_token:google_oauth");
-            if (!g.isEmpty()) return g;
+            if (!g.isEmpty()) {
+                String sc = getSecret("oauth_scopes:google_oauth");
+                if (sc.isEmpty() || "stitch".equals(sid)
+                        || ("google_drive".equals(sid) && sc.contains("drive"))
+                        || ("google_search_console".equals(sid) && sc.contains("webmasters"))
+                        || ("google_analytics".equals(sid) && sc.contains("analytics"))) {
+                    return g;
+                }
+            }
         }
         return "";
     }

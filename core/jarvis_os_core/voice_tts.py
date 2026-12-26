@@ -11,17 +11,24 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import wave
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
@@ -36,6 +43,65 @@ ELEVENLABS_VOICES: dict[str, dict[str, str]] = {
 }
 DEFAULT_ELEVENLABS_VOICE_ID = "K24eC7JpUgk8zMtQYrpV"
 DEFAULT_EDGE_VOICE = "hi-IN-MadhurNeural"
+
+SHERPA_BASE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
+OFFLINE_VOICE_PACKS: dict[str, dict[str, Any]] = {
+    "piper_rohan": {
+        "label": "Piper Hindi Rohan (Male INT8)",
+        "archive": "vits-piper-hi_IN-rohan-medium-int8.tar.bz2",
+        "dir": "vits-piper-hi_IN-rohan-medium-int8",
+        "model": "hi_IN-rohan-medium.onnx",
+        "voices": "",
+        "engine": "piper",
+        "sid": 0,
+        "female": False,
+        "size_mb": 20,
+    },
+    "piper_priyamvada": {
+        "label": "Piper Hindi Priyamvada (Female INT8)",
+        "archive": "vits-piper-hi_IN-priyamvada-medium-int8.tar.bz2",
+        "dir": "vits-piper-hi_IN-priyamvada-medium-int8",
+        "model": "hi_IN-priyamvada-medium.onnx",
+        "voices": "",
+        "engine": "piper",
+        "sid": 0,
+        "female": True,
+        "size_mb": 20,
+    },
+    "piper_pratham": {
+        "label": "Piper Hindi Pratham (Fast INT8)",
+        "archive": "vits-piper-hi_IN-pratham-medium-int8.tar.bz2",
+        "dir": "vits-piper-hi_IN-pratham-medium-int8",
+        "model": "hi_IN-pratham-medium.onnx",
+        "voices": "",
+        "engine": "piper",
+        "sid": 0,
+        "female": False,
+        "size_mb": 20,
+    },
+    "kokoro_omega": {
+        "label": "Kokoro-82M Hindi Male (hm_omega)",
+        "archive": "kokoro-int8-multi-lang-v1_1.tar.bz2",
+        "dir": "kokoro-int8-multi-lang-v1_1",
+        "model": "model.int8.onnx",
+        "voices": "voices.bin",
+        "engine": "kokoro",
+        "sid": 33,
+        "female": False,
+        "size_mb": 140,
+    },
+    "kokoro_alpha": {
+        "label": "Kokoro-82M Hindi Female (hf_alpha)",
+        "archive": "kokoro-int8-multi-lang-v1_1.tar.bz2",
+        "dir": "kokoro-int8-multi-lang-v1_1",
+        "model": "model.int8.onnx",
+        "voices": "voices.bin",
+        "engine": "kokoro",
+        "sid": 31,
+        "female": True,
+        "size_mb": 140,
+    },
+}
 
 _SHA256_K = (
     0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
@@ -444,6 +510,239 @@ def estimate_word_timings(text: str, total_dur: float) -> list[dict[str, Any]]:
     return out
 
 
+def offline_tts_root() -> Path:
+    base = Path(os.environ.get("JARVIS_OS_HOME", Path.home() / ".jarvis-os"))
+    return base / "offline_tts"
+
+
+def _find_pack_dir(pack_id: str) -> Path | None:
+    spec = OFFLINE_VOICE_PACKS.get(pack_id)
+    if not spec:
+        return None
+    for parent in (
+        offline_tts_root(),
+        Path.home() / ".jarvis-os" / "offline_tts",
+        Path("/sdcard/Download/jarvis_offline_tts"),
+    ):
+        cand = parent / spec["dir"]
+        if (cand / spec["model"]).is_file() and (cand / "tokens.txt").is_file():
+            if spec["engine"] == "kokoro" and not (cand / spec["voices"]).is_file():
+                continue
+            return cand
+    return None
+
+
+def get_offline_voice_status() -> dict[str, Any]:
+    packs = []
+    any_inst = False
+    for pid, spec in OFFLINE_VOICE_PACKS.items():
+        pdir = _find_pack_dir(pid)
+        inst = pdir is not None
+        if inst:
+            any_inst = True
+        packs.append({
+            "id": pid,
+            "label": spec["label"],
+            "engine": spec["engine"],
+            "size_mb": spec["size_mb"],
+            "female": spec["female"],
+            "installed": inst,
+            "path": str(pdir) if pdir else "",
+        })
+    return {"ok": True, "any_installed": any_inst, "packs": packs}
+
+
+def download_offline_voice_pack(pack_id: str = "piper_rohan") -> dict[str, Any]:
+    spec = OFFLINE_VOICE_PACKS.get(pack_id) or OFFLINE_VOICE_PACKS["piper_rohan"]
+    existing = _find_pack_dir(pack_id if pack_id in OFFLINE_VOICE_PACKS else "piper_rohan")
+    if existing:
+        return {"ok": True, "pack_id": pack_id, "path": str(existing), "cached": True}
+    root = offline_tts_root()
+    root.mkdir(parents=True, exist_ok=True)
+    url = SHERPA_BASE_URL + spec["archive"]
+    with tempfile.TemporaryDirectory() as td:
+        arc = Path(td) / spec["archive"]
+        req = urllib.request.Request(url, headers={"User-Agent": "JarvisOS/8.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            arc.write_bytes(resp.read())
+        stage = Path(td) / "stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(arc, "r:bz2") as tf:
+            # Guard against path traversal before extracting cleanly
+            base_resolved = stage.resolve()
+            for member in tf.getmembers():
+                target = (stage / member.name).resolve()
+                if not str(target).startswith(str(base_resolved)):
+                    raise ValueError(f"Unsafe tar member path: {member.name}")
+            tf.extractall(stage)
+        extracted = stage / spec["dir"]
+        if not extracted.is_dir():
+            kids = [k for k in stage.iterdir() if k.is_dir()]
+            if kids:
+                extracted = kids[0]
+        dest = root / spec["dir"]
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(extracted), str(dest))
+    return {"ok": (dest / spec["model"]).is_file(), "pack_id": pack_id, "path": str(dest)}
+
+
+def _float_pcm_to_wav_bytes(samples: list[float] | Any, sample_rate: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate or 22050))
+        frames = bytearray()
+        for v in samples:
+            iv = max(-32767, min(32767, int(round(float(v) * 32767.0))))
+            frames.extend(struct.pack("<h", iv))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def synthesize_local_neural(
+    text: str,
+    provider_hint: str = "",
+    edge_voice: str = DEFAULT_EDGE_VOICE,
+) -> tuple[bytes, list[dict[str, Any]], str]:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()[:1600]
+    if not clean:
+        return b"", [], "empty"
+    hint = (provider_hint or "").lower()
+    female = any(k in (edge_voice or "").lower() for k in ("swara", "neerja", "kore", "aoede", "female", "priyamvada", "alpha"))
+
+    # 1. Local Kokoro FastAPI HTTP daemon on 127.0.0.1:8880 if running
+    if "kokoro" in hint or not hint:
+        try:
+            k_voice = "hf_alpha" if female else "hm_omega"
+            req = urllib.request.Request(
+                "http://127.0.0.1:8880/v1/audio/speech",
+                data=json.dumps({"model": "kokoro", "input": clean, "voice": k_voice, "response_format": "mp3"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                data = resp.read()
+                if len(data) > 512:
+                    return data, estimate_word_timings(clean, max(1.0, len(clean) / 13.0)), "kokoro_local_http"
+        except Exception:
+            pass
+
+    # Choose best installed offline Sherpa-ONNX / Piper / Kokoro pack
+    pref_order = (
+        ["kokoro_alpha", "kokoro_omega"] if "kokoro" in hint else
+        (["piper_priyamvada", "piper_rohan", "piper_pratham"] if female else ["piper_rohan", "piper_pratham", "piper_priyamvada"])
+    )
+    for pid in list(OFFLINE_VOICE_PACKS.keys()):
+        if pid not in pref_order:
+            pref_order.append(pid)
+
+    chosen_id = ""
+    chosen_dir: Path | None = None
+    for pid in pref_order:
+        pdir = _find_pack_dir(pid)
+        if pdir:
+            chosen_id = pid
+            chosen_dir = pdir
+            break
+
+    # 2. sherpa_onnx Python module (CPU, 2 threads for Core 2 Duo / 2GB RAM safety)
+    if chosen_dir is not None and chosen_id:
+        spec = OFFLINE_VOICE_PACKS[chosen_id]
+        espeak_dir = str(chosen_dir / "espeak-ng-data") if (chosen_dir / "espeak-ng-data").is_dir() else ""
+        try:
+            import sherpa_onnx  # type: ignore
+
+            if spec["engine"] == "kokoro":
+                lexs = ",".join(str(p) for p in sorted(chosen_dir.glob("lexicon*.txt")))
+                mcfg = sherpa_onnx.OfflineTtsModelConfig(
+                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                        model=str(chosen_dir / spec["model"]),
+                        voices=str(chosen_dir / spec["voices"]),
+                        tokens=str(chosen_dir / "tokens.txt"),
+                        data_dir=espeak_dir,
+                        lexicon=lexs,
+                        lang="hi",
+                    ),
+                    num_threads=2,
+                    provider="cpu",
+                )
+            else:
+                mcfg = sherpa_onnx.OfflineTtsModelConfig(
+                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                        model=str(chosen_dir / spec["model"]),
+                        tokens=str(chosen_dir / "tokens.txt"),
+                        data_dir=espeak_dir,
+                    ),
+                    num_threads=2,
+                    provider="cpu",
+                )
+            tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=mcfg, max_num_sentences=2))
+            ga = tts.generate(clean, sid=int(spec["sid"]), speed=1.0)
+            if ga and len(ga.samples) > 400:
+                wav_b = _float_pcm_to_wav_bytes(ga.samples, ga.sample_rate)
+                dur = len(ga.samples) / float(max(8000, ga.sample_rate))
+                return wav_b, estimate_word_timings(clean, dur), f"sherpa_{chosen_id}"
+        except Exception:
+            pass
+
+        # 3. sherpa-onnx-offline-tts CLI binary fallback
+        sherpa_cli = shutil.which("sherpa-onnx-offline-tts")
+        if sherpa_cli:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                    out_wav = Path(tf.name)
+                cmd = [sherpa_cli, f"--num-threads=2", f"--sid={spec['sid']}", f"--output-filename={out_wav}"]
+                if spec["engine"] == "kokoro":
+                    cmd += [
+                        f"--kokoro-model={chosen_dir / spec['model']}",
+                        f"--kokoro-voices={chosen_dir / spec['voices']}",
+                        f"--kokoro-tokens={chosen_dir / 'tokens.txt'}",
+                    ]
+                    if espeak_dir:
+                        cmd.append(f"--kokoro-data-dir={espeak_dir}")
+                else:
+                    cmd += [
+                        f"--vits-model={chosen_dir / spec['model']}",
+                        f"--vits-tokens={chosen_dir / 'tokens.txt'}",
+                    ]
+                    if espeak_dir:
+                        cmd.append(f"--vits-data-dir={espeak_dir}")
+                cmd.append(clean)
+                subprocess.run(cmd, capture_output=True, timeout=25, check=False)
+                if out_wav.is_file() and out_wav.stat().st_size > 1000:
+                    data = out_wav.read_bytes()
+                    out_wav.unlink(missing_ok=True)
+                    return data, estimate_word_timings(clean, max(1.0, len(data) / 44100.0)), f"sherpa_cli_{chosen_id}"
+                out_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        # 4. piper CLI binary fallback for Piper .onnx
+        piper_cli = shutil.which("piper")
+        if piper_cli and spec["engine"] == "piper":
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                    out_wav = Path(tf.name)
+                subprocess.run(
+                    [piper_cli, "--model", str(chosen_dir / spec["model"]), "--output_file", str(out_wav)],
+                    input=clean.encode("utf-8"),
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                if out_wav.is_file() and out_wav.stat().st_size > 1000:
+                    data = out_wav.read_bytes()
+                    out_wav.unlink(missing_ok=True)
+                    return data, estimate_word_timings(clean, max(1.0, len(data) / 44100.0)), f"piper_{chosen_id}"
+                out_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    return b"", [], "local_neural_unavailable"
+
+
 def synthesize_best_voice(
     text: str,
     vault: Any = None,
@@ -461,12 +760,18 @@ def synthesize_best_voice(
                     break
         except Exception:
             pass
+    t_prov = str(db.get_setting("tts_provider", "auto_neural") if db else "auto_neural").strip().lower()
     vid = voice_id or (db.get_setting("elevenlabs_voice_id", DEFAULT_ELEVENLABS_VOICE_ID) if db else DEFAULT_ELEVENLABS_VOICE_ID)
     ev = edge_voice or (db.get_setting("jarvis_voice_name", DEFAULT_EDGE_VOICE) if db else DEFAULT_EDGE_VOICE)
     if not str(ev).endswith("Neural"):
         ev = DEFAULT_EDGE_VOICE
 
-    if el_key:
+    if any(t_prov.startswith(p) for p in ("sherpa", "piper", "kokoro", "offline_neural")):
+        loc_b, loc_w, loc_p = synthesize_local_neural(text, provider_hint=t_prov, edge_voice=ev)
+        if len(loc_b) > 512:
+            return loc_b, loc_w, loc_p
+
+    if el_key and ("auto" in t_prov or "elevenlabs" in t_prov):
         mp3, err = synthesize_elevenlabs_mp3(el_key, text, vid)
         if len(mp3) > 512:
             return mp3, [], "elevenlabs"
@@ -474,4 +779,8 @@ def synthesize_best_voice(
     mp3, words, err = synthesize_edge_mp3(text, voice=ev)
     if len(mp3) > 256:
         return mp3, words, "edge_neural"
+
+    loc_b, loc_w, loc_p = synthesize_local_neural(text, provider_hint=t_prov, edge_voice=ev)
+    if len(loc_b) > 512:
+        return loc_b, loc_w, loc_p
     return b"", [], err or "offline"

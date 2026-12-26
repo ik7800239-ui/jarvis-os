@@ -131,6 +131,52 @@ public class JarvisSocialEngine {
         }
     }
 
+    public static void applyVoiceAndVideoOverrides(JarvisDbHelper db, String voicePersona, String videoEngine, String topicPrompt) {
+        if (db == null) return;
+        String vp = (voicePersona == null ? "" : voicePersona).trim().toLowerCase(Locale.US);
+        String ve = (videoEngine == null ? "" : videoEngine).trim().toLowerCase(Locale.US);
+        String combined = (vp + " " + (topicPrompt == null ? "" : topicPrompt)).toLowerCase(Locale.US);
+
+        if (vp.contains("bunty") || vp.equals("7b9myhmnp0y2qsh1fnbl") || combined.contains("bunty")) {
+            db.setSetting("elevenlabs_voice_id", "7b9mYhmnp0y2qSH1FnBL");
+            db.setSetting("jarvis_voice_name", "hi-IN-MadhurNeural");
+            db.setSetting("tts_provider", "auto_neural");
+        } else if (vp.contains("viraj") || vp.equals("k24ec7jpugk8zmtqyrpv") || combined.contains("viraj")) {
+            db.setSetting("elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV");
+            db.setSetting("jarvis_voice_name", "hi-IN-MadhurNeural");
+            db.setSetting("tts_provider", "auto_neural");
+        } else if (vp.contains("laksh") || vp.equals("nwuvedgfwpyogo4zlbhp") || combined.contains("laksh")) {
+            db.setSetting("elevenlabs_voice_id", "nwuvEDGFwpyogO4zlBHp");
+            db.setSetting("jarvis_voice_name", "hi-IN-MadhurNeural");
+            db.setSetting("tts_provider", "auto_neural");
+        } else if (vp.contains("kokoro_alpha") || combined.contains("kokoro female")) {
+            db.setSetting("tts_provider", "sherpa_kokoro_alpha");
+        } else if (vp.contains("kokoro") || combined.contains("kokoro")) {
+            db.setSetting("tts_provider", "sherpa_kokoro_omega");
+        } else if (vp.contains("priyamvada") || combined.contains("priyamvada")) {
+            db.setSetting("tts_provider", "sherpa_piper_priyamvada");
+        } else if (vp.contains("pratham") || combined.contains("pratham")) {
+            db.setSetting("tts_provider", "sherpa_piper_pratham");
+        } else if (vp.contains("rohan") || vp.contains("piper") || vp.contains("sherpa") || combined.contains("piper")) {
+            db.setSetting("tts_provider", "sherpa_piper_rohan");
+        } else if (vp.contains("swara") || combined.contains("female voice")) {
+            db.setSetting("jarvis_voice_name", "hi-IN-SwaraNeural");
+            db.setSetting("tts_provider", "auto_neural");
+        }
+
+        if (ve.contains("html")) {
+            db.setSetting("video_provider", "html_motion");
+        } else if (ve.contains("shotcraft") || ve.contains("auto2d") || ve.contains("auto3d")) {
+            db.setSetting("video_provider", "auto2d_pro");
+        } else if (ve.contains("pollinations")) {
+            db.setSetting("video_provider", "pollinations_motion");
+        } else if (!ve.isEmpty()) {
+            db.setSetting("video_provider", ve);
+        } else if (combined.contains("html motion") || combined.contains("waapi") || combined.contains("html5 video")) {
+            db.setSetting("video_provider", "html_motion");
+        }
+    }
+
     public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db,
                                                      String topicPrompt, String referenceUrl,
                                                      int aspect, int durationSec) throws Exception {
@@ -140,6 +186,13 @@ public class JarvisSocialEngine {
     public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
                                                      String topicPrompt, String referenceUrl,
                                                      int aspect, int durationSec) throws Exception {
+        return renderSingleStyledVideo(ctx, db, engine, topicPrompt, referenceUrl, aspect, durationSec, "", "");
+    }
+
+    public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
+                                                     String topicPrompt, String referenceUrl,
+                                                     int aspect, int durationSec,
+                                                     String customScenesJson, String customHtml) throws Exception {
         MediaPrefsAdapter prefs = new MediaPrefsAdapter(db);
         if (aspect == 0 || aspect == 1) prefs.setAspect(aspect);
         if (durationSec >= 8) prefs.setDurationSec(durationSec);
@@ -150,10 +203,31 @@ public class JarvisSocialEngine {
         java.util.List<byte[]> extraFrames = (clip != null && clip.frames != null && !clip.frames.isEmpty())
                 ? clip.frames : MediaLinkAnalyzer.getLastAttachedFrames();
 
-        com.israil.jarvisos.media.VideoStyleCloner.CloneResult cloned =
-                com.israil.jarvisos.media.VideoStyleCloner.cloneAndBuildScript(
-                        ctx, prefs, engine, topicPrompt, referenceUrl, localVidPath, extraFrames);
-        StoryScript script = cloned.script;
+        StoryScript script = null;
+        if (customScenesJson != null && customScenesJson.trim().startsWith("[")) {
+            try {
+                JSONArray arr = new JSONArray(customScenesJson);
+                if (arr.length() >= 2) {
+                    JSONObject wrapper = new JSONObject()
+                            .put("title", topicPrompt != null && !topicPrompt.isEmpty() ? topicPrompt : "JarvisOS Motion")
+                            .put("scenes", arr);
+                    script = StoryScript.parseJson(wrapper.toString(), prefs);
+                    if (script != null) {
+                        script.durationSec = prefs.getDurationSec();
+                        script.aspectMode = prefs.getAspect();
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        com.israil.jarvisos.media.VideoStyleCloner.CloneResult cloned = null;
+        if (script == null) {
+            cloned = com.israil.jarvisos.media.VideoStyleCloner.cloneAndBuildScript(
+                    ctx, prefs, engine, topicPrompt, referenceUrl, localVidPath, extraFrames);
+            script = cloned.script;
+        }
+        if (customHtml != null && customHtml.trim().length() > 160 && customHtml.contains("__seekTo")) {
+            script.customHtml = customHtml;
+        }
         VideoRenderer2D.RenderResult rr = VideoRenderer2D.render(ctx, prefs, script, null);
         Uri contentVideoUri = JarvisMediaProvider.uriForVaultFile(rr.mp4File.getName());
         Uri contentThumbUri = JarvisMediaProvider.uriForVaultFile(rr.thumbFile.getName());
@@ -163,9 +237,9 @@ public class JarvisSocialEngine {
                 .put("kind", "video")
                 .put("title", script.title)
                 .put("caption", script.fullCaption())
-                .put("style_archetype", cloned.blueprint != null ? cloned.blueprint.styleArchetype : "clean_cinematic")
-                .put("caption_style", cloned.blueprint != null ? cloned.blueprint.captionStyle : "center_pop")
-                .put("motion_style", cloned.blueprint != null ? cloned.blueprint.motionStyle : "smooth_drift")
+                .put("style_archetype", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.styleArchetype : "motion_graphics")
+                .put("caption_style", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.captionStyle : "center_pop")
+                .put("motion_style", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.motionStyle : "fast_cut")
                 .put("duration_sec", Math.round(rr.durationSec))
                 .put("video_path", rr.mp4File.getAbsolutePath())
                 .put("video_uri", contentVideoUri.toString())
@@ -405,9 +479,13 @@ public class JarvisSocialEngine {
         JSONObject out = new JSONObject();
         try {
             String token = db.getSecret("oauth_token:google_oauth");
+            String grantedScopes = db.getSecret("oauth_scopes:google_oauth");
+            if (!token.isEmpty() && !grantedScopes.isEmpty() && !grantedScopes.contains("youtube.upload")) {
+                token = "";
+            }
             if (token.isEmpty()) token = db.getSecret("oauth_token:yt_oauth");
             String refreshTok = db.getSecret("oauth_refresh:google_oauth");
-            if (token.isEmpty() && !refreshTok.isEmpty() && engine != null) {
+            if (token.isEmpty() && !refreshTok.isEmpty() && engine != null && (grantedScopes.isEmpty() || grantedScopes.contains("youtube.upload"))) {
                 token = engine.refreshGoogleOAuthAccessToken("google_oauth");
             }
             if (!token.isEmpty()) {

@@ -79,6 +79,55 @@ def collect_local_device_bundle(
                 yt = (js.get("connectors") or {}).get("youtube") or {}
                 if yt.get("accessToken"):
                     oauth_tokens.setdefault("google_oauth", {"access_token": str(yt["accessToken"]), "refresh_token": str(yt.get("refreshToken") or "")})
+                vid = js.get("video") or {}
+                if isinstance(vid, dict):
+                    vid_plat_map = {
+                        "hfVideoToken": "huggingface",
+                        "wireflowKey": "wireflow",
+                        "kieKey": "kie",
+                        "wavespeedKey": "wavespeed",
+                        "piapiKey": "piapi",
+                        "eachlabsKey": "eachlabs",
+                        "minimaxKey": "minimax",
+                        "ai302Key": "302ai",
+                        "lumaKey": "luma",
+                        "pexelsKey": "pexels",
+                        "pixabayKey": "pixabay",
+                        "klipyKey": "klipy",
+                        "giphyKey": "giphy",
+                        "falKey": "fal",
+                        "replicateKey": "replicate",
+                        "pollinationsKey": "pollinations",
+                        "customVideoKey": "custom_video",
+                    }
+                    for k_src, p_dst in vid_plat_map.items():
+                        v_val = str(vid.get(k_src) or "").strip()
+                        if v_val:
+                            platforms.setdefault(p_dst, v_val)
+                            if p_dst == "huggingface":
+                                _add_prov("huggingface", v_val)
+                                mcp_tokens.setdefault("huggingface", v_val)
+                            elif p_dst in ("fal", "replicate"):
+                                mcp_tokens.setdefault(p_dst, v_val)
+                    for sk_src, sk_dst in (
+                        ("activeProvider", "video_provider"),
+                        ("hfVideoModel", "hf_video_model"),
+                        ("veoModel", "veo_model"),
+                        ("wireflowWorkflowId", "wireflow_workflow_id"),
+                        ("kieModel", "kie_video_model"),
+                        ("wavespeedModel", "wavespeed_video_model"),
+                        ("piapiModel", "piapi_video_model"),
+                        ("eachlabsModel", "eachlabs_video_model"),
+                        ("minimaxModel", "minimax_video_model"),
+                        ("lumaModel", "luma_video_model"),
+                        ("customVideoUrl", "custom_video_url"),
+                        ("customVideoModel", "custom_video_model"),
+                        ("falModel", "fal_video_model"),
+                        ("replicateModel", "replicate_video_model"),
+                    ):
+                        sv = str(vid.get(sk_src) or "").strip()
+                        if sv:
+                            settings_out.setdefault(sk_dst, sv)
             except Exception:
                 pass
         go_file = jc_data / "google_oauth.json"

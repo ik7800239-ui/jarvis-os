@@ -25,6 +25,7 @@
     "saveMcpToken",
     "probeMcpAsync",
     "connectMcpAuthAsync",
+    "searchLiveMcpRegistryAsync",
     "syncAntigemMcpAsync",
     "syncLocalDeviceVaultAsync",
     "saveNote",
@@ -54,6 +55,7 @@
     "regenerateTurnAsync",
     "speakText",
     "stopSpeaking",
+    "downloadOfflineVoicePack",
     "copyText",
     "startVoiceListen",
     "toggleFloatingOverlay",
@@ -82,7 +84,13 @@
     "runDueSocialPostsAsync",
     "deleteSocialPost",
     "clearSocialQueue",
-    "saveSocialScheduleSettings"
+    "saveSocialScheduleSettings",
+    "installAgyNativeAsync",
+    "launchHybridSetupAsync",
+    "openMiniApp",
+    "openYoutubeStudioBrowser",
+    "cloudEmailLoginAsync",
+    "cloudSyncNowAsync"
   ]);
 
   function _postSync(fn, args) {
@@ -167,8 +175,14 @@
     "getFileContentUri",
     "exportArtifactToDownloads",
     "setVoiceConfig",
+    "getOfflineVoiceStatus",
     "shareChatExport",
-    "getSocialStateJson"
+    "getSocialStateJson",
+    "getHotGateStatus",
+    "hotGateAction",
+    "searchSkillsCatalog",
+    "activateCatalogSkill",
+    "getCloudAuthStatusJson"
   ]);
 
   ALL_KNOWN_METHODS.forEach(function (name) {

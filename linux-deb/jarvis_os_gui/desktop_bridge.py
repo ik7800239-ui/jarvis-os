@@ -34,7 +34,15 @@ from jarvis_os_core import __version__
 from jarvis_os_core.agent import JarvisAgent
 from jarvis_os_core.antigem_sync import export_antigem_chat, list_antigem_sessions
 from jarvis_os_core.brain_sync import export_backup_archive, sync_brain
-from jarvis_os_core.config import BUILTIN_AGENTS, DATA_DIR, get_catalog_stats
+from jarvis_os_core.cloud_sync import cloud_login_and_sync, cloud_sync_now, get_cloud_status
+from jarvis_os_core.config import (
+    BUILTIN_AGENTS,
+    DATA_DIR,
+    get_catalog_stats,
+    get_skills_catalog_summary,
+    load_skill_plugin_detail,
+    search_skills_catalog,
+)
 from jarvis_os_core.oauth import (
     build_google_pkce_auth_url,
     detect_local_google_client,
@@ -169,6 +177,7 @@ class JarvisDesktopBridge:
             "addCustomMcp": self.add_custom_mcp,
             "probeMcpAsync": self.probe_mcp_async,
             "connectMcpAuthAsync": self.connect_mcp_auth_async,
+            "searchLiveMcpRegistryAsync": self.search_live_mcp_registry_async,
             "syncAntigemMcpAsync": self.sync_antigem_mcp_async,
             "syncLocalDeviceVaultAsync": self.sync_local_device_vault_async,
             "saveNote": self.save_note,
@@ -185,6 +194,11 @@ class JarvisDesktopBridge:
             "deleteSavedAccount": self.delete_saved_account,
             "saveSkill": self.save_skill,
             "deleteSkill": self.delete_skill,
+            "searchSkillsCatalog": self.search_skills_catalog_json,
+            "activateCatalogSkill": self.activate_catalog_skill_json,
+            "cloudEmailLoginAsync": self.cloud_email_login_async,
+            "cloudSyncNowAsync": self.cloud_sync_now_async,
+            "getCloudAuthStatusJson": self.get_cloud_auth_status_json,
             "saveSlashCommand": self.save_slash_command,
             "deleteSlashCommand": self.delete_slash_command,
             "requestAllFilesAccess": self.request_all_files_access,
@@ -216,9 +230,17 @@ class JarvisDesktopBridge:
             "switchAgyAccountAsync": self.switch_agy_account_async,
             "snapshotAgyAccountAsync": self.snapshot_agy_account_async,
             "deleteAgyAccountAsync": self.delete_agy_account_async,
+            "getHotGateStatus": self.get_hot_gate_status,
+            "hotGateAction": self.hot_gate_action,
+            "installAgyNativeAsync": self.install_agy_native_async,
+            "launchHybridSetupAsync": self.launch_hybrid_setup_async,
+            "openMiniApp": self.open_mini_app,
+            "openYoutubeStudioBrowser": self.open_youtube_studio_browser,
             "speakText": self.speak_text,
             "stopSpeaking": self.stop_speaking,
             "setVoiceConfig": self.set_voice_config,
+            "getOfflineVoiceStatus": self.get_offline_voice_status,
+            "downloadOfflineVoicePack": self.download_offline_voice_pack,
             "shareChatExport": self.share_chat_export,
             "copyText": self.copy_text,
             "startVoiceListen": self.start_voice_listen,
@@ -351,6 +373,12 @@ class JarvisDesktopBridge:
         return out
 
     def _enriched_mcp_servers(self) -> list[dict[str, Any]]:
+        vdata = self.vault._load_data()
+        platforms = vdata.get("platforms") or {}
+        oauths = vdata.get("oauth") or {}
+        gh_tok = str((platforms.get("github") or {}).get("token") or (oauths.get("github_oauth") or {}).get("access_token") or "")
+        google_tok = str((oauths.get("google_oauth") or {}).get("access_token") or "")
+        settings = self.db.get_all_settings()
         out = []
         for m in self.db.list_mcp_servers():
             meta: dict[str, Any] = {}
@@ -360,13 +388,22 @@ class JarvisDesktopBridge:
                 meta = {}
             sid = m["id"]
             auth_type = meta.get("auth_type", "none")
-            tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+            transport = m.get("transport", "http")
+            tok = str((platforms.get(f"mcp:{sid}") or {}).get("token") or "")
+            if not tok and sid == "github":
+                tok = gh_tok
+            if not tok and (sid.startswith("google_") or sid == "stitch"):
+                tok = google_tok
+            probed_live = (transport == "builtin") or bool(settings.get(f"mcp_probed:{sid}", ""))
             out.append({
                 **m,
                 "enabled": bool(m.get("enabled", 1)),
                 "auth_type": auth_type,
                 "oauth_url": meta.get("oauth_url", ""),
-                "signed_in": (auth_type == "none") or bool(tok),
+                "pricing_tier": meta.get("pricing_tier", "free" if auth_type == "none" else "freemium"),
+                "has_token": bool(tok),
+                "probed_ready": probed_live,
+                "signed_in": (transport == "builtin") or bool(tok) or (transport == "http" and auth_type == "none" and probed_live),
             })
         return out
 
@@ -408,6 +445,9 @@ class JarvisDesktopBridge:
             "mcp_servers": self._enriched_mcp_servers(),
             "saved_accounts": self.db.list_saved_accounts(),
             "skills": self.db.list_skills(),
+            "skills_catalog_stats": get_skills_catalog_summary().get("stats", {}),
+            "featured_skill_repos": get_skills_catalog_summary().get("repos", []),
+            "cloud_auth": get_cloud_status(self.db, self.vault),
             "slash_commands": self.db.list_slash_commands(),
             "recent_checkpoints": self.db.list_recent_checkpoints(25),
             "platforms_summary": self._platform_vault_summary(),
@@ -739,7 +779,10 @@ class JarvisDesktopBridge:
 
     def save_mcp_token(self, sid: str = "", token: str = "") -> None:
         if sid:
-            self.vault.set_platform_secret(f"mcp:{sid}", {"token": str(token or "").strip()})
+            val = str(token or "").strip()
+            self.vault.set_platform_secret(f"mcp:{sid}", {"token": val})
+            if not val:
+                self.db.set_setting(f"mcp_probed:{sid}", "")
 
     def add_custom_mcp(self, name: str = "", url: str = "", auth_url: str = "", token: str = "") -> str:
         sid = "custom_" + uuid.uuid4().hex[:8]
@@ -766,8 +809,18 @@ class JarvisDesktopBridge:
                     tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
                 res = call_http_mcp(srv.get("command_or_url", ""), "tools/list", {}, bearer_token=tok)
             tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
-            if tools_arr:
-                self.db.update_mcp_tools_count(str(sid), len(tools_arr))
+            rpc_err = bool(isinstance(res, dict) and res.get("error"))
+            ok = bool(res.get("ok", not rpc_err) and int(res.get("status") or 200) < 400 and not rpc_err)
+            if ok:
+                cnt = len(tools_arr) if tools_arr else int(srv.get("tools_count") or 0)
+                if tools_arr:
+                    self.db.update_mcp_tools_count(str(sid), len(tools_arr))
+                self.db.set_setting(f"mcp_probed:{sid}", str(cnt))
+                res["tools_count"] = cnt
+                res["ok"] = True
+            else:
+                self.db.set_setting(f"mcp_probed:{sid}", "")
+                res["ok"] = False
             self.emit_callback("onMcpProbed", str(sid), res)
         self._run_bg(_worker)
 
@@ -782,16 +835,33 @@ class JarvisDesktopBridge:
                 return
             auth_type = str(srv.get("auth_type") or "none")
             cmd_url = str(srv.get("command_or_url") or "")
-            if srv.get("transport") == "builtin" or auth_type == "none":
-                res = call_http_mcp(cmd_url, "tools/list", {}) if srv.get("transport") == "http" else {"ok": True, "status": 200}
+            if srv.get("transport") == "builtin":
+                self.db.toggle_mcp_server(msid, True)
+                self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "tools_count": srv.get("tools_count", 0), "message": f"{srv.get('name', msid)} ready!"})
+                return
+            if auth_type == "none" and srv.get("transport") == "http":
+                res = call_http_mcp(cmd_url, "tools/list", {})
                 tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
                 if tools_arr:
                     self.db.update_mcp_tools_count(msid, len(tools_arr))
-                self.db.toggle_mcp_server(msid, True)
-                self.emit_callback("onMcpAuthDone", msid, {"ok": bool(res.get("ok", True)), "mode": "direct_open", "tools": len(tools_arr), "message": f"{srv.get('name', msid)} ready ({len(tools_arr)} tools)"})
-                return
+                if res.get("ok", True) and int(res.get("status") or 200) < 400 and not res.get("error"):
+                    cnt = len(tools_arr) if tools_arr else int(srv.get("tools_count") or 0)
+                    self.db.toggle_mcp_server(msid, True)
+                    self.db.set_setting(f"mcp_probed:{msid}", str(cnt))
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "tools_count": cnt, "message": f"{srv.get('name', msid)} ready ({cnt} tools)"})
+                    return
+                if int(res.get("status") or 0) not in (401, 403):
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "direct_open", "error": res.get("error") or f"HTTP {res.get('status')}"})
+                    return
+                # Catalog marked an OAuth server as 'none': auto-fall through to OAuth 2.1 DCR!
             if auth_type == "google_oauth" or msid in ("google_drive", "google_search_console", "stitch"):
-                raw = json.loads(self.start_google_pkce_external_auth("", "workspace"))
+                sm_map = {
+                    "stitch": "basic",
+                    "google_search_console": "search_analytics",
+                    "google_analytics": "search_analytics",
+                    "google_drive": "drive",
+                }
+                raw = json.loads(self.start_google_pkce_external_auth("", sm_map.get(msid, "basic")))
                 self.emit_callback("onMcpAuthDone", msid, raw)
                 return
             if msid == "github" and not self.vault.get_platform_secret("mcp:github").get("token"):
@@ -815,11 +885,99 @@ class JarvisDesktopBridge:
                     cb = wait_mcp_oauth_callback(self.vault, prep, port=48123)
                     if cb.get("ok"):
                         self.db.toggle_mcp_server(msid, True)
+                        tok_n = self.vault.get_platform_secret(f"mcp:{msid}").get("token", "")
+                        pr = call_http_mcp(cmd_url, "tools/list", {}, bearer_token=tok_n)
+                        t_arr = pr.get("result", {}).get("tools", []) if isinstance(pr.get("result"), dict) else []
+                        if t_arr:
+                            self.db.update_mcp_tools_count(msid, len(t_arr))
+                        if pr.get("ok", True) and int(pr.get("status") or 200) < 400 and not pr.get("error"):
+                            cnt = len(t_arr) if t_arr else int(srv.get("tools_count") or 0)
+                            self.db.set_setting(f"mcp_probed:{msid}", str(cnt))
+                        cb["tools_count"] = len(t_arr)
+                        cb["message"] = f"Connected & token saved ({len(t_arr)} tools)!" if t_arr else "Connected & token saved!"
                     self.emit_callback("onMcpProbed", msid, cb)
+                    self.emit_callback("onExternalAuthCompleted", f"mcp:{msid}", bool(cb.get("ok")), cb.get("message") or cb.get("error") or "Done")
                     return
                 self.emit_callback("onMcpAuthDone", msid, prep)
                 return
             self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "message": "Paste token or configure command."})
+        self._run_bg(_worker)
+
+    def search_live_mcp_registry_async(self, query: str = "") -> None:
+        """Query live global Official MCP Registry + npm Registry on demand."""
+        def _worker() -> None:
+            import urllib.request
+            q = str(query or "").strip()
+            items: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}
+            reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers?limit=30" + (
+                f"&search={urllib.parse.quote(q)}" if q else ""
+            )
+            try:
+                with urllib.request.urlopen(urllib.request.Request(reg_u, headers=hdr), timeout=12) as r:
+                    data = json.loads(r.read().decode("utf-8", "replace"))
+                for raw in data.get("servers") or []:
+                    srv = raw.get("server") if isinstance(raw, dict) and isinstance(raw.get("server"), dict) else raw
+                    if not isinstance(srv, dict):
+                        continue
+                    title = str(srv.get("title") or "").strip() or str(srv.get("name") or "")
+                    desc = str(srv.get("description") or title)
+                    cmd_url = ""
+                    tr = "http"
+                    for rm in srv.get("remotes") or []:
+                        if isinstance(rm, dict) and str(rm.get("url") or "").startswith("http"):
+                            cmd_url = str(rm["url"])
+                            break
+                    if not cmd_url:
+                        for pk in srv.get("packages") or []:
+                            if not isinstance(pk, dict):
+                                continue
+                            rt = str(pk.get("registryType") or "").lower()
+                            ident = str(pk.get("identifier") or "")
+                            if ident:
+                                tr = "stdio"
+                                cmd_url = f"uvx {ident}" if rt == "pypi" else (f"docker run -i --rm {ident}" if rt == "oci" else (f"npx -y {ident}" if rt == "npm" else ident))
+                                break
+                    if not cmd_url or cmd_url.lower() in seen:
+                        continue
+                    seen.add(cmd_url.lower())
+                    items.append({
+                        "name": title,
+                        "transport": tr,
+                        "command_or_url": cmd_url,
+                        "auth_type": "none",
+                        "oauth_url": str(srv.get("websiteUrl") or ((srv.get("repository") or {}).get("url") or "")),
+                        "description": desc,
+                        "source": "Official MCP Registry",
+                    })
+            except Exception:
+                pass
+            if q:
+                try:
+                    npm_u = f"https://registry.npmjs.org/-/v1/search?text={urllib.parse.quote(q + ' mcp')}&size=15"
+                    with urllib.request.urlopen(urllib.request.Request(npm_u, headers=hdr), timeout=10) as r:
+                        nj = json.loads(r.read().decode("utf-8", "replace"))
+                    for obj in nj.get("objects") or []:
+                        pk = (obj or {}).get("package") or {}
+                        pname = str(pk.get("name") or "")
+                        cmd_url = f"npx -y {pname}" if pname else ""
+                        if not cmd_url or cmd_url.lower() in seen:
+                            continue
+                        seen.add(cmd_url.lower())
+                        lks = pk.get("links") or {}
+                        items.append({
+                            "name": pname,
+                            "transport": "stdio",
+                            "command_or_url": cmd_url,
+                            "auth_type": "oauth_or_token",
+                            "oauth_url": str(lks.get("repository") or lks.get("npm") or ""),
+                            "description": str(pk.get("description") or pname),
+                            "source": "npm Registry",
+                        })
+                except Exception:
+                    pass
+            self.emit_callback("onLiveMcpSearch", {"ok": True, "query": q, "items": items})
         self._run_bg(_worker)
 
     def sync_antigem_mcp_async(self) -> None:
@@ -964,6 +1122,37 @@ class JarvisDesktopBridge:
             self.emit_callback("onGitToolInstalled", res)
         self._run_bg(_worker)
 
+    def search_skills_catalog_json(self, query: str = "", kind: str = "all", limit: int = 40, offset: int = 0) -> str:
+        res = search_skills_catalog(str(query or ""), str(kind or "all"), int(limit or 40), int(offset or 0))
+        res["repos"] = get_skills_catalog_summary().get("repos", [])
+        return json.dumps(res, ensure_ascii=False)
+
+    def activate_catalog_skill_json(self, item_id: str = "", kind: str = "") -> str:
+        res = self.agent.tools.execute(
+            "use_skill_plugin",
+            {"op": "activate", "item_id": str(item_id or ""), "kind": str(kind or "")},
+            thread_id="skills_catalog",
+            turn_msg_id="skills_catalog",
+            edited_files=[],
+        )
+        res["skills"] = self.db.list_skills()
+        return json.dumps(res, ensure_ascii=False)
+
+    def get_cloud_auth_status_json(self) -> str:
+        return json.dumps(get_cloud_status(self.db, self.vault), ensure_ascii=False)
+
+    def cloud_email_login_async(self, email: str = "", password: str = "", display_name: str = "", mode: str = "") -> None:
+        def _worker() -> None:
+            res = cloud_login_and_sync(self.db, self.vault, str(email or ""), str(password or ""), str(display_name or ""))
+            self.emit_callback("onCloudSyncCompleted", res)
+        self._run_bg(_worker)
+
+    def cloud_sync_now_async(self, op: str = "sync") -> None:
+        def _worker() -> None:
+            res = cloud_sync_now(self.db, self.vault, op=str(op or "sync"))
+            self.emit_callback("onCloudSyncCompleted", res)
+        self._run_bg(_worker)
+
     # --- 7. Permissions & External Browser OAuth ---
     def request_all_files_access(self) -> None:
         self.emit_callback("onNativeStateRefresh", self._permissions_dict())
@@ -1016,7 +1205,15 @@ class JarvisDesktopBridge:
             open_url_in_external_browser(auth_info["auth_url"])
 
             def _wait_cb() -> None:
-                res = wait_google_pkce_callback(self.vault, cid, auth_info["code_verifier"], auth_info["state"], port=48123, client_secret=csec)
+                res = wait_google_pkce_callback(
+                    self.vault,
+                    cid,
+                    auth_info["code_verifier"],
+                    auth_info["state"],
+                    port=48123,
+                    client_secret=csec,
+                    expected_scope=auth_info.get("scope", ""),
+                )
                 if res.get("ok") and res.get("email"):
                     tok_acc = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
                     self.db.upsert_saved_account(res["email"], res.get("name") or res["email"], provider="google", plan_label="Google OAuth", secret_ref=tok_acc, activate=True)
@@ -1267,7 +1464,7 @@ class JarvisDesktopBridge:
             except Exception:
                 args = []
             if cli == "install_agy":
-                res = self.agent.tools.tasks.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=90)
+                res = self.agent.tools.tasks.run("curl -fSL --connect-timeout 20 --max-time 600 https://antigravity.google/cli/install.sh | bash", timeout_sec=600)
                 self.emit_callback("onCliRunDone", {**res, "output": (res.get("stdout", "") + "\n" + res.get("stderr", "")).strip()})
                 return
             bin_path = _find_cli_binary(cli)
@@ -1281,6 +1478,45 @@ class JarvisDesktopBridge:
             except Exception as exc:
                 self.emit_callback("onCliRunDone", {"ok": False, "error": str(exc)})
         self._run_bg(_worker)
+
+    def get_hot_gate_status(self) -> str:
+        return json.dumps(self.agent.tools._handle_hot_gate({"op": "status"}), ensure_ascii=False)
+
+    def hot_gate_action(self, op: str = "status", args_json: str = "{}") -> str:
+        try:
+            obj = json.loads(args_json or "{}")
+            if not isinstance(obj, dict):
+                obj = {}
+        except Exception:
+            obj = {}
+        if op:
+            obj["op"] = str(op)
+        res = self.agent.tools._handle_hot_gate(obj)
+        return json.dumps(res, ensure_ascii=False)
+
+    def install_agy_native_async(self) -> None:
+        def _worker() -> None:
+            self.emit_callback("onNativeAgyProgress", {"pct": 10, "message": "Running official Antigravity CLI installer (600s)..."})
+            res = self.agent.tools.tasks.run("curl -fSL --connect-timeout 20 --max-time 600 https://antigravity.google/cli/install.sh | bash", timeout_sec=600)
+            out = (res.get("stdout", "") + "\n" + res.get("stderr", "")).strip()
+            self.emit_callback("onNativeAgyDone", {**res, "output": out})
+        self._run_bg(_worker)
+
+    def launch_hybrid_setup_async(self, include_agy: bool = True) -> None:
+        if include_agy:
+            self.install_agy_native_async()
+        else:
+            self.emit_callback("onHybridSetupDone", {"ok": True, "mode": "desktop", "message": "Linux Desktop Core active cleanly!"})
+
+    def open_mini_app(self, slug: str = "") -> None:
+        st = self.agent.tools._handle_hot_gate({"op": "list_mini_apps"})
+        for a in st.get("mini_apps") or []:
+            if a.get("slug") == slug and a.get("path"):
+                self.open_external_auth_url(Path(a["path"]).as_uri(), "mini_app")
+                return
+
+    def open_youtube_studio_browser(self) -> None:
+        self.open_external_auth_url("https://studio.youtube.com", "youtube_studio")
 
     def open_terminal_app_pkg(self, pkg_name: str = "") -> None:
         for term in ("x-terminal-emulator", "xfce4-terminal", "lxterminal", "gnome-terminal", "konsole", "xterm"):
@@ -1355,19 +1591,25 @@ class JarvisDesktopBridge:
                 mp3, _words, _prov = synthesize_best_voice(clean, vault=self.vault, db=self.db)
                 if len(mp3) > 512:
                     import tempfile
-                    fd, tmp_mp3 = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".mp3")
+                    is_wav = mp3[:4] == b"RIFF"
+                    fd, tmp_audio = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".wav" if is_wav else ".mp3")
                     os.close(fd)
-                    Path(tmp_mp3).write_bytes(mp3)
-                    for player in (["mpg123", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], ["mpv", "--no-video", "--really-quiet"], ["cvlc", "--play-and-exit", "--quiet"]):
+                    Path(tmp_audio).write_bytes(mp3)
+                    players = (
+                        (["aplay", "-q"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], ["mpv", "--no-video", "--really-quiet"], ["cvlc", "--play-and-exit", "--quiet"])
+                        if is_wav else
+                        (["mpg123", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], ["mpv", "--no-video", "--really-quiet"], ["cvlc", "--play-and-exit", "--quiet"])
+                    )
+                    for player in players:
                         pb = shutil.which(player[0])
                         if pb:
                             try:
-                                subprocess.run([pb, *player[1:], tmp_mp3], timeout=35, check=False)
-                                Path(tmp_mp3).unlink(missing_ok=True)
+                                subprocess.run([pb, *player[1:], tmp_audio], timeout=35, check=False)
+                                Path(tmp_audio).unlink(missing_ok=True)
                                 return
                             except Exception:
                                 pass
-                    Path(tmp_mp3).unlink(missing_ok=True)
+                    Path(tmp_audio).unlink(missing_ok=True)
             except Exception:
                 pass
             for tts_cmd in ("espeak-ng", "espeak", "spd-say"):
@@ -1405,6 +1647,24 @@ class JarvisDesktopBridge:
             "elevenlabs_voice_id": self.db.get_setting("elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV"),
             "jarvis_voice_name": self.db.get_setting("jarvis_voice_name", "hi-IN-MadhurNeural"),
         })
+
+    def get_offline_voice_status(self) -> str:
+        from jarvis_os_core.voice_tts import get_offline_voice_status
+        return json.dumps(get_offline_voice_status(), ensure_ascii=False)
+
+    def download_offline_voice_pack(self, pack_id: str = "piper_rohan") -> str:
+        pid = (pack_id or "piper_rohan").strip() or "piper_rohan"
+        def _dl() -> None:
+            try:
+                from jarvis_os_core.voice_tts import download_offline_voice_pack
+                self.emit_callback("onOfflineVoiceProgress", pid, 15, f"Downloading {pid}...")
+                res = download_offline_voice_pack(pid)
+                ok = bool(res.get("ok"))
+                self.emit_callback("onOfflineVoiceProgress", pid, 100 if ok else -1, "Offline neural voice ready!" if ok else "Download failed")
+            except Exception as exc:
+                self.emit_callback("onOfflineVoiceProgress", pid, -1, str(exc))
+        self._run_bg(_dl)
+        return json.dumps({"started": True, "pack_id": pid})
 
     def share_chat_export(self, thread_id: str = "", mode: str = "html") -> str:
         try:
@@ -1628,8 +1888,10 @@ class JarvisDesktopBridge:
         ig_sec = self.vault.get_platform_secret("instagram")
         ig_u = self.db.get_setting("ig_username_display", ig_sec.get("username", ""))
         ig_ok = self.db.get_setting("ig_connected", "0") == "1" or bool(ig_sec.get("sessionid")) or bool(ig_sec.get("username") and ig_sec.get("password"))
-        yt_tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
-        yt_ok = bool(yt_tok)
+        go = self.vault.get_oauth_token("google_oauth") or {}
+        yt_tok = go.get("access_token", "")
+        yt_scope = str(go.get("scope") or "")
+        yt_ok = bool(yt_tok) and (not yt_scope or "youtube.upload" in yt_scope)
         return json.dumps({
             "ok": True,
             "insta_repo_installed": self.db.get_setting("insta_repo_installed", "0") == "1",

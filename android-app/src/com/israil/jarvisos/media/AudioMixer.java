@@ -33,6 +33,10 @@ public class AudioMixer {
     }
 
     public static TimelineAudio buildTimeline(List<VoiceSynthEngine.SceneAudio> scenes, int bgmMood, int targetDurationSec, int fps, short[] customMusic44k, float[] sceneWeights) {
+        return buildTimeline(scenes, bgmMood, targetDurationSec, fps, customMusic44k, sceneWeights, null);
+    }
+
+    public static TimelineAudio buildTimeline(List<VoiceSynthEngine.SceneAudio> scenes, int bgmMood, int targetDurationSec, int fps, short[] customMusic44k, float[] sceneWeights, List<String> sceneRecipes) {
         int count = scenes.size();
         float[] starts = new float[count];
         float[] durs = new float[count];
@@ -43,13 +47,11 @@ public class AudioMixer {
             rawTotal += scenes.get(i).durationSec;
         }
 
-        float minTarget = Math.max(8f, (float) targetDurationSec);
-        float finalTotal = Math.max(rawTotal, minTarget);
-        float totalExtra = Math.max(0f, finalTotal - rawTotal);
-        float weightSum = 0f;
-        if (sceneWeights != null && sceneWeights.length == count) {
-            for (float w : sceneWeights) weightSum += Math.max(0.1f, w);
-        }
+        // Never inject blank dead silence between scenes! Only hold a brief outro beat at the very end if needed.
+        float outroHold = (rawTotal < Math.max(8f, (float) targetDurationSec) && (bgmMood > 0 || customMusic44k != null))
+                ? Math.min(1.1f, Math.max(0f, targetDurationSec - rawTotal))
+                : 0.15f;
+        float finalTotal = Math.max(4f, rawTotal + outroHold);
 
         int totalSamples = (int) (finalTotal * VoiceSynthEngine.TARGET_RATE);
         short[] mixed = new short[totalSamples];
@@ -59,10 +61,7 @@ public class AudioMixer {
             starts[i] = cursor;
             VoiceSynthEngine.SceneAudio sa = scenes.get(i);
             short[] s = sa.samples44k;
-            float share = (weightSum > 0f && sceneWeights != null)
-                    ? (totalExtra * (Math.max(0.1f, sceneWeights[i]) / weightSum))
-                    : (totalExtra / Math.max(1, count));
-            float dur = sa.durationSec + share;
+            float dur = sa.durationSec + (i == count - 1 ? outroHold : 0f);
             durs[i] = dur;
 
             int offset = (int) (cursor * VoiceSynthEngine.TARGET_RATE);
@@ -140,9 +139,9 @@ public class AudioMixer {
             for (int i = 0; i < totalSamples; i++) {
                 double t = i / (double) VoiceSynthEngine.TARGET_RATE;
                 double voiceMag = Math.abs((int) mixed[i]) / 32768.0;
-                double alpha = (voiceMag > duckEnv) ? 0.0030 : 0.00022;
+                double alpha = (voiceMag > duckEnv) ? 0.0085 : 0.00095;
                 duckEnv += alpha * (voiceMag - duckEnv);
-                double bgmGain = (duckEnv > 0.030) ? 0.12 : 0.34;
+                double bgmGain = (duckEnv > 0.028) ? 0.11 : 0.32;
 
                 int chordIdx = ((int) (t * tempo * 0.5)) % chords.length;
                 double[] ch = chords[chordIdx];
@@ -156,12 +155,12 @@ public class AudioMixer {
                 pad /= ch.length;
 
                 // Deep warm sub-bass on root note
-                double sub = Math.sin(2.0 * Math.PI * (ch[0] * 0.5) * t) * 0.45;
+                double sub = Math.sin(2.0 * Math.PI * (ch[0] * 0.5) * t) * 0.48;
 
-                // Tight low-end pulse + crisp soft hi-hat shimmer for modern promo energy
+                // Tight low-end kick + crisp snap snare on beats 2 & 4 + hi-hat groove
                 double beatPhase = (t * tempo) % 1.0;
                 double kick = (bgmMood == 2 || bgmMood == 1)
-                        ? Math.exp(-beatPhase * 22.0) * Math.sin(2.0 * Math.PI * (82.0 - 44.0 * beatPhase) * beatPhase) * 0.42
+                        ? Math.exp(-beatPhase * 22.0) * Math.sin(2.0 * Math.PI * (86.0 - 48.0 * beatPhase) * beatPhase) * 0.45
                         : 0.0;
 
                 noiseSeed = noiseSeed * 6364136223846793005L + 1442695040888963407L;
@@ -169,20 +168,22 @@ public class AudioMixer {
                 lpHat = lpHat * 0.65 + white * 0.35;
                 double hp = white - lpHat;
                 double hatPhase = (t * tempo * 2.0 + 0.5) % 1.0;
-                double hat = (bgmMood == 2 || bgmMood == 1) ? hp * Math.exp(-hatPhase * 34.0) * 0.09 : 0.0;
+                double hat = (bgmMood == 2 || bgmMood == 1) ? hp * Math.exp(-hatPhase * 32.0) * 0.11 : 0.0;
+                double snarePhase = (t * tempo * 0.5 + 0.5) % 1.0;
+                double snare = (bgmMood == 2) ? (white * 0.22 + Math.sin(2.0 * Math.PI * 195.0 * snarePhase) * 0.16) * Math.exp(-snarePhase * 26.0) : 0.0;
 
                 double fade = 1.0;
                 if (t < 0.28) fade = t / 0.28;
                 else if (finalTotal - t < 0.65) fade = Math.max(0.0, (finalTotal - t) / 0.65);
 
-                double bgmSample = (pad * 0.30 + sub * 0.26 + kick + hat) * 8600.0 * bgmGain * fade;
+                double bgmSample = (pad * 0.28 + sub * 0.26 + kick + hat + snare) * 8600.0 * bgmGain * fade;
                 double sum = mixed[i] * 0.96 + bgmSample;
                 mixed[i] = (short) Math.max(-32760, Math.min(32760, sum));
             }
         }
 
-        // Mix crisp studio whoosh SFX right across every scene cut (i > 0) so transitions hit cleanly
-        mixCutWhooshSfx(mixed, starts, VoiceSynthEngine.TARGET_RATE);
+        // Layer studio sound effects: intro sub-drop, pre-cut risers, cut whoosh+boom, UI pops, typing ticks, unlock chimes!
+        mixProStudioSfx(mixed, starts, durs, VoiceSynthEngine.TARGET_RATE, sceneRecipes);
 
         for (int f = 0; f < totalFrames; f++) {
             if (energy[f] < 0.08f) {
@@ -209,25 +210,99 @@ public class AudioMixer {
         return ta;
     }
 
-    private static void mixCutWhooshSfx(short[] mixed, float[] starts, int rate) {
-        if (mixed == null || starts == null || starts.length < 2) return;
-        int halfWin = (int) (0.11f * rate);
+    private static void addSfxSample(short[] mixed, int idx, double val) {
+        if (idx < 0 || idx >= mixed.length) return;
+        double sum = mixed[idx] + val;
+        mixed[idx] = (short) Math.max(-32760, Math.min(32760, sum));
+    }
+
+    private static void mixSubImpact(short[] mixed, int startIdx, int rate, double amp) {
+        int len = (int) (0.28 * rate);
+        for (int k = 0; k < len; k++) {
+            double t = k / (double) rate;
+            double freq = 92.0 - 54.0 * Math.min(1.0, t / 0.14);
+            double env = Math.min(1.0, t / 0.008) * Math.exp(-t * 11.5);
+            addSfxSample(mixed, startIdx + k, Math.sin(2.0 * Math.PI * freq * t) * env * amp);
+        }
+    }
+
+    private static void mixUiPop(short[] mixed, int startIdx, int rate, double baseHz, double endHz, double amp) {
+        int len = (int) (0.048 * rate);
+        for (int k = 0; k < len; k++) {
+            double t = k / (double) rate;
+            double prog = k / (double) len;
+            double freq = baseHz + (endHz - baseHz) * prog;
+            double env = Math.sin(Math.PI * prog) * Math.exp(-prog * 1.4);
+            addSfxSample(mixed, startIdx + k, Math.sin(2.0 * Math.PI * freq * t) * env * amp);
+        }
+    }
+
+    private static void mixTickClick(short[] mixed, int startIdx, int rate, double hz, double amp) {
+        int len = (int) (0.022 * rate);
+        for (int k = 0; k < len; k++) {
+            double t = k / (double) rate;
+            double env = Math.exp(-t * 210.0);
+            addSfxSample(mixed, startIdx + k, (Math.sin(2.0 * Math.PI * hz * t) + 0.4 * Math.sin(4.0 * Math.PI * hz * t)) * env * amp);
+        }
+    }
+
+    private static void mixChime(short[] mixed, int startIdx, int rate, double amp) {
+        double[] notes = {523.25, 659.25, 783.99};
+        for (int n = 0; n < notes.length; n++) {
+            int off = startIdx + (int) (n * 0.075 * rate);
+            int len = (int) (0.24 * rate);
+            for (int k = 0; k < len; k++) {
+                double t = k / (double) rate;
+                double env = Math.min(1.0, t / 0.008) * Math.exp(-t * 10.5);
+                addSfxSample(mixed, off + k, Math.sin(2.0 * Math.PI * notes[n] * t) * env * amp);
+            }
+        }
+    }
+
+    private static void mixProStudioSfx(short[] mixed, float[] starts, float[] durs, int rate, List<String> sceneRecipes) {
+        if (mixed == null || starts == null || starts.length == 0) return;
+        mixSubImpact(mixed, (int) (0.015f * rate), rate, 5200.0);
         long rng = 0x9E3779B97F4A7C15L;
-        for (int i = 1; i < starts.length; i++) {
-            int center = (int) (starts[i] * rate);
-            int s0 = Math.max(0, center - halfWin);
-            int s1 = Math.min(mixed.length - 1, center + halfWin);
-            double lp = 0.0;
-            for (int k = s0; k <= s1; k++) {
-                double rel = (k - center) / (double) Math.max(1, halfWin); // -1 .. +1
-                double env = Math.exp(-rel * rel * 4.5);
-                rng = rng * 6364136223846793005L + 1442695040888963407L;
-                double noise = ((rng >>> 33) / (double) (1L << 31)) - 1.0;
-                lp = lp * 0.86 + noise * 0.14;
-                double sweep = Math.sin(2.0 * Math.PI * (140.0 + 380.0 * (1.0 - Math.abs(rel))) * (k - s0) / (double) rate);
-                double whoosh = (lp * 0.72 + sweep * 0.28) * env * 2200.0;
-                double sum = mixed[k] + whoosh;
-                mixed[k] = (short) Math.max(-32760, Math.min(32760, sum));
+        for (int i = 0; i < starts.length; i++) {
+            float st = starts[i];
+            float dur = (durs != null && i < durs.length) ? durs[i] : 2.5f;
+            String rec = (sceneRecipes != null && i < sceneRecipes.size() && sceneRecipes.get(i) != null) ? sceneRecipes.get(i) : "";
+
+            if (i > 0) {
+                int cutIdx = (int) (st * rate);
+                int halfWin = (int) (0.14f * rate);
+                int s0 = Math.max(0, cutIdx - halfWin);
+                int s1 = Math.min(mixed.length - 1, cutIdx + halfWin);
+                double lp = 0.0;
+                for (int k = s0; k <= s1; k++) {
+                    double rel = (k - cutIdx) / (double) Math.max(1, halfWin);
+                    double env = Math.exp(-rel * rel * 3.8);
+                    rng = rng * 6364136223846793005L + 1442695040888963407L;
+                    double noise = ((rng >>> 33) / (double) (1L << 31)) - 1.0;
+                    lp = lp * 0.80 + noise * 0.20;
+                    double sweep = Math.sin(2.0 * Math.PI * (180.0 + 460.0 * (1.0 - Math.abs(rel))) * (k - s0) / (double) rate);
+                    addSfxSample(mixed, k, (lp * 0.68 + sweep * 0.32) * env * 4600.0);
+                }
+                mixSubImpact(mixed, cutIdx, rate, 4600.0);
+            }
+
+            mixUiPop(mixed, (int) ((st + 0.09f) * rate), rate, 320.0, 920.0, 3200.0);
+            if ("social_follow_cta".equals(rec)) {
+                mixUiPop(mixed, (int) ((st + dur * 0.38f) * rate), rate, 280.0, 740.0, 3600.0);
+                mixChime(mixed, (int) ((st + dur * 0.43f) * rate), rate, 2400.0);
+                for (int t = 0; t < 4; t++) {
+                    mixTickClick(mixed, (int) ((st + dur * (0.58f + t * 0.07f)) * rate), rate, 1400.0 + t * 90.0, 2100.0);
+                }
+            } else if ("dot_matrix_100".equals(rec) || "metric_counter".equals(rec) || "progress_ring".equals(rec) || "growth_bar_chart".equals(rec)) {
+                for (int t = 0; t < 5; t++) {
+                    mixTickClick(mixed, (int) ((st + 0.18f + t * 0.13f) * rate), rate, 920.0 + t * 140.0, 2000.0);
+                }
+            } else if ("terminal_code".equals(rec) || "bento_stagger".equals(rec)) {
+                for (int t = 0; t < 5; t++) {
+                    mixTickClick(mixed, (int) ((st + 0.22f + t * 0.15f) * rate), rate, 1280.0 + (t % 2) * 160.0, 1800.0);
+                }
+            } else if ("warning_hazard".equals(rec)) {
+                mixUiPop(mixed, (int) ((st + 0.26f) * rate), rate, 580.0, 390.0, 3400.0);
             }
         }
     }

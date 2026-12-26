@@ -107,12 +107,12 @@ class SecretVault:
         return self._load_data().get("oauth", {}).get(provider_id)
 
     # --- Platform Integrations (Vercel, GitHub, Monetag, Unity Ads, itch.io, Search Console, etc.) ---
-    def set_platform_secret(self, platform: str, values: dict[str, str]) -> None:
+    def set_platform_secret(self, platform: str, values: dict[str, Any]) -> None:
         data = self._load_data()
         cur = data.setdefault("platforms", {}).setdefault(platform, {})
         for k, v in values.items():
-            if v:
-                cur[k] = v.strip()
+            if v is not None and v != "":
+                cur[k] = v.strip() if isinstance(v, str) else (json.dumps(v) if isinstance(v, (dict, list)) else str(v))
         self._save_data(data)
 
     def get_platform_secret(self, platform: str) -> dict[str, str]:
@@ -122,12 +122,12 @@ class SecretVault:
         data = self._load_data()
         return {
             "providers": {
-                pid: [mask_secret(k) for k in keys]
+                pid: [mask_secret(str(k)) for k in keys]
                 for pid, keys in data.get("providers", {}).items()
             },
             "oauth_connected": [pid for pid, tok in data.get("oauth", {}).items() if tok.get("access_token")],
             "platforms_connected": {
-                plat: {k: mask_secret(v) for k, v in vals.items()}
+                plat: {k: mask_secret(str(v)) for k, v in vals.items()}
                 for plat, vals in data.get("platforms", {}).items()
                 if vals
             },
@@ -135,6 +135,7 @@ class SecretVault:
 
 
 def mask_secret(secret: str) -> str:
-    if len(secret) <= 8:
-        return "*" * len(secret)
-    return f"{secret[:4]}...{secret[-4:]}"
+    s = str(secret or "")
+    if len(s) <= 8:
+        return "*" * len(s)
+    return f"{s[:4]}...{s[-4:]}"

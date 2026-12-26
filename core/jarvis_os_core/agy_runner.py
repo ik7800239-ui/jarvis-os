@@ -144,7 +144,74 @@ class AgyManager:
         self._login_tmp: str = ""
         self._login_state: dict[str, Any] = {"pending": False, "done": False, "ok": False, "error": "", "email": ""}
         self._jobs: dict[str, dict[str, Any]] = {}
+        self.jobs_dir = self.profiles_dir / "jobs"
         self._load_disk_cache()
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except Exception:
+            return False
+
+    def _persist_job(self, job_id: str) -> None:
+        job = self._jobs.get(job_id)
+        if not job:
+            return
+        try:
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            cond = job.get("_cond")
+            if cond is not None:
+                with cond:
+                    snap = {
+                        "id": job_id,
+                        "model": job.get("model", ""),
+                        "pid": int(job.get("pid") or 0),
+                        "done": bool(job.get("done")),
+                        "stopped": bool(job.get("stopped")),
+                        "events": list(job.get("events") or [])[-180:],
+                        "result": job.get("result"),
+                        "updated_at": time.time(),
+                    }
+            else:
+                snap = {
+                    "id": job_id,
+                    "model": job.get("model", ""),
+                    "pid": int(job.get("pid") or 0),
+                    "done": bool(job.get("done")),
+                    "stopped": bool(job.get("stopped")),
+                    "events": list(job.get("events") or [])[-180:],
+                    "result": job.get("result"),
+                    "updated_at": time.time(),
+                }
+            jf = self.jobs_dir / f"{job_id}.json"
+            tmp = self.jobs_dir / f"{job_id}.tmp"
+            tmp.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, jf)
+            all_jf = sorted(self.jobs_dir.glob("agy-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_f in all_jf[40:]:
+                try:
+                    old_f.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _load_job_disk(self, job_id: str) -> dict[str, Any] | None:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", job_id or "")
+        if not safe_id:
+            return None
+        jf = self.jobs_dir / f"{safe_id}.json"
+        if not jf.is_file():
+            return None
+        try:
+            d = json.loads(jf.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else None
+        except Exception:
+            return None
 
     def _load_disk_cache(self) -> None:
         try:
@@ -623,10 +690,14 @@ class AgyManager:
             if cond is not None:
                 with cond:
                     job["events"].append(ev)
+                    ev_cnt = len(job["events"])
                     cond.notify_all()
             else:
                 with self.lock:
                     job["events"].append(ev)
+                    ev_cnt = len(job["events"])
+            if ev.get("type") in ("thinking", "tool_done", "notice") or ev_cnt % 6 == 0:
+                self._persist_job(job_id)
 
         def is_stale_conv_err(txt: str) -> bool:
             low = (txt or "").lower()
@@ -656,6 +727,8 @@ class AgyManager:
                 bufsize=1,
             )
             job["proc"] = proc
+            job["pid"] = proc.pid
+            self._persist_job(job_id)
             agg_text: list[str] = []
             agg_thought: list[str] = []
             steps_out: list[dict[str, Any]] = []
@@ -822,10 +895,13 @@ class AgyManager:
                 with cond:
                     job["done"] = True
                     job["proc"] = None
+                    job["pid"] = 0
                     cond.notify_all()
             else:
                 job["done"] = True
                 job["proc"] = None
+                job["pid"] = 0
+            self._persist_job(job_id)
 
     def start_job(
         self,
@@ -856,11 +932,13 @@ class AgyManager:
             "events": [],
             "done": False,
             "stopped": False,
+            "pid": 0,
             "proc": None,
             "result": None,
             "conversation_id": conversation_id or "",
             "_cond": threading.Condition(),
         }
+        self._persist_job(jid)
         # Bound kept jobs so long sessions never accumulate memory
         if len(self._jobs) > 24:
             for k in list(self._jobs.keys())[:-12]:
@@ -873,7 +951,37 @@ class AgyManager:
     def get_job(self, job_id: str, since: int = 0, wait_ms: int = 0) -> dict[str, Any]:
         job = self._jobs.get(job_id)
         if not job:
-            return {"ok": False, "error": "Unknown agy job_id"}
+            disk = self._load_job_disk(job_id)
+            if not disk:
+                return {"ok": False, "error": "Unknown agy job_id"}
+            evs_d = list(disk.get("events") or [])[since:]
+            done_d = bool(disk.get("done"))
+            res_d = disk.get("result")
+            if not done_d and not self._is_pid_alive(int(disk.get("pid") or 0)):
+                done_d = True
+                res_d = {"ok": False, "content": "", "error": "Bridge restarted while Antigravity job was running", "model": disk.get("model", "")}
+            out_d: dict[str, Any] = {
+                "ok": True,
+                "job_id": job_id,
+                "events": evs_d,
+                "next_since": since + len(evs_d),
+                "next_cursor": since + len(evs_d),
+                "done": done_d,
+                "result": res_d,
+            }
+            if done_d and isinstance(res_d, dict):
+                out_d.update({
+                    "job_ok": bool(res_d.get("ok")),
+                    "final_text": str(res_d.get("content") or ""),
+                    "error": str(res_d.get("error") or ""),
+                    "model": str(res_d.get("model") or ""),
+                    "tokens_in": int(res_d.get("tokens_in") or 0),
+                    "tokens_out": int(res_d.get("tokens_out") or 0),
+                    "conversation_id": str(res_d.get("conversation_id") or ""),
+                    "edited_files": list(res_d.get("edited_files") or []),
+                    "thought_text": str(res_d.get("thought_text") or ""),
+                })
+            return out_d
         cond = job.get("_cond")
         if wait_ms > 0 and cond is not None:
             deadline = time.monotonic() + min(wait_ms, 8000) / 1000.0

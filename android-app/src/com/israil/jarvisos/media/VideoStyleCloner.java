@@ -186,7 +186,8 @@ public class VideoStyleCloner {
                         + "CRITICAL RULE: Do NOT imitate or clone any speaker voice/identity from the preview clip. Write crisp original voiceover lines for Jarvis Studio Voiceover in " + langName + ".\n"
                         + "Target Duration: ~" + durSec + "s across " + sceneCount + " fast brisk shots.\n"
                         + "User Request / Goal: " + userGoal + "\n"
-                        + (refContext.length() > 0 ? ("\nReference Metadata:\n" + trimStr(refContext.toString(), 2000) + "\n") : "")
+                        + (cleanTopic.isEmpty() ? "" : "STRICT TOPIC RULE: Your script narration, badge & subtitle MUST be 100% about 'User Request / Goal' above — NEVER copy any brand/story/episode names (e.g. from Reference Metadata) into the spoken script!\n")
+                        + (refContext.length() > 0 ? ("\nReference Visual Metadata (style only, DO NOT copy story):\n" + trimStr(refContext.toString(), 2000) + "\n") : "")
                         + "\nReturn STRICT JSON ONLY (no markdown):\n"
                         + "{\n"
                         + "  \"title\": \"catchy short title\",\n"
@@ -205,7 +206,7 @@ public class VideoStyleCloner {
                         + "  \"bg_hex_bottom\": \"#1E1B4B\",\n"
                         + "  \"accent_hex\": \"#22D3EE\",\n"
                         + "  \"scenes\": [\n"
-                        + "    {\"badge\":\"HOOK\",\"duration_weight\":0.16,\"narration\":\"short punchy spoken line\",\"subtitle\":\"3-5 bold words\",\"visual\":\"vivid English photoreal/3D scene prompt matching reference mood & camera framing, zero text\"}\n"
+                        + "    {\"badge\":\"HOOK\",\"recipe\":\"kinetic_hook_split|phone_hud_orb|dot_matrix_100|progress_ring|node_network|growth_bar_chart|social_follow_cta|warning_hazard|documentary_cut|bento_stagger|metric_counter|terminal_code|hero_spotlight|finale_group\",\"duration_weight\":0.16,\"narration\":\"smooth continuous spoken line\",\"subtitle\":\"3-4 bold words\",\"visual\":\"vivid English photoreal/3D scene prompt matching reference mood & camera framing, zero text\"}\n"
                         + "  ]\n"
                         + "}\n"
                         + "Return 6 to 8 fast visual cuts (~1.2s to ~2.5s each).";

@@ -204,13 +204,68 @@ public class MediaPrefsAdapter {
         return db.getSecret("plat:pixabay");
     }
 
+    public String getKlipyKey() {
+        String s = db.getSecret("plat:klipy");
+        return s.isEmpty() ? db.getSetting("klipy_api_key", "") : s;
+    }
+
+    public String getGiphyKey() {
+        String s = db.getSecret("plat:giphy");
+        return s.isEmpty() ? db.getSetting("giphy_api_key", "") : s;
+    }
+
     public String getHfVideoToken() {
         String k = db.getSecret("api_key:huggingface");
         return k.isEmpty() ? db.getSecret("plat:huggingface") : k;
     }
 
     public String getHfVideoModel() {
-        return db.getSetting("hf_video_model", "ali-vilab/text-to-video-ms-1.7b");
+        String m = db.getSetting("hf_video_model", "Wan-AI/Wan2.1-T2V-1.3B");
+        if (m == null || m.trim().isEmpty() || "ali-vilab/text-to-video-ms-1.7b".equals(m.trim())) {
+            return "Wan-AI/Wan2.1-T2V-1.3B";
+        }
+        return m.trim();
+    }
+
+    public String getFalKey() {
+        String s = db.getSecret("plat:fal");
+        if (s.isEmpty()) s = db.getSetting("fal_api_key", "");
+        if (s.isEmpty()) s = db.getSecret("mcp_token:fal");
+        // OAuth JWT tokens (2 dots) belong to mcp.fal.ai JSON-RPC, not queue.fal.run Key header
+        if (s != null && s.split("\\.").length >= 3) return "";
+        return s == null ? "" : s.trim();
+    }
+
+    public String getFalVideoModel() {
+        return db.getSetting("fal_video_model", "fal-ai/wan/v2.2-a14b/text-to-video");
+    }
+
+    public String getReplicateKey() {
+        String s = db.getSecret("plat:replicate");
+        if (s.isEmpty()) s = db.getSetting("replicate_api_key", "");
+        if (s.isEmpty()) {
+            String mc = db.getSecret("mcp_token:replicate");
+            if (mc.startsWith("r8_")) s = mc;
+        }
+        return s == null ? "" : s.trim();
+    }
+
+    public String getReplicateVideoModel() {
+        return db.getSetting("replicate_video_model", "wan-video/wan-2.2-t2v-fast");
+    }
+
+    public String getPollinationsKey() {
+        String s = db.getSecret("plat:pollinations");
+        return s.isEmpty() ? db.getSetting("pollinations_api_key", "") : s;
+    }
+
+    public String getPollinationsVideoModel() {
+        return db.getSetting("pollinations_video_model", "alibaba/wan-2.2-fast");
+    }
+
+    public String getConnectedVideoMcpToken(String sid) {
+        String t = db.getSecret("mcp_token:" + sid);
+        return t.isEmpty() ? db.getSecret("plat:" + sid) : t;
     }
 
     public String getCustomVideoUrl() {
@@ -223,6 +278,19 @@ public class MediaPrefsAdapter {
 
     public String getCustomVideoModel() {
         return db.getSetting("custom_video_model", "");
+    }
+
+    public String getNamedVideoKey(String pid) {
+        if (pid == null || pid.isEmpty()) return "";
+        String s = db.getSecret("plat:" + pid);
+        if (s.isEmpty()) s = db.getSetting(pid + "_api_key", "");
+        if (s.isEmpty()) s = db.getSecret("mcp_token:" + pid);
+        return s == null ? "" : s.replaceAll("\\s+", "").trim();
+    }
+
+    public String getVideoModel(String settingKey, String defVal) {
+        String m = db.getSetting(settingKey, defVal);
+        return (m == null || m.trim().isEmpty()) ? defVal : m.trim();
     }
 
     public void addLog(String msg) {

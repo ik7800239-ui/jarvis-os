@@ -20,7 +20,16 @@ from .agent import JarvisAgent
 from .agy_runner import find_agy_binary
 from .antigem_sync import export_antigem_chat, list_antigem_sessions
 from .brain_sync import export_backup_archive, sync_brain
-from .config import BUILTIN_AGENTS, BUILTIN_THEMES, LANGUAGE_CATALOG, PET_PRESETS
+from .cloud_sync import cloud_login_and_sync, cloud_sync_now, get_cloud_status
+from .config import (
+    BUILTIN_AGENTS,
+    BUILTIN_THEMES,
+    LANGUAGE_CATALOG,
+    PET_PRESETS,
+    get_skills_catalog_summary,
+    load_skill_plugin_detail,
+    search_skills_catalog,
+)
 from .db import JarvisDatabase
 from .oauth import build_google_pkce_auth_url, poll_github_device_token, start_github_device_flow, wait_google_pkce_callback
 from .pty_bridge import PtyManager
@@ -82,7 +91,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "7.9.0",
+                        "bridge_version": "8.3.5",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -103,6 +112,9 @@ def create_server(
                         "mcp_servers": db_inst.list_mcp_servers(),
                         "saved_accounts": db_inst.list_saved_accounts(),
                         "skills": db_inst.list_skills(),
+                        "skills_catalog_stats": get_skills_catalog_summary().get("stats", {}),
+                        "featured_skill_repos": get_skills_catalog_summary().get("repos", []),
+                        "cloud_auth": get_cloud_status(db_inst, vault_inst),
                         "slash_commands": db_inst.list_slash_commands(),
                         "schedules": db_inst.list_schedules(),
                     })
@@ -141,12 +153,59 @@ def create_server(
                     limit = int((qs.get("max_messages") or qs.get("limit") or ["120"])[0] or 120)
                     self._send_json(200, export_antigem_chat(chat_id=cid, max_messages=limit))
                     return
+                if path == "/api/skills-catalog/activate":
+                    iid = str(body.get("item_id") or body.get("id") or "").strip()
+                    kind_v = str(body.get("kind") or "")
+                    det = load_skill_plugin_detail(iid, kind=kind_v)
+                    if not det.get("ok"):
+                        self._send_json(404, det)
+                        return
+                    ent = det.get("entry") or {}
+                    sname = str(ent.get("n") or iid)
+                    sdesc = f"[{ent.get('s', 'catalog')}] {ent.get('d', '')}"[:240]
+                    sinst = (
+                        f"Catalog {ent.get('k', 'skill')} '{sname}' ({ent.get('s', '')}). "
+                        + (f"Path: {det['resolved_path']}. " if det.get("resolved_path") else "")
+                        + (f"Scripts: {', '.join(det['scripts'])}. " if det.get("scripts") else "")
+                        + str(det.get("content") or ent.get("d") or "")[:900]
+                    )
+                    sk = db_inst.save_skill(sname, sdesc, sinst)
+                    self._send_json(200, {"ok": True, "skill": sk, "skills": db_inst.list_skills(), "detail": det})
+                    return
+
+                if path == "/api/cloud-sync":
+                    act = str(body.get("action") or "login").strip().lower()
+                    if act == "login":
+                        res = cloud_login_and_sync(
+                            db_inst,
+                            vault_inst,
+                            str(body.get("email") or ""),
+                            str(body.get("password") or ""),
+                            str(body.get("display_name") or ""),
+                        )
+                    else:
+                        res = cloud_sync_now(db_inst, vault_inst, op=act)
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/accounts":
                     prov = (qs.get("provider") or [""])[0]
                     self._send_json(200, {"ok": True, "accounts": db_inst.list_saved_accounts(prov)})
                     return
                 if path == "/api/skills":
                     self._send_json(200, {"ok": True, "skills": db_inst.list_skills()})
+                    return
+                if path == "/api/skills-catalog":
+                    q = (qs.get("q") or [""])[0]
+                    k = (qs.get("kind") or ["all"])[0]
+                    lim = int((qs.get("limit") or ["40"])[0] or 40)
+                    off = int((qs.get("offset") or ["0"])[0] or 0)
+                    res = search_skills_catalog(query=q, kind=k, limit=lim, offset=off)
+                    res["repos"] = get_skills_catalog_summary().get("repos", [])
+                    self._send_json(200, res)
+                    return
+                if path == "/api/cloud-sync":
+                    self._send_json(200, get_cloud_status(db_inst, vault_inst))
                     return
                 if path == "/api/slash-commands":
                     self._send_json(200, {"ok": True, "slash_commands": db_inst.list_slash_commands()})
@@ -429,6 +488,41 @@ def create_server(
                     self._send_json(200, {"ok": True, "mcp_servers": db_inst.list_mcp_servers()})
                     return
 
+                if path == "/api/skills-catalog/activate":
+                    iid = str(body.get("item_id") or body.get("id") or "").strip()
+                    kind_v = str(body.get("kind") or "")
+                    det = load_skill_plugin_detail(iid, kind=kind_v)
+                    if not det.get("ok"):
+                        self._send_json(404, det)
+                        return
+                    ent = det.get("entry") or {}
+                    sname = str(ent.get("n") or iid)
+                    sdesc = f"[{ent.get('s', 'catalog')}] {ent.get('d', '')}"[:240]
+                    sinst = (
+                        f"Catalog {ent.get('k', 'skill')} '{sname}' ({ent.get('s', '')}). "
+                        + (f"Path: {det['resolved_path']}. " if det.get("resolved_path") else "")
+                        + (f"Scripts: {', '.join(det['scripts'])}. " if det.get("scripts") else "")
+                        + str(det.get("content") or ent.get("d") or "")[:900]
+                    )
+                    sk = db_inst.save_skill(sname, sdesc, sinst)
+                    self._send_json(200, {"ok": True, "skill": sk, "skills": db_inst.list_skills(), "detail": det})
+                    return
+
+                if path == "/api/cloud-sync":
+                    act = str(body.get("action") or "login").strip().lower()
+                    if act == "login":
+                        res = cloud_login_and_sync(
+                            db_inst,
+                            vault_inst,
+                            str(body.get("email") or ""),
+                            str(body.get("password") or ""),
+                            str(body.get("display_name") or ""),
+                        )
+                    else:
+                        res = cloud_sync_now(db_inst, vault_inst, op=act)
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/accounts":
                     act = body.get("action", "upsert")
                     if act == "switch":
@@ -466,7 +560,7 @@ def create_server(
                     raw_args = body.get("args", ["--version"])
                     cli_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else str(raw_args).split()
                     if cli_name == "install_agy":
-                        cmd_res = agent.tools.tasks.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=60)
+                        cmd_res = agent.tools.tasks.run("curl -fSL --connect-timeout 20 --max-time 600 https://antigravity.google/cli/install.sh | bash", timeout_sec=600)
                         self._send_json(200, {**cmd_res, "output": (cmd_res.get("stdout", "") + "\n" + cmd_res.get("stderr", "")).strip()})
                         return
                     bin_path = _find_agy_bin() if cli_name == "agy" else (shutil.which(cli_name) or "")

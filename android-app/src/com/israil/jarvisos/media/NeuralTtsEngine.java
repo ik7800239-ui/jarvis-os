@@ -85,6 +85,19 @@ public class NeuralTtsEngine {
         String elevenKey = prefs.getElevenLabsKey();
         String openaiKey = prefs.getOpenAiTtsKey();
 
+        // 0. Explicit Offline Sherpa-ONNX Neural Voice (Piper Hindi INT8 / Kokoro-82M)
+        if (ctx != null && OfflineSherpaTts.isExplicitOfflineProvider(mode)) {
+            short[] spcm = OfflineSherpaTts.synthesize24kPcm(
+                    ctx, mode, prefs.getElevenLabsVoiceId(), prefs.getEffectiveEdgeVoice(),
+                    prefs.getTtsSpeedPct(), text, true);
+            if (spcm != null && spcm.length > 1200) {
+                res.pcm24k = spcm;
+                res.provider = "sherpa_neural";
+                res.words.addAll(estimateWordTimings(text, spcm.length / (float) SAMPLE_RATE));
+                return res;
+            }
+        }
+
         // 1. ElevenLabs Studio Hindi/Hinglish Voices (Viraj / Bunty / Laksh) when key exists
         if (("elevenlabs".equalsIgnoreCase(mode) || "auto_neural".equalsIgnoreCase(mode)) && !elevenKey.isEmpty()) {
             short[] pcm = tryElevenLabs24k(elevenKey, prefs.getElevenLabsVoiceId(), text);
@@ -160,6 +173,18 @@ public class NeuralTtsEngine {
                 res.pcm24k = pcm;
                 res.provider = "openai";
                 res.words.addAll(estimateWordTimings(text, pcm.length / (float) SAMPLE_RATE));
+                return res;
+            }
+        }
+        // 6. Zero-Key Offline Neural Fallback (cached Piper Hindi / Kokoro-82M, beats robotic device TTS)
+        if (ctx != null) {
+            short[] spcm = OfflineSherpaTts.synthesize24kPcm(
+                    ctx, mode, prefs.getElevenLabsVoiceId(), prefs.getEffectiveEdgeVoice(),
+                    prefs.getTtsSpeedPct(), text, false);
+            if (spcm != null && spcm.length > 1200) {
+                res.pcm24k = spcm;
+                res.provider = "sherpa_offline";
+                res.words.addAll(estimateWordTimings(text, spcm.length / (float) SAMPLE_RATE));
                 return res;
             }
         }

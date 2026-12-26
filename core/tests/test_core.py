@@ -547,6 +547,95 @@ class JarvisCoreTests(unittest.TestCase):
         mems = self.db.search_memories("Demo Skill")
         self.assertEqual(len(mems), 1)
 
+        # Verify existing ~/projects/<repo> is linked cleanly without re-cloning
+        pre_proj = Path(self.tmp.name) / "projects" / "edge-tts"
+        (pre_proj / ".git").mkdir(parents=True, exist_ok=True)
+        (pre_proj / "README.md").write_text("# Edge TTS Neural Voices", encoding="utf-8")
+        with patch.object(Path, "home", return_value=Path(self.tmp.name)), patch.object(self.agent.tools.tasks, "run", side_effect=fake_run):
+            seen_cmds.clear()
+            reused = self.agent.tools.execute(
+                "install_git_tool",
+                {"repo_url": "https://github.com/rany2/edge-tts.git", "name": "Edge TTS Local"},
+                "t0",
+                "m0",
+                [],
+            )
+        self.assertTrue(reused["ok"])
+        self.assertFalse(any("git clone" in c for c in seen_cmds))
+        self.assertTrue((Path(self.tmp.name) / ".jarvis-tools" / "edge-tts").exists())
+
+    def test_skills_plugins_catalog_monetag_and_cloud_sync_crypto(self) -> None:
+        from jarvis_os_core.cloud_sync import (
+            account_id_for_email,
+            decrypt_payload,
+            derive_keys,
+            encrypt_payload,
+            export_sync_snapshot,
+            merge_sync_snapshot,
+        )
+        from jarvis_os_core.config import get_skills_catalog_summary, load_full_mcp_catalog, search_skills_catalog
+        from jarvis_os_core.tools import CORE_TOOL_SCHEMAS
+
+        names = {s["name"] for s in CORE_TOOL_SCHEMAS}
+        self.assertIn("use_skill_plugin", names)
+
+        # 1. Verify Monetag MCP & API in full MCP catalog
+        mcps = {m["id"]: m for m in load_full_mcp_catalog()}
+        self.assertIn("monetag", mcps)
+        self.assertIn("monetag_api", mcps)
+        self.assertEqual(mcps["monetag"]["command_or_url"], "https://mcp.monetag.com")
+
+        # 2. Verify 10,000+ unified Skills/Plugins/Agents catalog & search tool
+        summary = get_skills_catalog_summary()
+        self.assertGreaterEqual(int(summary["stats"]["total"]), 10000)
+        self.assertGreaterEqual(int(summary["stats"]["plugins"]), 300)
+        self.assertGreaterEqual(len(summary["repos"]), 15)
+
+        sr_om = self.agent.tools.execute("use_skill_plugin", {"op": "search", "query": "OpenMontage", "limit": 5}, "t0", "m0", [])
+        self.assertTrue(sr_om["ok"])
+        self.assertGreaterEqual(sr_om["total"], 1)
+
+        act = self.agent.tools.execute("use_skill_plugin", {"op": "activate", "item_id": "monetag-sdk-mcp"}, "t0", "m0", [])
+        self.assertTrue(act["ok"])
+        self.assertTrue(act["activated"])
+        self.assertTrue(any("monetag" in s["name"].lower() for s in self.db.list_skills()))
+
+        # 3. Verify encrypted Email Cloud Sync round-trip preserves Chats, MCPs, Skills & Keys
+        th = self.db.create_thread("Cloud Test Chat", "jarvis-os")
+        self.db.add_message(th["id"], "user", "Check Monetag MCP & OpenMontage")
+        self.db.toggle_mcp_server("monetag", True)
+        self.vault.set_platform_secret("mcp:monetag", {"token": "mtok_test_99"})
+        snap = export_sync_snapshot(self.db, self.vault, email="israil@example.com", display_name="Israil")
+        enc_k, auth_k, ver = derive_keys("israil@example.com", "secret-pass-123")
+        self.assertEqual(len(account_id_for_email("Israil@Example.com ")), 32)
+        self.assertEqual(len(ver), 64)
+        env = encrypt_payload(enc_k, auth_k, snap)
+        dec = decrypt_payload(enc_k, auth_k, env)
+        self.assertEqual(dec["email"], "israil@example.com")
+        self.assertTrue(any(c["title"] == "Cloud Test Chat" for c in dec["chats"]))
+        self.assertTrue(any(m["id"] == "monetag" and m["token"] == "mtok_test_99" for m in dec["mcp_states"]))
+
+        # Wrong password MUST fail verification
+        bad_enc, bad_auth, _ = derive_keys("israil@example.com", "wrong-pass")
+        with self.assertRaises(ValueError):
+            decrypt_payload(bad_enc, bad_auth, env)
+
+        # Merge into fresh empty DB restores everything cleanly
+        import tempfile
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.vault import SecretVault
+        tmp2 = tempfile.TemporaryDirectory()
+        try:
+            db2 = JarvisDatabase(Path(tmp2.name) / "db2.sqlite")
+            v2 = SecretVault(Path(tmp2.name) / "v2.json")
+            res = merge_sync_snapshot(db2, v2, dec)
+            self.assertGreaterEqual(res["chats"], 1)
+            self.assertGreaterEqual(res["mcps"], 1)
+            self.assertEqual(v2.get_platform_secret("mcp:monetag").get("token"), "mtok_test_99")
+            self.assertTrue(any(t["id"] == th["id"] for t in db2.list_threads()))
+        finally:
+            tmp2.cleanup()
+
     def test_pinned_goal_and_bridge_identity_across_model_switch(self) -> None:
         t = self.db.create_thread("Switch Goal Thread", "proj-switch")
         self.db.add_message(t["id"], "user", "Build a super low-RAM Python daemon with HTTP health check")
@@ -1026,6 +1115,583 @@ class JarvisCoreTests(unittest.TestCase):
         self.assertIsNotNone(pol)
         self.assertEqual(pol["auth_type"], "none")
         self.assertTrue(self.agent.router._is_connected(pol))
+
+    def test_offline_neural_voice_status_and_video_engine_html(self) -> None:
+        from jarvis_os_core.voice_tts import OFFLINE_VOICE_PACKS, get_offline_voice_status
+        from jarvis_os_core.video_engine import (
+            _write_ass_karaoke,
+            build_motion_html,
+            extract_scene_keywords,
+            render_studio_video,
+        )
+        import tempfile
+
+        self.assertIn("piper_rohan", OFFLINE_VOICE_PACKS)
+        self.assertIn("kokoro_omega", OFFLINE_VOICE_PACKS)
+        st = get_offline_voice_status()
+        self.assertTrue(st.get("ok"))
+        self.assertGreaterEqual(len(st.get("packs") or []), 5)
+
+        kw = extract_scene_keywords("Bhai paisa aur mobile AI app 10x growth ke liye", 0)
+        self.assertIn("cash", kw)
+        self.assertIn("smartphone", kw)
+
+        html = build_motion_html(
+            "JarvisOS 10x Speed Launch",
+            [
+                {"badge": "HOOK", "title": "8 Modes HUD", "text": "Always listening Jarvis modes", "recipe": "phone_hud_orb", "start": 0.0, "dur": 2.0},
+                {"badge": "CREATORS", "title": "120 Joined", "text": "120 creators joined today", "recipe": "dot_matrix_100", "stat": "120", "start": 2.0, "dur": 2.0},
+                {"badge": "LIMIT", "title": "20,000 Max", "text": "Circle ring fill", "recipe": "progress_ring", "stat": "20,000", "start": 4.0, "dur": 2.0},
+                {"badge": "JOIN", "title": "GROUP", "text": "Follow and comment", "recipe": "social_follow_cta", "start": 6.0, "dur": 2.0},
+            ],
+            [{"word": "Fast", "start": 0.1, "end": 0.5}],
+            720,
+            1280,
+            8.0,
+        )
+        self.assertIn("window.__seekTo", html)
+        self.assertIn("phone_hud_orb", html)
+        self.assertIn("dot_matrix_100", html)
+        self.assertIn("progress_ring", html)
+        self.assertIn("social_follow_cta", html)
+
+        with tempfile.TemporaryDirectory() as td:
+            ass_p = Path(td) / "sub.ass"
+            _write_ass_karaoke(ass_p, [{"word": "Hello", "start": 0.0, "end": 0.4}, {"word": "Jarvis", "start": 0.4, "end": 0.9}], 720, 1280)
+            ass_txt = ass_p.read_text(encoding="utf-8")
+            self.assertIn("\\kf", ass_txt)
+            self.assertIn("JARVIS", ass_txt)
+
+            vr = render_studio_video("JarvisOS 10x AI Video Test", Path(td) / "vault", vault=self.vault, db=self.db, aspect=0, dur=6)
+            self.assertTrue(Path(vr["motion_html_path"]).is_file())
+
+        from jarvis_os_core.video_engine import apply_voice_and_video_overrides
+        apply_voice_and_video_overrides(self.db, "bunty", "html_motion", "intro video")
+        self.assertEqual(self.db.get_setting("elevenlabs_voice_id"), "7b9mYhmnp0y2qSH1FnBL")
+        self.assertEqual(self.db.get_setting("video_provider"), "html_motion")
+        apply_voice_and_video_overrides(self.db, "", "", "viraj voice bana")
+        self.assertEqual(self.db.get_setting("elevenlabs_voice_id"), "K24eC7JpUgk8zMtQYrpV")
+
+    def test_oauth_scope_presets_video_mcps_and_chat_video_key_ingest(self) -> None:
+        from jarvis_os_core.oauth import GOOGLE_SCOPE_PRESETS, resolve_google_scopes
+
+        basic = resolve_google_scopes("basic")
+        self.assertEqual(basic, GOOGLE_SCOPE_PRESETS["basic"])
+        self.assertNotIn("https://www.googleapis.com/auth/youtube.upload", basic)
+        yt = resolve_google_scopes("youtube")
+        self.assertIn("https://www.googleapis.com/auth/youtube.upload", yt)
+        for mode in ("basic", "stitch", "search_analytics", "drive", "youtube"):
+            joined = " ".join(resolve_google_scopes(mode))
+            self.assertNotIn("gmail", joined)
+            self.assertNotIn("calendar", joined)
+
+        packs_by_id = {p["id"]: p for p in BUILTIN_MCP_PACKS}
+        for vid_mcp in ("fal", "replicate", "runway", "higgsfield", "apipod"):
+            self.assertIn(vid_mcp, packs_by_id)
+            self.assertTrue(packs_by_id[vid_mcp]["command_or_url"].startswith("https://"))
+
+        fake_rep = "r8_" + ("AbCdEf1234567890" * 2)
+        fake_fal = "fal_" + ("XyZ9876543210aBc" * 2)
+        note = self.agent._auto_ingest_pasted_credentials(
+            f"Use replicate {fake_rep} and fal {fake_fal}"
+        )
+        self.assertIn("Replicate", note)
+        self.assertIn("fal.ai", note)
+        self.assertNotIn(fake_rep, note)
+        self.assertNotIn(fake_fal, note)
+        self.assertEqual(self.vault.get_platform_secret("replicate").get("token"), fake_rep)
+        self.assertEqual(self.vault.get_platform_secret("fal").get("token"), fake_fal)
+
+    def test_multi_provider_video_apis_and_mcp_generator(self) -> None:
+        from unittest.mock import patch
+        from jarvis_os_core.video_engine import (
+            _extract_first_video_url,
+            _try_generate_fal_video,
+            _try_generate_mcp_video,
+            _try_generate_pollinations_video,
+            _try_generate_replicate_video,
+        )
+
+        self.assertEqual(
+            _extract_first_video_url({"video": {"url": "https://cdn.example.com/clip.mp4"}}),
+            "https://cdn.example.com/clip.mp4",
+        )
+
+        seen_requests: list[tuple[str, str]] = []
+        mp4_blob = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + (b"\x00" * 24576)
+
+        class _FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.status = 200
+
+            def read(self, n: int | None = None) -> bytes:
+                return self._data
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        def fake_urlopen(req, timeout: float = 15):  # noqa: ANN001
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            body = ""
+            if hasattr(req, "data") and req.data:
+                body = req.data.decode("utf-8", errors="ignore")
+            seen_requests.append((url, body))
+            if "queue.fal.run" in url:
+                return _FakeResp(json.dumps({"video": {"url": "https://cdn.fal.media/out.mp4"}}).encode("utf-8"))
+            if "api.replicate.com" in url:
+                return _FakeResp(json.dumps({"status": "succeeded", "output": ["https://replicate.delivery/out.mp4"]}).encode("utf-8"))
+            if "mcp.fal.ai/mcp-relay" in url:
+                if "tools/list" in body:
+                    return _FakeResp(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "fal_generate_video"}]}}).encode("utf-8"))
+                return _FakeResp(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "https://cdn.fal.media/mcp.mp4"}]}}).encode("utf-8"))
+            return _FakeResp(mp4_blob)
+
+        self.vault.set_platform_secret("fal", {"token": "fal_test_1234567890"})
+        self.vault.set_platform_secret("replicate", {"token": "r8_test_1234567890"})
+        self.vault.set_platform_secret("pollinations", {"token": "pk_poll_1234567890"})
+        self.vault.set_platform_secret("mcp:fal", {"token": "oauth_fal_mcp_token"})
+
+        with tempfile.TemporaryDirectory() as td, patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            p1 = Path(td) / "fal.mp4"
+            p2 = Path(td) / "rep.mp4"
+            p3 = Path(td) / "poll.mp4"
+            p4 = Path(td) / "mcp.mp4"
+            self.assertTrue(_try_generate_fal_video("AI cyberpunk launch", self.vault, self.db, p1, True))
+            self.assertTrue(_try_generate_replicate_video("AI cyberpunk launch", self.vault, self.db, p2, True))
+            self.assertTrue(_try_generate_pollinations_video("AI cyberpunk launch", self.vault, self.db, p3, True))
+            self.assertTrue(_try_generate_mcp_video("AI cyberpunk launch", self.vault, self.db, p4))
+            for fp in (p1, p2, p3, p4):
+                self.assertTrue(fp.is_file())
+                self.assertGreater(fp.stat().st_size, 8192)
+
+        urls_joined = "\n".join(u for u, _ in seen_requests)
+        self.assertIn("https://queue.fal.run/", urls_joined)
+        self.assertIn("https://api.replicate.com/v1/models/", urls_joined)
+        self.assertIn("https://gen.pollinations.ai/video/", urls_joined)
+        self.assertIn("https://mcp.fal.ai/mcp-relay", urls_joined)
+
+    def test_wireflow_kie_wavespeed_piapi_eachlabs_minimax_302_luma_and_ocr_ingest(self) -> None:
+        from unittest.mock import patch
+        from jarvis_os_core.video_engine import (
+            _extract_first_video_url,
+            _try_generate_async_rest_video,
+            _try_generate_wireflow_video,
+        )
+
+        # Verify nested resultJson + assets.video extraction
+        self.assertEqual(
+            _extract_first_video_url({"resultJson": '{"resultUrls":["https://cdn.kie.ai/v.mp4"]}'}),
+            "https://cdn.kie.ai/v.mp4",
+        )
+        self.assertEqual(
+            _extract_first_video_url({"assets": {"video": "https://cdn.lumalabs.ai/r2.mp4"}}),
+            "https://cdn.lumalabs.ai/r2.mp4",
+        )
+
+        # Verify OCR-wrapped line breaks / spaces inside pasted keys are repaired cleanly without corrupting English words
+        ocr_sample = (
+            "wireflow\nsk-00112233445566778899aabbccddeeff00112233445566778899 aabbccddeeff001122334455\n"
+            "fal fal_sk_00112233445566778899aabbccddeeff:a1b c2d3e4f5a6b7c8d9e0f1a2b3c4d5e\n"
+            "wavespeed wsk_live_TestWaveSpeedDummyToken1234567890 abcdef1\n"
+            "minimax sk-api-TestMiniMaxDummyToken1234567890abcdef ABCDEF123456\n"
+            "302.ai sk-aabbccddeeff00112233445566778899aabbccddeeff 00112233445566778899aabb\n"
+            "piapi 00112233445566778899aabbccddeeff00112233445566 778899aabbccddeeff\n"
+            "eachlabs smk_00112233445566778899aabbccddeeff00112233 44556677_8899aabb\n"
+            "kie.ai 00112233445566778899aabbccddeeff\n"
+            "luma luma-api-TestLumaDummyToken1234567890ABCDEF123456 for my neon video\n"
+        )
+        note = self.agent._auto_ingest_pasted_credentials(ocr_sample)
+        self.assertIn("Wireflow", note)
+        self.assertIn("fal.ai", note)
+        self.assertIn("WaveSpeed", note)
+        self.assertIn("MiniMax", note)
+        self.assertIn("302.AI", note)
+        self.assertIn("PiAPI", note)
+        self.assertIn("EachLabs", note)
+        self.assertIn("Kie.ai", note)
+        self.assertIn("Luma", note)
+        self.assertTrue(self.vault.get_platform_secret("luma").get("token", "").endswith("ABCDEF123456"))
+        self.assertNotIn("formy", self.vault.get_platform_secret("luma").get("token", ""))
+        self.assertIn(":a1bc2d3e", self.vault.get_platform_secret("fal").get("token", ""))
+        self.assertTrue(self.vault.get_platform_secret("wireflow").get("token", "").endswith("eeff001122334455"))
+
+        seen: list[str] = []
+        mp4_blob = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 24576)
+
+        class _R:
+            def __init__(self, d: bytes) -> None:
+                self._d = d
+            def read(self, n: int | None = None) -> bytes:
+                return self._d
+            def __enter__(self) -> "_R":
+                return self
+            def __exit__(self, *a: object) -> bool:
+                return False
+
+        def mock_open(req, timeout: float = 15):  # noqa: ANN001
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            seen.append(u)
+            if u.endswith("/workflows"):
+                return _R(json.dumps({"data": [{"id": "wf_motion_1", "name": "Motion graphic", "isActive": True}]}).encode())
+            if "/workflows/wf_motion_1/run" in u:
+                return _R(json.dumps({"executionId": "ex_1"}).encode())
+            if "/workflows/wf_motion_1" in u:
+                return _R(json.dumps({"nodes": [{"id": "headline", "data": {"nodeType": "input:text"}}, {"id": "tagline", "data": {"nodeType": "input:text"}}]}).encode())
+            if "/workflows/executions/ex_1/poll" in u:
+                return _R(json.dumps({"status": "COMPLETED", "video_url": "https://cdn.wireflow.ai/wf.mp4"}).encode())
+            if "api.kie.ai/api/v1/jobs/createTask" in u:
+                return _R(json.dumps({"code": 200, "data": {"taskId": "kie_1"}}).encode())
+            if "api.kie.ai/api/v1/jobs/recordInfo" in u:
+                return _R(json.dumps({"data": {"status": "completed", "output": {"url": "https://cdn.kie.ai/k.mp4"}}}).encode())
+            if "api.wavespeed.ai/api/v3/wavespeed-ai" in u:
+                return _R(json.dumps({"data": {"id": "ws_1"}}).encode())
+            if "api.wavespeed.ai/api/v3/predictions/ws_1/result" in u:
+                return _R(json.dumps({"data": {"status": "completed", "outputs": ["https://cdn.wavespeed.ai/w.mp4"]}}).encode())
+            if u == "https://api.piapi.ai/api/v1/task":
+                return _R(json.dumps({"data": {"task_id": "pi_1"}}).encode())
+            if "api.piapi.ai/api/v1/task/pi_1" in u:
+                return _R(json.dumps({"data": {"status": "completed", "output": {"video_url": "https://cdn.piapi.ai/p.mp4"}}}).encode())
+            if u == "https://api.eachlabs.ai/v1/prediction":
+                return _R(json.dumps({"predictionID": "el_1"}).encode())
+            if "api.eachlabs.ai/v1/prediction/el_1" in u:
+                return _R(json.dumps({"status": "success", "output": "https://cdn.eachlabs.ai/e.mp4"}).encode())
+            if "api.minimax.io/v1/video_generation" in u:
+                return _R(json.dumps({"task_id": "mm_1"}).encode())
+            if "api.minimax.io/v1/query/video_generation" in u:
+                return _R(json.dumps({"status": "Success", "file_id": "fid_9"}).encode())
+            if "api.minimax.io/v1/files/retrieve" in u:
+                return _R(json.dumps({"file": {"download_url": "https://cdn.minimax.io/m.mp4"}}).encode())
+            if u == "https://api.302.ai/302/submit/wan-t2v":
+                return _R(json.dumps({"request_id": "r302_1"}).encode())
+            if "api.302.ai/302/submit/wan-t2v/status" in u:
+                return _R(json.dumps({"status": "COMPLETED", "video_url": "https://cdn.302.ai/v.mp4"}).encode())
+            if u == "https://api.lumalabs.ai/dream-machine/v1/generations":
+                return _R(json.dumps({"id": "lu_1"}).encode())
+            if "api.lumalabs.ai/dream-machine/v1/generations/lu_1" in u:
+                return _R(json.dumps({"state": "completed", "assets": {"video": "https://cdn.lumalabs.ai/l.mp4"}}).encode())
+            return _R(mp4_blob)
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch("urllib.request.urlopen", side_effect=mock_open), \
+             patch("time.sleep", return_value=None):
+            out_wf = Path(td) / "wf.mp4"
+            self.assertTrue(_try_generate_wireflow_video("Jarvis Launch. Fast AI Studio", self.vault, self.db, out_wf))
+            self.assertGreater(out_wf.stat().st_size, 16384)
+            for eng in ("kie_video", "wavespeed_video", "piapi_video", "eachlabs_video", "minimax_video", "302ai_video", "luma_video"):
+                fp = Path(td) / f"{eng}.mp4"
+                self.assertTrue(_try_generate_async_rest_video(eng, "Cyberpunk AI reel", self.vault, self.db, fp, True), f"Failed {eng}")
+                self.assertGreater(fp.stat().st_size, 16384)
+
+        joined = "\n".join(seen)
+        self.assertIn("https://api.minimax.io/v1/files/retrieve?file_id=fid_9", joined)
+        self.assertIn("https://www.wireflow.ai/api/v1/workflows/wf_motion_1/run", joined)
+
+    def test_hot_gate_dynamic_tools_mini_apps_rules_and_ollama_4gb(self) -> None:
+        from unittest.mock import patch
+        from jarvis_os_core.config import BUILTIN_PROVIDERS
+        from jarvis_os_core.oauth import discover_mcp_oauth_metadata
+        from jarvis_os_core.tools import load_dynamic_tool_schemas, load_live_system_rules
+
+        # 1. Verify HeyGen MCP & 4GB RAM Ollama models exist in defaults
+        self.assertTrue(any(m.get("id") == "heygen" for m in BUILTIN_MCP_PACKS))
+        oll = next(p for p in BUILTIN_PROVIDERS if p.get("id") == "ollama")
+        oll_ids = [m.get("id") for m in oll.get("fallback_models", [])]
+        self.assertIn("qwen2.5:3b", oll_ids)
+        self.assertIn("qwen2.5:1.5b", oll_ids)
+        self.assertIn("llama3.2:3b", oll_ids)
+
+        # 2. Verify OpenID path-prefixed OAuth discovery works cleanly
+        class _R:
+            def __init__(self, b: bytes):
+                self._b = b
+            def read(self):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def mock_prm(req, timeout=4):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "oauth-protected-resource" in u:
+                return _R(json.dumps({"authorization_servers": ["https://higgsfield.ai/_clerk"]}).encode())
+            if "openid-configuration/_clerk" in u:
+                return _R(json.dumps({
+                    "authorization_endpoint": "https://higgsfield.ai/_clerk/oauth/authorize",
+                    "token_endpoint": "https://higgsfield.ai/_clerk/oauth/token",
+                }).encode())
+            return _R(b"{}")
+
+        with patch("urllib.request.urlopen", side_effect=mock_prm):
+            disc2 = discover_mcp_oauth_metadata("https://mcp.higgsfield.ai/mcp", "")
+        self.assertEqual((disc2.get("meta") or {}).get("authorization_endpoint"), "https://higgsfield.ai/_clerk/oauth/authorize")
+
+        # 3. Verify Hot-Gate runtime tool registration, execution, mini-app, & live rules
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"JARVIS_OS_HOME": td}):
+            sh_reg = self.agent.tools.execute("hot_gate", {
+                "op": "register_tool",
+                "name": "hello_hot_shell",
+                "description": "Echo greeting safely",
+                "tool_type": "shell",
+                "command_template": "echo hi_{{who}}",
+            }, "t_hg", "m_hg", [], td)
+            self.assertTrue(sh_reg["ok"])
+            self.assertTrue(any(t["name"] == "hello_hot_shell" for t in load_dynamic_tool_schemas()))
+
+            sh_run = self.agent.tools.execute("hello_hot_shell", {"who": "jarvis"}, "t_hg", "m_hg", [], td)
+            self.assertTrue(sh_run["ok"])
+            self.assertIn("hi_jarvis", sh_run.get("stdout", ""))
+
+            http_reg = self.agent.tools.execute("hot_gate", {
+                "op": "register_tool",
+                "name": "ping_custom_api",
+                "tool_type": "http",
+                "url": "https://api.example.test/v1/{{item}}",
+                "method": "GET",
+            }, "t_hg", "m_hg", [], td)
+            self.assertTrue(http_reg["ok"])
+            seen_urls: list[str] = []
+            def mock_dyn_http(req, timeout=25):
+                seen_urls.append(req.full_url)
+                resp = _R(b'{"pong":true}')
+                resp.status = 200
+                return resp
+
+            with patch("urllib.request.urlopen", side_effect=mock_dyn_http):
+                http_run = self.agent.tools.execute("ping_custom_api", {"item": "demo42"}, "t_hg", "m_hg", [], td)
+            self.assertTrue(http_run["ok"])
+            self.assertEqual(seen_urls[0], "https://api.example.test/v1/demo42")
+
+            mini = self.agent.tools.execute("hot_gate", {"op": "create_mini_app", "name": "Calc App", "code": "<html><body>1+1</body></html>"}, "t_hg", "m_hg", [], td)
+            self.assertTrue(mini["ok"])
+            self.assertTrue(Path(mini["path"]).is_file())
+
+            rset = self.agent.tools.execute("hot_gate", {"op": "edit_system_rules", "content": "Always include Hinglish tips."}, "t_hg", "m_hg", [], td)
+            self.assertTrue(rset["ok"])
+            self.assertIn("Always include Hinglish tips.", load_live_system_rules(self.db))
+            th = self.db.create_thread("HotGate Rules Test")
+            sys_p = self.agent._build_system_prompt(th)
+            self.assertIn("Always include Hinglish tips.", sys_p)
+
+            rm = self.agent.tools.execute("hot_gate", {"op": "remove_tool", "name": "hello_hot_shell"}, "t_hg", "m_hg", [], td)
+            self.assertTrue(rm["ok"])
+            self.assertFalse(any(t["name"] == "hello_hot_shell" for t in load_dynamic_tool_schemas()))
+
+    def test_pre_completion_self_verify_gate_nudges_once(self) -> None:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            th = self.db.create_thread("Verify Gate Thread")
+            tid = th["id"]
+            self.db.switch_thread_model(tid, "mock_p", "mock-coder")
+            seen_msgs: list[list[dict]] = []
+            seq = iter([
+                {
+                    "provider_id": "mock_p", "model_id": "mock-coder",
+                    "tool_calls": [{"id": "tc1", "name": "write_file", "arguments": {"path": str(Path(td) / "a.txt"), "content": "hello"}}],
+                    "content": "", "thought": "", "tokens_in": 10, "tokens_out": 5, "failover_log": [],
+                },
+                {
+                    "provider_id": "mock_p", "model_id": "mock-coder",
+                    "tool_calls": [], "content": "Unverified early draft", "thought": "", "tokens_in": 10, "tokens_out": 5, "failover_log": [],
+                },
+                {
+                    "provider_id": "mock_p", "model_id": "mock-coder",
+                    "tool_calls": [{"id": "tc2", "name": "run_command", "arguments": {"command": "cat " + str(Path(td) / "a.txt")}}],
+                    "content": "", "thought": "", "tokens_in": 10, "tokens_out": 5, "failover_log": [],
+                },
+                {
+                    "provider_id": "mock_p", "model_id": "mock-coder",
+                    "tool_calls": [], "content": "Verified final answer!", "thought": "", "tokens_in": 10, "tokens_out": 5, "failover_log": [],
+                },
+            ])
+
+            def fake_invoke(**kwargs):
+                seen_msgs.append(list(kwargs.get("canonical_messages") or []))
+                return next(seq)
+
+            with patch.object(self.agent.router, "invoke_with_failover", side_effect=fake_invoke):
+                res = self.agent.run_turn(tid, "Create a.txt", working_dir=td)
+
+            self.assertEqual(res.get("content"), "Verified final answer!")
+            self.assertEqual(len(seen_msgs), 4)
+            self.assertIn("[SELF-VERIFY GATE]", str(seen_msgs[2][-1].get("content", "")))
+
+    def test_global_mcp_catalog_oauth_scopes_callback_and_initialized(self) -> None:
+        from unittest.mock import patch
+        import io
+        import urllib.error
+        from jarvis_os_core.config import load_full_mcp_catalog
+        from jarvis_os_core.oauth import prepare_mcp_oauth_pkce, wait_mcp_oauth_callback
+        from jarvis_os_core.tools import call_http_mcp
+
+        cat = load_full_mcp_catalog()
+        self.assertGreaterEqual(len(cat), 5000)
+        by_id = {m["id"]: m for m in cat}
+        for mid in ("elevenlabs", "razorpay", "shopify_catalog", "adweave_meta", "playwright_mcp", "minimax_mcp"):
+            self.assertIn(mid, by_id)
+        for oauth_id in ("reg_ai_eachlabs_mcp", "reg_ai_14all_14all", "reg_ac_inference_sh_mcp", "reg_ai_clipflare_clipflare"):
+            if oauth_id in by_id:
+                self.assertEqual(by_id[oauth_id].get("auth_type"), "mcp_oauth")
+        for item in cat:
+            self.assertTrue(str(item.get("description") or "").strip(), f"Missing description on {item.get('id')}")
+            self.assertIn(item.get("pricing_tier"), ("free", "freemium", "paid"))
+
+        class _R:
+            def __init__(self, body: bytes, status: int = 200, headers: dict | None = None):
+                self._b = body
+                self.status = status
+                self.headers = headers or {}
+            def read(self) -> bytes:
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        scopes_16 = [f"scope:{i}" for i in range(16)]
+        def mock_oauth_net(req, timeout=8):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "mcp.canva.test/mcp" in u:
+                raise urllib.error.HTTPError(
+                    u, 401, "Unauthorized",
+                    {"WWW-Authenticate": 'Bearer resource_metadata="https://mcp.canva.test/.well-known/oauth-protected-resource", scope="s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15"'},
+                    io.BytesIO(b""),
+                )
+            if "oauth-protected-resource" in u:
+                return _R(json.dumps({"resource": "https://mcp.canva.test/mcp", "authorization_servers": ["https://mcp.canva.test"], "scopes_supported": scopes_16}).encode("utf-8"))
+            if "oauth-authorization-server" in u:
+                return _R(json.dumps({
+                    "authorization_endpoint": "https://mcp.canva.test/authorize",
+                    "token_endpoint": "https://mcp.canva.test/token",
+                    "registration_endpoint": "https://mcp.canva.test/register",
+                }).encode("utf-8"))
+            if "mcp.canva.test/register" in u:
+                return _R(json.dumps({"client_id": "cid_canva_123"}).encode("utf-8"))
+            if "mcp.canva.test/token" in u:
+                return _R(json.dumps({"access_token": "tok_canva_live", "refresh_token": "ref_canva_1"}).encode("utf-8"))
+            return _R(b"{}", 404)
+
+        with patch("urllib.request.urlopen", side_effect=mock_oauth_net):
+            prep = prepare_mcp_oauth_pkce("canva", "https://mcp.canva.test/mcp")
+            self.assertEqual(prep.get("mode"), "browser_oauth")
+            for idx in range(16):
+                self.assertIn(f"s{idx}", prep.get("auth_url", ""))
+
+            # Test loopback callback survives /favicon.ico before real /oauth/mcp-callback
+            import http.client
+            import socket
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                free_port = s.getsockname()[1]
+
+            def fire_browser_callbacks():
+                time.sleep(0.25)
+                conn0 = http.client.HTTPConnection("127.0.0.1", free_port, timeout=3)
+                conn0.request("OPTIONS", "/oauth/mcp-callback", headers={"Access-Control-Request-Private-Network": "true"})
+                r0 = conn0.getresponse()
+                r0.read()
+                assert r0.status == 204
+                assert r0.getheader("Access-Control-Allow-Private-Network") == "true"
+                conn0.close()
+                conn_ping = http.client.HTTPConnection("127.0.0.1", free_port, timeout=3)
+                conn_ping.request("GET", "/oauth/mcp-callback")
+                rp = conn_ping.getresponse()
+                rp_body = rp.read()
+                conn_ping.close()
+                assert rp.status == 200 and b'"ok":true' in rp_body
+                conn1 = http.client.HTTPConnection("127.0.0.1", free_port, timeout=3)
+                conn1.request("GET", "/favicon.ico")
+                r1 = conn1.getresponse()
+                r1.read()
+                conn1.close()
+                conn2 = http.client.HTTPConnection("127.0.0.1", free_port, timeout=3)
+                conn2.request("GET", f"/oauth/mcp-callback?code=code_ok_9&state={prep['state']}")
+                r2 = conn2.getresponse()
+                res_cb = r2.read()
+                conn2.close()
+                assert b"MCP Connected!" in res_cb
+
+            t_cb = threading.Thread(target=fire_browser_callbacks, daemon=True)
+            t_cb.start()
+            cb_res = wait_mcp_oauth_callback(self.vault, prep, port=free_port, timeout_sec=5)
+            t_cb.join(timeout=2)
+            self.assertTrue(cb_res.get("ok"), cb_res)
+            self.assertEqual(self.vault.get_platform_secret("mcp:canva").get("token"), "tok_canva_live")
+
+        # Verify un-probed catalog MCPs are NOT falsely marked probed_ready or signed_in
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "linux-deb"))
+        from jarvis_os_gui.desktop_bridge import JarvisDesktopBridge
+        db_bridge = JarvisDesktopBridge(self.agent)
+        try:
+            mcps = {m["id"]: m for m in db_bridge._enriched_mcp_servers()}
+            # canva received a token via OAuth callback above, but was not live-probed yet
+            self.assertTrue(mcps["canva"]["has_token"])
+            self.assertTrue(mcps["canva"]["signed_in"])
+            self.assertFalse(mcps["canva"]["probed_ready"])
+            # apipod has neither token nor live probe (even though catalog lists tools_count=14)
+            self.assertFalse(mcps["apipod"]["has_token"])
+            self.assertFalse(mcps["apipod"]["probed_ready"])
+            self.assertFalse(mcps["apipod"]["signed_in"])
+            self.assertTrue(mcps["jarvis_mcp"]["probed_ready"])
+            self.assertTrue(mcps["jarvis_mcp"]["signed_in"])
+        finally:
+            db_bridge._social_stop.set()
+            db_bridge.pty_mgr.close_all()
+
+        # Test Streamable HTTP notifications/initialized & final SSE result parsing
+        methods_seen: list[str] = []
+        def mock_http_mcp(req, timeout=25):
+            raw_d = json.loads((req.data or b"{}").decode("utf-8"))
+            meth = str(raw_d.get("method"))
+            methods_seen.append(meth)
+            sess_hdr = req.headers.get("Mcp-session-id") or req.headers.get("Mcp-Session-Id") or ""
+            if meth == "initialize":
+                return _R(b'{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}', 200, {"Mcp-Session-Id": "sess-xyz"})
+            if meth == "notifications/initialized":
+                return _R(b"", 202, {"Mcp-Session-Id": "sess-xyz"})
+            if not sess_hdr:
+                raise urllib.error.HTTPError(req.full_url, 400, "Session required", {}, io.BytesIO(b"missing session"))
+            sse = (
+                'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+                'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"create_design"}]}}\n\n'
+            ).encode("utf-8")
+            return _R(sse, 200, {"Content-Type": "text/event-stream", "Mcp-Session-Id": "sess-xyz"})
+
+        with patch("urllib.request.urlopen", side_effect=mock_http_mcp):
+            tl = call_http_mcp("https://mcp.canva.test/mcp", method="tools/list", bearer_token="tok_canva_live")
+        self.assertIn("result", tl, tl)
+        self.assertEqual(methods_seen, ["tools/list", "initialize", "notifications/initialized", "tools/list"])
+        self.assertEqual(tl["result"]["tools"][0]["name"], "create_design")
+
+        # Verify live global registry search combines Official Registry + npm cleanly
+        db_bridge2 = JarvisDesktopBridge(self.agent)
+        emitted: list[tuple] = []
+        db_bridge2.emit_callback = lambda fn, *a: emitted.append((fn, a))  # type: ignore[method-assign]
+        def mock_live_reg(req, timeout=12):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "registry.modelcontextprotocol.io" in u:
+                return _R(json.dumps({"servers": [{"server": {"name": "io.test/sora", "title": "Sora Video MCP", "description": "Generate videos", "remotes": [{"url": "https://sora.example/mcp"}]}}]}).encode("utf-8"))
+            if "registry.npmjs.org" in u:
+                return _R(json.dumps({"objects": [{"package": {"name": "kling-mcp-server", "description": "Kling Video CLI MCP", "links": {"npm": "https://npmjs.com/package/kling-mcp-server"}}}]}).encode("utf-8"))
+            return _R(b"{}")
+
+        try:
+            with patch("urllib.request.urlopen", side_effect=mock_live_reg):
+                db_bridge2.search_live_mcp_registry_async("video")
+                deadline = time.time() + 3.0
+                while not emitted and time.time() < deadline:
+                    time.sleep(0.05)
+            self.assertTrue(emitted, "onLiveMcpSearch not emitted")
+            fn, args = emitted[0]
+            self.assertEqual(fn, "onLiveMcpSearch")
+            self.assertGreaterEqual(len(args[0]["items"]), 2)
+        finally:
+            db_bridge2._social_stop.set()
+            db_bridge2.pty_mgr.close_all()
 
 
 if __name__ == "__main__":

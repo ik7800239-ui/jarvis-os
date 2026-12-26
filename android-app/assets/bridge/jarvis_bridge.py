@@ -539,7 +539,7 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             assert proc.stdin is not None and proc.stdout is not None
             if method != "initialize":
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.5"}}}) + "\n")
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.2.0"}}}) + "\n")
                 proc.stdin.flush()
                 proc.stdout.readline()
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
@@ -590,6 +590,7 @@ class AgyBridgeHandler:
         self._login_tmp: str = ""
         self._login_state: dict[str, Any] = {"pending": False, "done": False, "ok": False, "error": "", "email": ""}
         self._jobs: dict[str, dict[str, Any]] = {}
+        self.jobs_dir = self.profiles_dir / "jobs"
         try:
             cf = self.profiles_dir / "status_cache.json"
             if cf.is_file():
@@ -598,6 +599,73 @@ class AgyBridgeHandler:
                     self._cache.update(d)
         except Exception:
             pass
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except Exception:
+            return False
+
+    def _persist_job(self, jid: str) -> None:
+        job = self._jobs.get(jid)
+        if not job:
+            return
+        try:
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            cond = job.get("_cond")
+            if cond is not None:
+                with cond:
+                    snap = {
+                        "id": jid,
+                        "model": job.get("model", ""),
+                        "pid": int(job.get("pid") or 0),
+                        "done": bool(job.get("done")),
+                        "stopped": bool(job.get("stopped")),
+                        "events": list(job.get("events") or [])[-180:],
+                        "result": job.get("result"),
+                        "updated_at": time.time(),
+                    }
+            else:
+                snap = {
+                    "id": jid,
+                    "model": job.get("model", ""),
+                    "pid": int(job.get("pid") or 0),
+                    "done": bool(job.get("done")),
+                    "stopped": bool(job.get("stopped")),
+                    "events": list(job.get("events") or [])[-180:],
+                    "result": job.get("result"),
+                    "updated_at": time.time(),
+                }
+            jf = self.jobs_dir / f"{jid}.json"
+            tmp = self.jobs_dir / f"{jid}.tmp"
+            tmp.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, jf)
+            # Prune old finished jobs (> 40 files)
+            all_jf = sorted(self.jobs_dir.glob("agy-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_f in all_jf[40:]:
+                try:
+                    old_f.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _load_job_disk(self, jid: str) -> dict[str, Any] | None:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", jid or "")
+        if not safe_id:
+            return None
+        jf = self.jobs_dir / f"{safe_id}.json"
+        if not jf.is_file():
+            return None
+        try:
+            d = json.loads(jf.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else None
+        except Exception:
+            return None
 
     def _candidate_token_files(self) -> list[Path]:
         cli_dir = self.token_file.parent / "antigravity-cli"
@@ -1021,7 +1089,8 @@ class AgyBridgeHandler:
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
         jid = "agy-" + uuid.uuid4().hex[:10]
-        self._jobs[jid] = {"events": [], "done": False, "stopped": False, "proc": None, "result": None, "model": mod, "_cond": threading.Condition()}
+        self._jobs[jid] = {"events": [], "done": False, "stopped": False, "pid": 0, "proc": None, "result": None, "model": mod, "_cond": threading.Condition()}
+        self._persist_job(jid)
         if len(self._jobs) > 24:
             for old_k in list(self._jobs.keys())[:-12]:
                 if self._jobs[old_k].get("done"):
@@ -1032,7 +1101,10 @@ class AgyBridgeHandler:
             def push_ev(ev: dict[str, Any]) -> None:
                 with job["_cond"]:
                     job["events"].append(ev)
+                    ev_cnt = len(job["events"])
                     job["_cond"].notify_all()
+                if ev.get("type") in ("thinking", "tool_done", "notice") or ev_cnt % 6 == 0:
+                    self._persist_job(jid)
 
             def is_stale_conv_err(txt: str) -> bool:
                 low = (txt or "").lower()
@@ -1054,6 +1126,8 @@ class AgyBridgeHandler:
             def exec_once(run_cmd: list[str]) -> dict[str, Any]:
                 proc = subprocess.Popen(run_cmd, cwd=cwd if os.path.isdir(cwd) else str(self.home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
                 job["proc"] = proc
+                job["pid"] = proc.pid
+                self._persist_job(jid)
                 agg, thoughts, steps, edited_files, cid, fres = [], [], [], [], conversation_id, {}
 
                 def rec_step(tn: str, ta: dict[str, Any], pv: str, ok_step: bool = True) -> None:
@@ -1173,7 +1247,9 @@ class AgyBridgeHandler:
                 with job["_cond"]:
                     job["done"] = True
                     job["proc"] = None
+                    job["pid"] = 0
                     job["_cond"].notify_all()
+                self._persist_job(jid)
                 _power_release(f"agy:{jid}")
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1182,7 +1258,36 @@ class AgyBridgeHandler:
     def get_job(self, jid: str, since: int = 0, wait_ms: int = 0) -> dict[str, Any]:
         job = self._jobs.get(jid)
         if not job:
-            return {"ok": False, "error": "Unknown agy job_id"}
+            disk = self._load_job_disk(jid)
+            if not disk:
+                return {"ok": False, "error": "Unknown agy job_id"}
+            evs_d = list(disk.get("events") or [])[since:]
+            done_d = bool(disk.get("done"))
+            res_d = disk.get("result")
+            if not done_d and not self._is_pid_alive(int(disk.get("pid") or 0)):
+                done_d = True
+                res_d = {"ok": False, "content": "", "error": "Bridge restarted while Antigravity job was running", "model": disk.get("model", "")}
+            out_d: dict[str, Any] = {
+                "ok": True,
+                "events": evs_d,
+                "next_since": since + len(evs_d),
+                "next_cursor": since + len(evs_d),
+                "done": done_d,
+                "result": res_d,
+            }
+            if done_d and isinstance(res_d, dict):
+                out_d.update({
+                    "job_ok": bool(res_d.get("ok")),
+                    "final_text": str(res_d.get("content") or ""),
+                    "error": str(res_d.get("error") or ""),
+                    "model": str(res_d.get("model") or ""),
+                    "tokens_in": int(res_d.get("tokens_in") or 0),
+                    "tokens_out": int(res_d.get("tokens_out") or 0),
+                    "conversation_id": str(res_d.get("conversation_id") or ""),
+                    "edited_files": list(res_d.get("edited_files") or []),
+                    "thought_text": str(res_d.get("thought_text") or ""),
+                })
+            return out_d
         cond = job.get("_cond")
         if wait_ms > 0 and cond is not None:
             deadline = time.monotonic() + min(wait_ms, 8000) / 1000.0
@@ -1576,6 +1681,46 @@ def collect_local_device_bundle_standalone() -> dict[str, Any]:
             except Exception:
                 pass
 
+    jc_set = home / "projects" / "jarvis-core" / "data" / "settings.json"
+    if jc_set.is_file():
+        try:
+            js = json.loads(jc_set.read_text(encoding="utf-8"))
+            for pid, pcfg in (js.get("providers") or {}).items():
+                if isinstance(pcfg, dict) and pcfg.get("apiKey"):
+                    _add_prov(str(pid), str(pcfg["apiKey"]))
+            vid = js.get("video") or {}
+            if isinstance(vid, dict):
+                for k_src, p_dst in (
+                    ("hfVideoToken", "huggingface"), ("wireflowKey", "wireflow"), ("kieKey", "kie"),
+                    ("wavespeedKey", "wavespeed"), ("piapiKey", "piapi"), ("eachlabsKey", "eachlabs"),
+                    ("minimaxKey", "minimax"), ("ai302Key", "302ai"), ("lumaKey", "luma"),
+                    ("pexelsKey", "pexels"), ("pixabayKey", "pixabay"), ("klipyKey", "klipy"),
+                    ("giphyKey", "giphy"), ("falKey", "fal"), ("replicateKey", "replicate"),
+                    ("pollinationsKey", "pollinations"), ("customVideoKey", "custom_video"),
+                ):
+                    v_val = str(vid.get(k_src) or "").strip()
+                    if v_val:
+                        platforms.setdefault(p_dst, v_val)
+                        if p_dst == "huggingface":
+                            _add_prov("huggingface", v_val)
+                            mcp_tokens.setdefault("huggingface", v_val)
+                        elif p_dst in ("fal", "replicate"):
+                            mcp_tokens.setdefault(p_dst, v_val)
+                for sk_src, sk_dst in (
+                    ("activeProvider", "video_provider"), ("hfVideoModel", "hf_video_model"),
+                    ("veoModel", "veo_model"), ("wireflowWorkflowId", "wireflow_workflow_id"),
+                    ("kieModel", "kie_video_model"), ("wavespeedModel", "wavespeed_video_model"),
+                    ("piapiModel", "piapi_video_model"), ("eachlabsModel", "eachlabs_video_model"),
+                    ("minimaxModel", "minimax_video_model"), ("lumaModel", "luma_video_model"),
+                    ("customVideoUrl", "custom_video_url"), ("customVideoModel", "custom_video_model"),
+                    ("falModel", "fal_video_model"), ("replicateModel", "replicate_video_model"),
+                ):
+                    sv = str(vid.get(sk_src) or "").strip()
+                    if sv:
+                        settings_out.setdefault(sk_dst, sv)
+        except Exception:
+            pass
+
     for g_mcp in (home / ".gemini" / "config" / "mcp_config.json", home / ".gemini" / "antigravity" / "mcp_config.json"):
         if g_mcp.is_file():
             try:
@@ -1643,6 +1788,7 @@ def collect_local_device_bundle_standalone() -> dict[str, Any]:
 
 def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback") -> dict[str, Any]:
     """Run RFC 7591 MCP OAuth Discovery + PKCE URL construction for Android/Termux bridge."""
+    import re
     core_dir = Path.home() / "projects" / "jarvis-os" / "core"
     if (core_dir / "jarvis_os_core" / "oauth.py").is_file():
         try:
@@ -1655,9 +1801,9 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
             pass
     www_auth = ""
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "7.9.5"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, method="POST")
-        with urllib.request.urlopen(req, timeout=6) as r:
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.1"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3"}, method="POST")
+        with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 return {"ok": True, "mode": "direct_open", "id": mcp_id}
     except urllib.error.HTTPError as he:
@@ -1668,9 +1814,14 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
     origin = f"{parsed.scheme}://{parsed.netloc}"
     path_part = parsed.path if parsed.path and parsed.path != "/" else ""
     prm: dict[str, Any] | None = None
-    for pu in (f"{origin}/.well-known/oauth-protected-resource{path_part}", f"{origin}/.well-known/oauth-protected-resource"):
+    prm_urls: list[str] = []
+    m_rm = re.search(r'resource_metadata="([^"]+)"', www_auth or "", re.I)
+    if m_rm:
+        prm_urls.append(m_rm.group(1))
+    prm_urls.extend([f"{origin}/.well-known/oauth-protected-resource{path_part}", f"{origin}/.well-known/oauth-protected-resource"])
+    for pu in prm_urls:
         try:
-            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json"}), timeout=4) as r:
+            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}), timeout=8) as r:
                 d = json.loads(r.read().decode("utf-8"))
                 if isinstance(d, dict) and d.get("authorization_servers"):
                     prm = d
@@ -1682,9 +1833,14 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
     as_orig = f"{as_p.scheme}://{as_p.netloc}"
     as_path = as_p.path if as_p.path and as_p.path != "/" else ""
     meta: dict[str, Any] | None = None
-    for cu in (f"{as_orig}/.well-known/oauth-authorization-server{as_path}", f"{auth_srv}/.well-known/oauth-authorization-server", f"{auth_srv}/.well-known/openid-configuration"):
+    for cu in (
+        f"{as_orig}/.well-known/oauth-authorization-server{as_path}",
+        f"{as_orig}/.well-known/openid-configuration{as_path}",
+        f"{auth_srv}/.well-known/oauth-authorization-server",
+        f"{auth_srv}/.well-known/openid-configuration",
+    ):
         try:
-            with urllib.request.urlopen(urllib.request.Request(cu, headers={"Accept": "application/json"}), timeout=4) as r:
+            with urllib.request.urlopen(urllib.request.Request(cu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}), timeout=8) as r:
                 d = json.loads(r.read().decode("utf-8"))
                 if isinstance(d, dict) and d.get("authorization_endpoint") and d.get("token_endpoint"):
                     meta = d
@@ -1698,10 +1854,11 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
     for payload in (
         {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none"},
         {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]},
+        {"client_name": "JarvisOS Assistant", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "client_secret_post"},
     ):
         try:
-            rr = urllib.request.Request(meta["registration_endpoint"], data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
-            with urllib.request.urlopen(rr, timeout=6) as resp:
+            rr = urllib.request.Request(meta["registration_endpoint"], data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"}, method="POST")
+            with urllib.request.urlopen(rr, timeout=8) as resp:
                 rj = json.loads(resp.read().decode("utf-8"))
                 cid = str(rj.get("client_id") or "")
                 csec = str(rj.get("client_secret") or "")
@@ -1715,9 +1872,10 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
     chal = base64.urlsafe_b64encode(hashlib.sha256(ver.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = secrets.token_hex(16)
     qp: dict[str, str] = {"response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "state": state, "code_challenge": chal, "code_challenge_method": "S256"}
-    sc = (prm or {}).get("scopes_supported") or meta.get("scopes_supported") or []
+    m_sc = re.search(r'scope="([^"]+)"', www_auth or "", re.I)
+    sc = [x for x in m_sc.group(1).split() if x] if m_sc else ((prm or {}).get("scopes_supported") or meta.get("scopes_supported") or [])
     if sc:
-        qp["scope"] = " ".join(str(x) for x in sc[:12])
+        qp["scope"] = " ".join(str(x) for x in sc[:40])
     res_u = (prm or {}).get("resource") or server_url
     if res_u:
         qp["resource"] = str(res_u)
@@ -1752,7 +1910,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "7.9.5", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.5", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -1764,6 +1922,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "name": go.get("name", ""),
                 "channel_name": go.get("channel_name", ""),
                 "client_id": go.get("client_id", ""),
+                "scope": go.get("scope", ""),
             })
             return
         if path == "/api/vault/local-sync":
@@ -1988,7 +2147,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raw_args = body.get("args", ["--version"])
             args_list = [str(a) for a in raw_args] if isinstance(raw_args, list) else str(raw_args).split()
             if cli == "install_agy":
-                res = run_shell_command("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout_sec=60)
+                res = run_shell_command("curl -fSL --connect-timeout 20 --max-time 600 https://antigravity.google/cli/install.sh | bash", timeout_sec=600)
                 self._send(200, res)
                 return
             bin_p = _find_bin(cli)
@@ -2245,6 +2404,7 @@ def main() -> None:
         bdir = Path.home() / ".jarvis-bridge"
         bdir.mkdir(parents=True, exist_ok=True)
         (bdir / "url").write_text(url, encoding="utf-8")
+        (bdir / "bridge.pid").write_text(str(os.getpid()), encoding="utf-8")
         dl = Path("/sdcard/Download/.jarvis-bridge-url")
         if dl.parent.is_dir():
             dl.write_text(url, encoding="utf-8")

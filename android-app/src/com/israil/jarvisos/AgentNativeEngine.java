@@ -24,6 +24,9 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -75,9 +78,16 @@ public class AgentNativeEngine {
     private volatile Process activeShellProc = null;
     private volatile Thread activeTurnThread = null;
     private volatile String activeAgyJobId = "";
+    private volatile String activeAgyBridgeUrl = "";
     private volatile List<JSONObject> activeTurnMedia = new ArrayList<>();
     private volatile long lastBridgeUpgradeMs = 0L;
     private volatile long lastTermuxWakeMs = 0L;
+    private final Object bridgeUpgradeLock = new Object();
+    public static final String BRIDGE_VERSION = "8.3.5";
+
+    public boolean isBusyWithAgyJob() {
+        return activeAgyJobId != null && !activeAgyJobId.isEmpty();
+    }
     private final ExecutorService fastPool = Executors.newCachedThreadPool();
     private volatile List<String> cachedLiveBridges = Collections.emptyList();
     private volatile long cachedLiveBridgesAt = 0L;
@@ -127,18 +137,24 @@ public class AgentNativeEngine {
         final Process shellProc = activeShellProc;
         final Thread turnThread = activeTurnThread;
         final String agyJob = activeAgyJobId;
+        final String agyBridge = activeAgyBridgeUrl;
         activeConn = null;
         activeShellProc = null;
         activeAgyJobId = "";
+        activeAgyBridgeUrl = "";
         if (shellProc != null) {
             try { shellProc.destroyForcibly(); } catch (Exception ignored) {}
         }
         if (agyJob != null && !agyJob.isEmpty()) {
             new Thread(() -> {
                 try {
-                    String b = getActiveBridgeBaseUrl();
-                    if (!b.isEmpty()) {
-                        bridgePostJson("/api/agy/stop", new JSONObject().put("id", agyJob), 2500);
+                    if (agyBridge != null && !agyBridge.isEmpty()) {
+                        bridgePostAt(agyBridge, "/api/agy/stop", new JSONObject().put("id", agyJob), 2500);
+                    } else {
+                        String b = getActiveBridgeBaseUrl();
+                        if (!b.isEmpty()) {
+                            bridgePostJson("/api/agy/stop", new JSONObject().put("id", agyJob), 2500);
+                        }
                     }
                 } catch (Exception ignored) {}
             }, "jarvis-stop-agy").start();
@@ -153,7 +169,7 @@ public class AgentNativeEngine {
         }
     }
 
-    private static class HttpResp {
+    static class HttpResp {
         int code;
         String body;
         int latencyMs;
@@ -247,7 +263,7 @@ public class AgentNativeEngine {
         }
     }
 
-    private HttpResp httpCall(String urlStr, String method, String bodyJson, Map<String, String> headers, int timeoutMs) throws Exception {
+    HttpResp httpCall(String urlStr, String method, String bodyJson, Map<String, String> headers, int timeoutMs) throws Exception {
         if (cancelled) throw new IllegalStateException("Stopped by user");
         long t0 = System.currentTimeMillis();
         URL url = new URL(urlStr);
@@ -707,11 +723,18 @@ public class AgentNativeEngine {
             String finalText = "";
             int totalIn = 0;
             int totalOut = 0;
+            boolean wroteSinceVerify = false;
+            boolean didVerifyNudge = false;
+            String pendingVerifyPrompt = "";
 
             for (int step = 0; step < 128 && !cancelled; step++) {
                 emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "thinking")
                         .put("step", step + 1).put("model", activeModel));
                 JSONArray history = db.getMessages(threadId);
+                if (!pendingVerifyPrompt.isEmpty()) {
+                    history.put(new JSONObject().put("role", "user").put("content", pendingVerifyPrompt));
+                    pendingVerifyPrompt = "";
+                }
                 JSONObject cp = db.getTaskCheckpoint(threadId);
                 JSONObject llmRes;
                 try {
@@ -738,8 +761,25 @@ public class AgentNativeEngine {
                 }
                 JSONArray tcs = llmRes.optJSONArray("tool_calls");
                 if (tcs == null || tcs.length() == 0) {
+                    if (wroteSinceVerify && !didVerifyNudge && !cancelled) {
+                        didVerifyNudge = true;
+                        pendingVerifyPrompt = "[SELF-VERIFY GATE] Before finalizing, run a real verification check on your modified files ("
+                                + String.join(", ", editedFiles)
+                                + ") using project_check or run_command (syntax/test/build), then report ONLY directly observed results.";
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                                .put("text", "Self-Verify Gate: checking edits before finalizing..."));
+                        continue;
+                    }
                     finalText = llmRes.optString("content", "");
                     break;
+                }
+                for (int vi = 0; vi < tcs.length(); vi++) {
+                    String vt = tcs.getJSONObject(vi).optString("name", "");
+                    if ("write_file".equals(vt) || "edit_file".equals(vt) || "multi_edit".equals(vt)) {
+                        wroteSinceVerify = true;
+                    } else if ("project_check".equals(vt) || "run_command".equals(vt) || "git_tool".equals(vt)) {
+                        wroteSinceVerify = false;
+                    }
                 }
 
                 db.addMessage(threadId, "assistant", llmRes.optString("content", ""), "", 0, tcs, null, null, null, activeProvider, activeModel, null);
@@ -930,16 +970,22 @@ public class AgentNativeEngine {
                 taskAnchor.append("Rule: Continue this exact goal seamlessly without forgetting or changing objective regardless of provider/model switch.\n");
             }
         } catch (Exception ignored) {}
+        String customRules = JarvisHotGate.loadCustomRulesText(ctx, db);
         return "You are JarvisOS (" + activeAgent + "), an autonomous coding, browser, terminal, and Android automation assistant created by Israil.\n" +
                 agentNote + "\n" +
                 "Preferred language: " + lang + ".\n" +
                 "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
-                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, create_video, social_campaign (plus 1,240+ searchable MCP servers).\n" +
+                (customRules.isEmpty() ? "" : ("\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n" + customRules + "\n")) +
+                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, create_video, social_campaign, hot_gate, spawn_subagent (plus dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents incl. OpenMontage & Monetag SDK, & 11,038+ MCP servers).\n" +
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) Full CLI & Auto-Vault Power: use run_command for full shell access; use mcp_call(server_id='search', method='search', tool_name='<topic>') to find and execute ANY of the 1,240+ MCP tools; any API keys pasted by the user are auto-vaulted cleanly. " +
+                "(4) Full CLI, Self-Extensibility & Subagents: use run_command for shell tasks; use `use_skill_plugin(op='search'|'load'|'activate', query='...')` across 13,990+ Awesome Skills, Plugins, Agents, OpenMontage & Monetag; use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 11,038+ MCPs (including `monetag` / `platform_action(platform='monetag', ...)`). " +
                 "(5) Chat Deliverables & Links: whenever generating a video (`create_video`), app/APK/file, or web URL, include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)`. Report ONLY directly observed paths, symbols, and outputs.\n" +
+                "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
+                "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
+                "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
+                "Voice personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n" +
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — use installed repo skills ONLY when relevant or requested. " +
                 "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
@@ -1108,15 +1154,22 @@ public class AgentNativeEngine {
                 "{\"name\":\"search_web\",\"description\":\"Live multi-engine web search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
                 "{\"name\":\"fetch_url\",\"description\":\"Fetch full webpage text or raw JSON from URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
                 "{\"name\":\"browser_action\",\"description\":\"Autonomous self-controlled browser: open, snapshot, click, type, submit, scroll, back, get_text, eval\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"platform_action\",\"description\":\"Call GitHub/Vercel API\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
+                "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag Publisher API v5\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"mcp_call\",\"description\":\"Search & call ANY of 1,240+ MCP servers (server_id='search' & method='search' & tool_name='query' to discover, or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
                 "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"install_git_tool\",\"description\":\"Clone/download a GitHub repository and integrate it as an on-demand Skill/Tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
-                "{\"name\":\"create_video\",\"description\":\"Render real playable HD MP4 videos in chat or batch-schedule 1..100 videos daily on Instagram/YouTube, optionally cloning a pasted YouTube/Instagram/Web link or uploaded video style. Embed returned uri via [JARVIS_MEDIA:{...}] in final reply.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
-                "{\"name\":\"social_campaign\",\"description\":\"Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily campaigns: op in setup_insta_repo, save_ig_auth, batch_schedule, list_queue, post_now, run_due_today\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}" +
+                "{\"name\":\"use_skill_plugin\",\"description\":\"Search, load full SKILL.md/plugin.json/agent playbooks, activate, or get stats across 13,990+ Skills, Official Plugins, Agents, OpenMontage & Monetag SDK\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"description\":\"search | load | activate | deactivate | stats\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"description\":\"all | skill | plugin | agent\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"create_video\",\"description\":\"Render crisp HTML5/SVG motion-graphics OR free NASA/Wikimedia/Archive documentary HD MP4 videos in chat or batch-schedule 1..100 videos daily. Use video_engine='documentary_free' for documentary/history/space/science footage, or 'html_motion' for modern SVG UI HUD/chart/vector motion; pass 'scenes' with varied recipe types (kinetic_hook_split, phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, documentary_cut, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group). Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
+                "{\"name\":\"social_campaign\",\"description\":\"Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily campaigns: op in setup_insta_repo, save_ig_auth, batch_schedule, list_queue, post_now, run_due_today\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"hot_gate\",\"description\":\"Open No-Rebuild Self-Extensibility Gate: inspect/edit live UI extensions (.js/overrides.css), seed_ui, reset_ui (safe factory), register_tool (create dynamic HTTP or Shell tools at runtime!), remove_tool, list_tools, create_mini_app / run_mini_app, edit_system_rules\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"spawn_subagent\",\"description\":\"Launch an autonomous scoped sub-agent on a focused task (research, coding check, or parallel subtasks) and return its verified summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
                 "]";
-        return new JSONArray(raw);
+        JSONArray arr = new JSONArray(raw);
+        for (JSONObject dt : JarvisHotGate.loadDynamicToolSchemas(ctx)) {
+            arr.put(dt);
+        }
+        return arr;
     }
 
     private JSONObject callProviderOnce(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools) throws Exception {
@@ -1873,15 +1926,80 @@ public class AgentNativeEngine {
                         args.optString("setup_cmd", "")
                 ).toString();
             }
+            if ("use_skill_plugin".equals(name)) {
+                String op = args.optString("op", "search").trim().toLowerCase(java.util.Locale.US);
+                if ("stats".equals(op)) {
+                    return new JSONObject().put("ok", true)
+                            .put("stats", db.getSkillsCatalogStatsJson())
+                            .put("repos", db.getFeaturedSkillReposJson())
+                            .toString();
+                }
+                if ("search".equals(op)) {
+                    return db.searchSkillsCatalogJson(
+                            args.optString("query", args.optString("item_id", "")),
+                            args.optString("kind", "all"),
+                            args.optInt("limit", 20),
+                            args.optInt("offset", 0)).toString();
+                }
+                String iid = args.optString("item_id", args.optString("query", "")).trim();
+                if ("deactivate".equals(op)) {
+                    db.deleteSkill(iid);
+                    return new JSONObject().put("ok", true).put("deactivated", iid).toString();
+                }
+                if ("activate".equals(op)) {
+                    return db.activateCatalogSkillJson(iid, args.optString("kind", "")).toString();
+                }
+                return db.loadSkillPluginDetailJson(iid, args.optString("kind", "")).toString();
+            }
             if ("create_video".equals(name)) {
                 String prompt = args.optString("prompt", "JarvisOS Creator Short");
                 String refUrl = args.optString("reference_url", "");
+                String voicePersona = args.optString("voice_persona", "");
+                String explicitEngine = args.optString("video_engine", "");
+                String customHtml = args.optString("custom_html", "");
+                String prevVideoPref = db.getSetting("video_provider", "auto_cascade").trim().toLowerCase(java.util.Locale.US);
+                String videoEngine = explicitEngine;
+                boolean hasCustomMotionInput = !customHtml.trim().isEmpty();
+                if (videoEngine.isEmpty()) {
+                    String pl = prompt.toLowerCase(java.util.Locale.US);
+                    boolean isDocu = pl.contains("documentary") || pl.contains("history") || pl.contains("space")
+                            || pl.contains("nasa") || pl.contains("science") || pl.contains("mystery")
+                            || pl.contains("इतिहास") || pl.contains("डॉक्यूमेंट्री") || pl.contains("अंतरिक्ष");
+                    boolean wantsMotionGraphic = hasCustomMotionInput || pl.contains("motion graphic")
+                            || pl.contains("infographic") || pl.contains("chart") || pl.contains("hud")
+                            || pl.contains("explainer") || pl.contains("html_motion") || pl.contains("dashboard");
+                    boolean isAiVidPrompt = pl.contains("wireflow") || pl.contains("kie") || pl.contains("wavespeed")
+                            || pl.contains("piapi") || pl.contains("eachlabs") || pl.contains("minimax") || pl.contains("hailuo")
+                            || pl.contains("302") || pl.contains("luma")
+                            || pl.contains("fal") || pl.contains("replicate") || pl.contains("veo")
+                            || pl.contains("runway") || pl.contains("higgsfield") || pl.contains("kling")
+                            || pl.contains("wan") || pl.contains("ai video") || pl.contains("real video")
+                            || pl.contains("realistic") || pl.contains("cinematic") || pl.contains("anime") || pl.contains("scene");
+                    boolean hasVideoKeys = false;
+                    for (String vp : new String[]{"plat:kie", "plat:wireflow", "plat:minimax", "plat:replicate",
+                            "plat:eachlabs", "plat:fal", "plat:piapi", "plat:wavespeed",
+                            "mcp_token:fal", "mcp_token:runway", "mcp_token:higgsfield", "mcp_token:heygen", "mcp_token:apipod"}) {
+                        if (!db.getSecret(vp).isEmpty()) { hasVideoKeys = true; break; }
+                    }
+                    if (isDocu) videoEngine = "documentary_free";
+                    else if (wantsMotionGraphic) videoEngine = "html_motion";
+                    else if (isAiVidPrompt || hasVideoKeys) {
+                        videoEngine = ("auto_cascade".equals(prevVideoPref) || prevVideoPref.isEmpty() || "html_motion".equals(prevVideoPref))
+                                ? "auto_cascade" : prevVideoPref;
+                    } else {
+                        videoEngine = prevVideoPref.isEmpty() ? "html_motion" : prevVideoPref;
+                    }
+                }
+                JarvisSocialEngine.applyVoiceAndVideoOverrides(db, voicePersona, videoEngine, prompt);
+                JSONArray scenesArr = args.optJSONArray("scenes");
+                String customScenesJson = (scenesArr != null && scenesArr.length() > 0) ? scenesArr.toString() : "";
                 int count = args.optInt("count", 1);
                 int aspect = args.optInt("aspect", 0);
                 int dur = args.optInt("duration_sec", 16);
                 boolean sched = args.optBoolean("schedule_daily", false) || count > 1;
                 String dTime = args.optString("schedule_time", db.getSetting("social_schedule_time", "19:00"));
                 String plats = args.optString("platforms", db.getSetting("social_default_platforms", "instagram,youtube"));
+                String resJson;
                 if (sched || count > 1) {
                     JSONObject bRes = JarvisSocialEngine.generateAndScheduleBatch(
                             ctx, db, this, prompt, refUrl, count, dTime, plats, aspect, dur, true, null);
@@ -1892,13 +2010,17 @@ public class AgentNativeEngine {
                             if (!vp.isEmpty() && !editedFiles.contains(vp)) editedFiles.add(vp);
                         }
                     }
-                    return bRes.toString();
+                    resJson = bRes.toString();
                 } else {
-                    JSONObject r = JarvisSocialEngine.renderSingleStyledVideo(ctx, db, this, prompt, refUrl, aspect, dur);
+                    JSONObject r = JarvisSocialEngine.renderSingleStyledVideo(ctx, db, this, prompt, refUrl, aspect, dur, customScenesJson, customHtml);
                     String vp = r.optString("video_path", "");
                     if (!vp.isEmpty() && !editedFiles.contains(vp)) editedFiles.add(vp);
-                    return r.toString();
+                    resJson = r.toString();
                 }
+                if (explicitEngine.isEmpty() && !prevVideoPref.isEmpty()) {
+                    db.setSetting("video_provider", prevVideoPref);
+                }
+                return resJson;
             }
             if ("social_campaign".equals(name)) {
                 String op = args.optString("op", "list_queue");
@@ -2068,11 +2190,12 @@ public class AgentNativeEngine {
                 return "{\"ok\":false,\"error\":\"Open main JarvisOS window for interactive WebView browser\"}";
             }
             if ("platform_action".equals(name)) {
-                String plat = args.optString("platform", "github");
+                String plat = args.optString("platform", "github").trim().toLowerCase(java.util.Locale.US);
                 String tok = db.getMcpAuthToken(plat);
                 if (tok.isEmpty()) return "{\"ok\":false,\"error\":\"No " + plat + " token or OAuth signed in yet (open Settings -> MCP Servers)\"}";
                 String ep = args.optString("endpoint", "").replaceAll("^/+", "");
-                String base = "github".equals(plat) ? "https://api.github.com/" : "https://api.vercel.com/";
+                String base = "github".equals(plat) ? "https://api.github.com/"
+                        : ("monetag".equals(plat) ? "https://api.monetag.com/v5/" : "https://api.vercel.com/");
                 Map<String, String> h = new HashMap<>();
                 h.put("Authorization", "Bearer " + tok);
                 HttpResp hr = httpCall(base + ep, args.optString("method", "GET"), null, h, 20000);
@@ -2106,9 +2229,68 @@ public class AgentNativeEngine {
                 if ("back".equals(op)) return "{\"ok\":" + svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) + "}";
                 if ("home".equals(op)) return "{\"ok\":" + svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) + "}";
             }
+            if ("hot_gate".equals(name)) {
+                return JarvisHotGate.handleHotGateTool(ctx, db, args).toString();
+            }
+            if ("spawn_subagent".equals(name)) {
+                return executeSpawnSubagent(
+                        args.optString("task", ""),
+                        args.optString("cwd", ""),
+                        args.optString("role", "Specialist Subagent")
+                );
+            }
+            String dynRes = JarvisHotGate.executeDynamicTool(ctx, this, name, args);
+            if (dynRes != null) return dynRes;
             return "{\"ok\":false,\"error\":\"Unknown tool: " + name + "\"}";
         } catch (Exception e) {
             return "{\"ok\":false,\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+
+    private String executeSpawnSubagent(String task, String reqCwd, String role) {
+        if (task == null || task.trim().isEmpty()) return "{\"ok\":false,\"error\":\"Empty subagent task\"}";
+        try {
+            final String cwd = (reqCwd != null && !reqCwd.trim().isEmpty()) ? reqCwd.trim() : resolveDefaultCwd().getAbsolutePath();
+            final String sys = "You are JarvisOS Scoped Subagent (" + role + "). Complete ONLY the requested subtask thoroughly using read/search/run_command/web tools, keep output concise and strictly factual based on observed tool outputs. Default cwd: " + cwd;
+            Future<String> fut = fastPool.submit(() -> {
+                JSONArray subHist = new JSONArray();
+                subHist.put(new JSONObject().put("role", "user").put("content", task));
+                List<String> dummyEdited = new ArrayList<>();
+                String prefProv = db.getSetting("active_provider", "auto");
+                String prefMod = db.getSetting("active_model", "auto");
+                for (int s = 0; s < 16 && !cancelled; s++) {
+                    JSONObject r = invokeWithFailover(null, subHist, sys, prefProv, prefMod, null, null);
+                    prefProv = r.optString("provider_id", prefProv);
+                    prefMod = r.optString("model_id", prefMod);
+                    JSONArray tcs = r.optJSONArray("tool_calls");
+                    if (tcs == null || tcs.length() == 0) {
+                        return new JSONObject()
+                                .put("ok", true)
+                                .put("role", role)
+                                .put("provider", prefProv)
+                                .put("model", prefMod)
+                                .put("summary", r.optString("content", ""))
+                                .toString();
+                    }
+                    subHist.put(new JSONObject().put("role", "assistant").put("content", r.optString("content", "")).put("tool_calls", tcs));
+                    JSONArray trArr = new JSONArray();
+                    for (int i = 0; i < tcs.length(); i++) {
+                        JSONObject tc = tcs.getJSONObject(i);
+                        String tn = tc.optString("name", "");
+                        JSONObject ta = tc.optJSONObject("arguments");
+                        if (ta == null) ta = new JSONObject();
+                        String out = "spawn_subagent".equals(tn)
+                                ? "{\"ok\":false,\"error\":\"Nested spawn_subagent blocked\"}"
+                                : executeTool(tn, ta, "subagent", "sub", dummyEdited);
+                        trArr.put(new JSONObject().put("id", tc.optString("id", "sub_" + i)).put("name", tn).put("output", out));
+                    }
+                    subHist.put(new JSONObject().put("role", "tool").put("tool_results", trArr));
+                }
+                return "{\"ok\":true,\"role\":" + JSONObject.quote(role) + ",\"summary\":\"Subagent finished step budget\"}";
+            });
+            return fut.get(90, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
         }
     }
 
@@ -2376,7 +2558,15 @@ public class AgentNativeEngine {
     }
 
     private String autoIngestPastedCredentials(String userText) {
-        if (userText == null || userText.length() < 16) return "";
+        if (userText == null || userText.length() < 12) return "";
+        String scanText = userText;
+        for (int pass = 0; pass < 4; pass++) {
+            String nxt = scanText.replaceAll(
+                    "\\b([A-Za-z0-9_:-]*[0-9_:-][A-Za-z0-9_:-]{4,})[ \\t]+(?!(?:gsk_|sk-|nvapi-|AIza|AQ\\.|hf_|wsk_|smk_|luma-api-|r8_|fal_|ghp_|github_pat_|vcp_))((?:[A-Za-z0-9_:-]*[0-9_-][A-Za-z0-9_:-]*|[0-9a-fA-F]{6,}))(?=\\s|$)",
+                    "$1$2");
+            if (nxt.equals(scanText)) break;
+            scanText = nxt;
+        }
         StringBuilder notes = new StringBuilder();
         String[][] rules = {
                 {"groq", "\\bgsk_[A-Za-z0-9]{20,}\\b", "provider", "Groq"},
@@ -2386,6 +2576,12 @@ public class AgentNativeEngine {
                 {"anthropic", "\\bsk-ant-[A-Za-z0-9_-]{20,}\\b", "provider", "Anthropic Claude"},
                 {"xai", "\\bxai-[A-Za-z0-9_-]{20,}\\b", "provider", "xAI Grok"},
                 {"huggingface", "\\bhf_[A-Za-z0-9]{20,}\\b", "provider_mcp", "HuggingFace"},
+                {"wavespeed", "\\bwsk_live_[A-Za-z0-9_-]{16,}\\b", "video_api", "WaveSpeed AI"},
+                {"eachlabs", "\\bsmk_[A-Za-z0-9_-]{16,}\\b", "video_api", "EachLabs Video AI"},
+                {"luma", "\\bluma-api-[A-Za-z0-9_-]{16,}\\b", "video_api", "Luma Dream Machine"},
+                {"minimax", "\\bsk-api-[A-Za-z0-9_-]{24,}\\b", "video_api", "MiniMax Hailuo Video"},
+                {"replicate", "\\br8_[A-Za-z0-9]{20,}\\b", "video_mcp", "Replicate Video AI"},
+                {"fal", "\\b(?:fal_[A-Za-z0-9_:-]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9a-fA-F]{20,})\\b", "video_mcp", "fal.ai Video AI"},
                 {"elevenlabs", "\\bsk_[A-Za-z0-9]{32,}\\b", "platform_mcp", "ElevenLabs"},
                 {"github", "\\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\\b", "oauth_mcp", "GitHub"},
                 {"vercel", "\\bvcp_[A-Za-z0-9]{20,}\\b", "platform_mcp", "Vercel"},
@@ -2394,7 +2590,7 @@ public class AgentNativeEngine {
         try {
             Set<String> seenVals = new HashSet<>();
             for (String[] r : rules) {
-                Matcher m = Pattern.compile(r[1]).matcher(userText);
+                Matcher m = Pattern.compile(r[1]).matcher(scanText);
                 while (m.find()) {
                     String val = m.group(0).trim();
                     if (!seenVals.add(val)) continue;
@@ -2406,10 +2602,13 @@ public class AgentNativeEngine {
                         if (!keys.contains(val)) keys.add(val);
                         db.setProviderKeys(pid, keys);
                     }
-                    if ("oauth_mcp".equals(kind) || "platform_mcp".equals(kind) || "provider_mcp".equals(kind) || "mcp".equals(kind)) {
+                    if ("oauth_mcp".equals(kind) || "platform_mcp".equals(kind) || "provider_mcp".equals(kind) || "mcp".equals(kind) || "video_mcp".equals(kind)) {
                         db.setSecret("mcp_token:" + pid, val);
                         db.setSecret("plat:" + pid, val);
                         db.toggleMcpServer(pid, true);
+                    } else if ("video_api".equals(kind)) {
+                        db.setSecret("plat:" + pid, val);
+                        db.setSetting(pid + "_api_key", val);
                     }
                     if ("github".equals(pid)) {
                         db.setSecret("oauth_token:github_oauth", val);
@@ -2418,6 +2617,31 @@ public class AgentNativeEngine {
                         db.setSetting("tts_provider", "auto_neural");
                     }
                     notes.append("[Auto-Vaulted: Saved ").append(label).append(" credential (").append(masked).append(") & activated immediately]\n");
+                }
+            }
+            String lowU = scanText.toLowerCase(Locale.US);
+            String[][] ctxRules = {
+                {"wireflow", "(?:wireflow)[\\s\\S]{0,60}?(sk-[0-9a-f]{32,})", "Wireflow Video"},
+                {"302ai", "(?:302\\.ai|302ai)[^A-Za-z0-9_-]{1,20}(sk-[A-Za-z0-9]{24,})", "302.AI Video"},
+                {"piapi", "(?:piapi)[^A-Za-z0-9_-]{1,20}([0-9a-f]{32,})", "PiAPI Video"},
+                {"kie", "(?:kie\\.ai|\\bkie\\b)[^A-Za-z0-9_-]{1,20}([0-9a-f]{24,})", "Kie.ai Video"},
+                {"pexels", "(?:pexels)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{28,})", "Pexels HD Video"},
+                {"pixabay", "(?:pixabay)[^A-Za-z0-9_-]{1,16}([0-9]{5,}-[a-f0-9]{16,})", "Pixabay Video"},
+                {"klipy", "(?:klipy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9_-]{18,})", "Klipy GIF"},
+                {"giphy", "(?:giphy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{24,})", "Giphy Sticker"},
+                {"pollinations", "(?:pollinations)[^A-Za-z0-9_-]{1,16}((?:pk|sk)_[A-Za-z0-9]{16,}|[A-Za-z0-9_-]{24,})", "Pollinations Video"},
+                {"monetag", "(?:monetag)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9._-]{24,})", "Monetag Publisher API"}
+            };
+            for (String[] cr : ctxRules) {
+                if (!lowU.contains(cr[0]) && !("302ai".equals(cr[0]) && lowU.contains("302.ai"))) continue;
+                Matcher m = Pattern.compile(cr[1], Pattern.CASE_INSENSITIVE).matcher(scanText);
+                while (m.find()) {
+                    String val = m.group(1).trim();
+                    if (!seenVals.add(val)) continue;
+                    String masked = val.substring(0, Math.min(5, val.length())) + "***" + val.substring(Math.max(0, val.length() - 4));
+                    db.setSecret("plat:" + cr[0], val);
+                    db.setSetting(cr[0] + "_api_key", val);
+                    notes.append("[Auto-Vaulted: Saved ").append(cr[2]).append(" key (").append(masked).append(") & activated immediately]\n");
                 }
             }
         } catch (Exception ignored) {}
@@ -2754,10 +2978,9 @@ public class AgentNativeEngine {
         for (String b : live) {
             try {
                 JSONObject h = bridgeGetAt(b, "/api/health", 450);
-                if ("jarvis-termux-bridge".equals(h.optString("app")) && !"7.9.5".equals(h.optString("bridge_version"))) {
-                    if (ensureOldTermuxBridgeUpgraded(b)) {
-                        try { Thread.sleep(900); } catch (Exception ignored) {}
-                    }
+                if (!isBusyWithAgyJob() && "jarvis-termux-bridge".equals(h.optString("app"))
+                        && !BRIDGE_VERSION.equals(h.optString("bridge_version"))) {
+                    ensureOldTermuxBridgeUpgraded(b);
                 }
                 JSONObject st = bridgeGetAt(b, "/api/agy/status", 900);
                 String err = st.optString("error", "");
@@ -2788,10 +3011,18 @@ public class AgentNativeEngine {
             if (dl == null || (!dl.exists() && !dl.mkdirs())) return;
             String src = readAssetUtf8("bridge/jarvis_bridge.py");
             if (src.isEmpty()) return;
+            byte[] srcBytes = src.getBytes(StandardCharsets.UTF_8);
             File out = new File(dl, ".jarvis-bridge-latest.py");
-            if (out.isFile() && out.length() == src.getBytes(StandardCharsets.UTF_8).length) return;
+            if (out.isFile() && out.length() == srcBytes.length) {
+                try (FileInputStream fis = new FileInputStream(out)) {
+                    byte[] cur = new byte[(int) out.length()];
+                    int off = 0, r;
+                    while (off < cur.length && (r = fis.read(cur, off, cur.length - off)) > 0) off += r;
+                    if (off == cur.length && Arrays.equals(cur, srcBytes)) return;
+                } catch (Exception ignored) {}
+            }
             try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(src.getBytes(StandardCharsets.UTF_8));
+                fos.write(srcBytes);
             }
         } catch (Exception ignored) {}
     }
@@ -2809,32 +3040,69 @@ public class AgentNativeEngine {
     }
 
     public boolean ensureOldTermuxBridgeUpgraded(String bridgeUrl) {
-        long now = System.currentTimeMillis();
-        if (now - lastBridgeUpgradeMs < 35_000L) return false;
-        lastBridgeUpgradeMs = now;
-        invalidateBridgeCaches();
-        try {
-            String bridgeSrc = readAssetUtf8("bridge/jarvis_bridge.py");
-            if (bridgeSrc.isEmpty()) return false;
-            int port = 18765;
+        if (bridgeUrl == null || bridgeUrl.trim().isEmpty() || isBusyWithAgyJob()) return false;
+        synchronized (bridgeUpgradeLock) {
+            if (isBusyWithAgyJob()) return false;
             try {
-                int p = new URL(bridgeUrl).getPort();
-                if (p > 0) port = p;
+                JSONObject hNow = bridgeGetAt(bridgeUrl, "/api/health", 600);
+                if ("jarvis-termux-bridge".equals(hNow.optString("app"))
+                        && BRIDGE_VERSION.equals(hNow.optString("bridge_version"))) {
+                    return false;
+                }
             } catch (Exception ignored) {}
-            JSONObject wr = bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
-                    .put("tool", "write_file")
-                    .put("args", new JSONObject().put("path", "~/.jarvis-bridge/bridge.py").put("content", bridgeSrc)), 6000);
-            if (!wr.optBoolean("ok", false)) return false;
-            String restartCmd = "mkdir -p ~/.jarvis-bridge ~/.termux/boot && "
-                    + "chmod +x ~/.jarvis-bridge/bridge.py && "
-                    + "(pkill -f '.jarvis-bridge/bridge.py' 2>/dev/null || true); sleep 0.3; "
-                    + "setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port " + port + " </dev/null >~/.jarvis-bridge/bridge.log 2>&1 &";
-            bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
-                    .put("tool", "run_command")
-                    .put("args", new JSONObject().put("command", restartCmd).put("timeout_sec", 6)), 3500);
-            return true;
-        } catch (Exception ignored) {
-            return false;
+            long now = System.currentTimeMillis();
+            if (now - lastBridgeUpgradeMs < 15_000L) return false;
+            lastBridgeUpgradeMs = now;
+            stageBridgeAssetToDownloads();
+            invalidateBridgeCaches();
+            try {
+                String bridgeSrc = readAssetUtf8("bridge/jarvis_bridge.py");
+                if (bridgeSrc.isEmpty()) return false;
+                int port = 18765;
+                try {
+                    int p = new URL(bridgeUrl).getPort();
+                    if (p > 0) port = p;
+                } catch (Exception ignored) {}
+                JSONObject wr = bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
+                        .put("tool", "write_file")
+                        .put("args", new JSONObject().put("path", "~/.jarvis-bridge/bridge.py").put("content", bridgeSrc)), 6000);
+                if (!wr.optBoolean("ok", false)) return false;
+                // Bracket regex [j]arvis-bridge prevents pkill -f from matching or killing the restart helper script itself.
+                String upgScript = "#!/bin/bash\n"
+                        + "sleep 0.25\n"
+                        + "OLD_PID=$(cat \"$HOME/.jarvis-bridge/bridge.pid\" 2>/dev/null || true)\n"
+                        + "if [ -n \"$OLD_PID\" ] && [ \"$OLD_PID\" != \"$$\" ]; then kill \"$OLD_PID\" 2>/dev/null || true; fi\n"
+                        + "pkill -f '[j]arvis-bridge/bridge\\.py' 2>/dev/null || true\n"
+                        + "pkill -f '[j]arvis_bridge\\.py' 2>/dev/null || true\n"
+                        + "sleep 0.35\n"
+                        + "mkdir -p \"$HOME/.jarvis-bridge\" \"$HOME/.termux/boot\"\n"
+                        + "[ -s /sdcard/Download/.jarvis-bridge-latest.py ] && cp -f /sdcard/Download/.jarvis-bridge-latest.py \"$HOME/.jarvis-bridge/bridge.py\" 2>/dev/null || true\n"
+                        + "chmod +x \"$HOME/.jarvis-bridge/bridge.py\" 2>/dev/null || true\n"
+                        + "setsid nohup python3 -u \"$HOME/.jarvis-bridge/bridge.py\" --port " + port + " </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &\n";
+                bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
+                        .put("tool", "write_file")
+                        .put("args", new JSONObject().put("path", "~/.jarvis-bridge/upgrade_restart.sh").put("content", upgScript)), 5000);
+                bridgePostAt(bridgeUrl, "/api/tools/run", new JSONObject()
+                        .put("tool", "run_command")
+                        .put("args", new JSONObject()
+                                .put("command", "chmod +x ~/.jarvis-bridge/upgrade_restart.sh && setsid nohup bash ~/.jarvis-bridge/upgrade_restart.sh </dev/null >/dev/null 2>&1 &")
+                                .put("background", true)
+                                .put("timeout_sec", 6)), 3500);
+                for (int w = 0; w < 8; w++) {
+                    try { Thread.sleep(350); } catch (Exception ignored) {}
+                    try {
+                        JSONObject hAfter = bridgeGetAt(bridgeUrl, "/api/health", 600);
+                        if (BRIDGE_VERSION.equals(hAfter.optString("bridge_version"))) {
+                            invalidateBridgeCaches();
+                            return true;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                invalidateBridgeCaches();
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
         }
     }
 
@@ -2879,7 +3147,9 @@ public class AgentNativeEngine {
             if (f.isFile() && f.canExecute()) return f.getAbsolutePath();
         }
         String nld = getNativeLibDir().getAbsolutePath();
+        String appLocalBin = JarvisHotGate.nativeLocalBinDir(ctx).getAbsolutePath();
         String[] dirs = {
+                appLocalBin,
                 nld,
                 "/data/data/com.termux/files/usr/bin",
                 "/data/user/0/ai.antigem/files/usr/bin",
@@ -2898,7 +3168,9 @@ public class AgentNativeEngine {
 
     private String buildSmartPath(Map<String, String> env) {
         String nld = getNativeLibDir().getAbsolutePath();
+        String appLocalBin = JarvisHotGate.nativeLocalBinDir(ctx).getAbsolutePath();
         List<String> segs = Arrays.asList(
+                appLocalBin,
                 nld,
                 "/data/data/com.termux/files/usr/bin",
                 "/data/user/0/ai.antigem/files/usr/bin",
@@ -2964,7 +3236,7 @@ public class AgentNativeEngine {
                             if (caps.optString("bridge_env", "").isEmpty() || "termux".equals(envStr)) {
                                 caps.put("bridge_env", envStr);
                             }
-                            if ("jarvis-termux-bridge".equals(hj.optString("app")) && !"7.9.5".equals(bVer)) {
+                            if (!isBusyWithAgyJob() && "jarvis-termux-bridge".equals(hj.optString("app")) && !BRIDGE_VERSION.equals(bVer)) {
                                 final String upgradeTarget = activeB;
                                 new Thread(() -> ensureOldTermuxBridgeUpgraded(upgradeTarget), "jarvis-auto-bridge-upg").start();
                             }
@@ -3014,7 +3286,7 @@ public class AgentNativeEngine {
         }
     }
 
-    private String executeShellCommand(String cmd, String reqCwd, int timeoutSec, boolean background, String runnerOverride) throws Exception {
+    String executeShellCommand(String cmd, String reqCwd, int timeoutSec, boolean background, String runnerOverride) throws Exception {
         String permMode = db.getSetting("command_permission_mode", "auto_run");
         if ("restricted".equals(permMode)) {
             return new JSONObject().put("ok", false).put("command", cmd).put("exit_code", 126)
@@ -3264,43 +3536,66 @@ public class AgentNativeEngine {
             JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
             Map<String, String> hdrs = new HashMap<>();
             hdrs.put("Accept", "application/json, text/event-stream");
+            hdrs.put("User-Agent", "JarvisOS/8.3");
             if (!tok.isEmpty()) hdrs.put("Authorization", "Bearer " + tok);
             HttpResp hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
-            if ((hr.code == 400 || hr.code == 404) && !"initialize".equals(method)) {
+            if ((hr.code == 400 || hr.code == 404 || hr.code == 405 || hr.code == 406) && !"initialize".equals(method)) {
                 try {
                     JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", "initialize")
                             .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                     .put("capabilities", new JSONObject())
-                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.5")));
+                                    .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", BRIDGE_VERSION)));
                     HttpResp ir = httpCall(ep, "POST", initRpc.toString(), hdrs, 12000);
                     if (!ir.mcpSessionId.isEmpty()) {
                         hdrs.put("Mcp-Session-Id", ir.mcpSessionId);
-                        hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
                     }
+                    try {
+                        httpCall(ep, "POST", new JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized").toString(), hdrs, 6000);
+                    } catch (Exception ignored) {}
+                    hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
                 } catch (Exception ignored) {}
             }
-            String bodyStr = hr.body == null ? "" : hr.body.trim();
-            if (bodyStr.startsWith("data:") || bodyStr.contains("\ndata:")) {
-                for (String ln : bodyStr.split("\n")) {
-                    if (ln.startsWith("data:")) {
-                        String chunk = ln.substring(5).trim();
-                        if (!chunk.isEmpty() && !"[DONE]".equals(chunk)) {
-                            bodyStr = chunk;
-                            break;
-                        }
-                    }
+            String bodyStr = extractMcpJsonRpcPayload(hr.body);
+            JSONObject parsed = bodyStr.startsWith("{") ? new JSONObject(bodyStr) : new JSONObject().put("raw", bodyStr);
+            boolean rpcErr = parsed.has("error") && !parsed.isNull("error");
+            boolean finalOk = hr.code < 400 && !rpcErr;
+            int tCnt = 0;
+            if ("tools/list".equals(method)) {
+                if (finalOk && parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
+                    tCnt = parsed.getJSONObject("result").getJSONArray("tools").length();
+                    if (tCnt > 0) db.updateMcpToolsCount(sid, tCnt);
+                }
+                if (finalOk) {
+                    db.setSetting("mcp_probed:" + sid, String.valueOf(tCnt > 0 ? tCnt : Math.max(0, srv.optInt("tools_count", 0))));
+                } else {
+                    db.setSetting("mcp_probed:" + sid, "");
                 }
             }
-            JSONObject parsed = bodyStr.startsWith("{") ? new JSONObject(bodyStr) : new JSONObject().put("raw", bodyStr);
-            if ("tools/list".equals(method) && parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
-                db.updateMcpToolsCount(sid, parsed.getJSONObject("result").getJSONArray("tools").length());
-            }
-            parsed.put("ok", hr.code < 400).put("status", hr.code).put("signed_in", !tok.isEmpty());
+            parsed.put("ok", finalOk).put("status", hr.code).put("tools_count", tCnt).put("signed_in", !tok.isEmpty());
             return parsed;
         } catch (Exception e) {
             try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return new JSONObject(); }
         }
+    }
+
+    private static String extractMcpJsonRpcPayload(String rawBody) {
+        String s = rawBody == null ? "" : rawBody.trim();
+        if (s.startsWith("data:") || s.contains("\ndata:")) {
+            String candidate = "";
+            for (String ln : s.split("\n")) {
+                String t = ln.trim();
+                if (t.startsWith("data:")) {
+                    String chunk = t.substring(5).trim();
+                    if (!chunk.isEmpty() && !"[DONE]".equals(chunk)) {
+                        candidate = chunk;
+                        if (chunk.contains("\"result\"") || chunk.contains("\"error\"")) return chunk;
+                    }
+                }
+            }
+            if (!candidate.isEmpty()) return candidate;
+        }
+        return s;
     }
 
     /**
@@ -3314,10 +3609,25 @@ public class AgentNativeEngine {
             String authType = srv.optString("auth_type", "none");
             String tr = srv.optString("transport", "http");
             String ep = srv.optString("command_or_url", "");
-            if ("builtin".equals(tr) || "none".equals(authType)) {
-                JSONObject pr = callMcpServer(sid, "tools/list", "", new JSONObject());
-                return out.put("ok", pr.optBoolean("ok", true)).put("mode", "direct_open").put("id", sid)
+            if ("builtin".equals(tr)) {
+                return out.put("ok", true).put("mode", "direct_open").put("id", sid)
                         .put("message", srv.optString("name", sid) + " ready!");
+            }
+            if ("none".equals(authType)) {
+                JSONObject pr = callMcpServer(sid, "tools/list", "", new JSONObject());
+                int stCode = pr.optInt("status", 200);
+                if (pr.optBoolean("ok", false)) {
+                    int cnt = 0;
+                    try { cnt = pr.getJSONObject("result").getJSONArray("tools").length(); } catch (Exception ignored) {}
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("tools_count", cnt)
+                            .put("message", srv.optString("name", sid) + " ready" + (cnt > 0 ? (" (" + cnt + " tools)") : "!"));
+                }
+                if (!ep.startsWith("http") || (stCode != 401 && stCode != 403)) {
+                    return out.put("ok", false).put("mode", "direct_open").put("id", sid)
+                            .put("error", pr.optString("error", "HTTP " + stCode));
+                }
+                // Catalog mislabeled an OAuth/Token server as auth_type='none'; fall through to OAuth 2.1 discovery
+                authType = "mcp_oauth";
             }
             if ("google_oauth".equals(authType) || "google_drive".equals(sid) || "google_search_console".equals(sid) || "stitch".equals(sid)) {
                 return out.put("ok", true).put("mode", "google_oauth").put("id", sid);
@@ -3332,39 +3642,58 @@ public class AgentNativeEngine {
                         .put("auth_url", "https://github.com/settings/tokens/new?scopes=repo,read:user&description=JarvisOS")
                         .put("message", "Generate GitHub PAT or sync from device Vault.");
             }
-            String redir = "http://127.0.0.1:48123/oauth/mcp-callback";
+            int lbPort = pickAvailableLoopbackPort(48123);
+            String redir = "http://127.0.0.1:" + lbPort + "/oauth/mcp-callback";
             String bUrl = getActiveBridgeBaseUrl();
             if (!bUrl.isEmpty() && ep.startsWith("http")) {
                 try {
                     JSONObject bp = bridgePostAt(bUrl, "/api/mcp/oauth/prepare",
-                            new JSONObject().put("id", sid).put("server_url", ep).put("redirect_uri", redir), 12000);
-                    if (bp != null && bp.has("mode")) return bp;
+                            new JSONObject().put("id", sid).put("server_url", ep).put("redirect_uri", redir), 14000);
+                    if (bp != null && bp.has("mode")) {
+                        if ("browser_oauth".equals(bp.optString("mode"))) db.setSetting("pending_mcp_oauth_json", bp.toString());
+                        return bp;
+                    }
                 } catch (Exception ignored) {}
             }
             if (!ep.startsWith("http")) {
-                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "Stdio MCP runs via Termux Bridge.");
+                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "Stdio MCP runs via Termux Bridge (paste env token if needed).");
             }
             String wwwAuth = "";
             try {
                 JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
                         .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
                                 .put("capabilities", new JSONObject())
-                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", "7.9.5")));
-                HttpResp ir = httpCall(ep, "POST", initRpc.toString(), null, 6000);
+                                .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", BRIDGE_VERSION)));
+                Map<String, String> ph = new HashMap<>();
+                ph.put("Accept", "application/json, text/event-stream");
+                ph.put("User-Agent", "JarvisOS/8.3");
+                HttpResp ir = httpCall(ep, "POST", initRpc.toString(), ph, 10000);
                 if (ir.code >= 200 && ir.code < 300) {
                     db.toggleMcpServer(sid, true);
-                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("message", "Connected directly!");
+                    JSONObject tl = callMcpServer(sid, "tools/list", "", new JSONObject());
+                    int cnt = 0;
+                    try { cnt = tl.getJSONObject("result").getJSONArray("tools").length(); } catch (Exception ignored) {}
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("tools_count", cnt)
+                            .put("message", "Connected directly" + (cnt > 0 ? (" (" + cnt + " tools)!") : "!"));
                 }
-                wwwAuth = ir.wwwAuthenticate;
+                wwwAuth = ir.wwwAuthenticate == null ? "" : ir.wwwAuthenticate;
             } catch (Exception ignored) {}
 
             URL u = new URL(ep);
             String origin = u.getProtocol() + "://" + u.getAuthority();
             String pathPart = (u.getPath() != null && !"/".equals(u.getPath())) ? u.getPath() : "";
+            List<String> prmUrls = new ArrayList<>();
+            java.util.regex.Matcher rmMat = java.util.regex.Pattern.compile("resource_metadata=\"([^\"]+)\"", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(wwwAuth);
+            if (rmMat.find()) prmUrls.add(rmMat.group(1));
+            prmUrls.add(origin + "/.well-known/oauth-protected-resource" + pathPart);
+            prmUrls.add(origin + "/.well-known/oauth-protected-resource");
+
             JSONObject prm = null;
-            for (String pu : new String[]{origin + "/.well-known/oauth-protected-resource" + pathPart, origin + "/.well-known/oauth-protected-resource"}) {
+            for (String pu : prmUrls) {
                 try {
-                    HttpResp hr = httpCall(pu, "GET", null, null, 4500);
+                    Map<String, String> gh = new HashMap<>();
+                    gh.put("User-Agent", "JarvisOS/8.3");
+                    HttpResp hr = httpCall(pu, "GET", null, gh, 9000);
                     if (hr.code == 200 && hr.body != null && hr.body.trim().startsWith("{")) {
                         JSONObject d = new JSONObject(hr.body);
                         if (d.optJSONArray("authorization_servers") != null) { prm = d; break; }
@@ -3380,10 +3709,13 @@ public class AgentNativeEngine {
             JSONObject meta = null;
             for (String cu : new String[]{
                     asOrig + "/.well-known/oauth-authorization-server" + asPath,
+                    asOrig + "/.well-known/openid-configuration" + asPath,
                     authSrv + "/.well-known/oauth-authorization-server",
                     authSrv + "/.well-known/openid-configuration"}) {
                 try {
-                    HttpResp hr = httpCall(cu, "GET", null, null, 4500);
+                    Map<String, String> gh = new HashMap<>();
+                    gh.put("User-Agent", "JarvisOS/8.3");
+                    HttpResp hr = httpCall(cu, "GET", null, gh, 9000);
                     if (hr.code == 200 && hr.body != null && hr.body.trim().startsWith("{")) {
                         JSONObject d = new JSONObject(hr.body);
                         if (!d.optString("authorization_endpoint", "").isEmpty() && !d.optString("token_endpoint", "").isEmpty()) {
@@ -3397,18 +3729,39 @@ public class AgentNativeEngine {
             if (meta == null || regEp.isEmpty()) {
                 return out.put("ok", true).put("mode", "token_required").put("id", sid)
                         .put("auth_url", meta != null ? meta.optString("authorization_endpoint", "") : srv.optString("oauth_url", ""))
-                        .put("message", "Paste Personal Access / Bearer Token for " + srv.optString("name", sid));
+                        .put("message", "No dynamic OAuth registration — paste API / Bearer Token below.");
             }
+            // Extract scopes cleanly from WWW-Authenticate -> PRM -> AS metadata
+            List<String> scopesList = new ArrayList<>();
+            java.util.regex.Matcher scMat = java.util.regex.Pattern.compile("scope=\"([^\"]+)\"", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(wwwAuth);
+            if (scMat.find()) {
+                for (String sTok : scMat.group(1).trim().split("\\s+")) if (!sTok.isEmpty()) scopesList.add(sTok);
+            } else {
+                JSONArray sArr = (prm != null && prm.optJSONArray("scopes_supported") != null)
+                        ? prm.optJSONArray("scopes_supported")
+                        : meta.optJSONArray("scopes_supported");
+                if (sArr != null) {
+                    for (int si = 0; si < Math.min(40, sArr.length()); si++) {
+                        String sv = sArr.optString(si, "").trim();
+                        if (!sv.isEmpty()) scopesList.add(sv);
+                    }
+                }
+            }
+            String scopeStr = String.join(" ", scopesList);
+
             JSONObject regResp = null;
-            for (String authMethod : new String[]{"none", ""}) {
+            for (String authMethod : new String[]{"none", "client_secret_post", ""}) {
                 try {
                     JSONObject body = new JSONObject()
                             .put("client_name", "JarvisOS Assistant")
                             .put("redirect_uris", new JSONArray().put(redir))
                             .put("grant_types", new JSONArray().put("authorization_code").put("refresh_token"))
                             .put("response_types", new JSONArray().put("code"));
+                    if (!scopeStr.isEmpty()) body.put("scope", scopeStr);
                     if (!authMethod.isEmpty()) body.put("token_endpoint_auth_method", authMethod);
-                    HttpResp rr = httpCall(regEp, "POST", body.toString(), null, 6000);
+                    Map<String, String> rh = new HashMap<>();
+                    rh.put("User-Agent", "JarvisOS/8.3");
+                    HttpResp rr = httpCall(regEp, "POST", body.toString(), rh, 10000);
                     if (rr.code >= 200 && rr.code < 300 && rr.body != null) {
                         regResp = new JSONObject(rr.body);
                         if (!regResp.optString("client_id", "").isEmpty()) break;
@@ -3428,17 +3781,63 @@ public class AgentNativeEngine {
             String state = UUID.randomUUID().toString().replace("-", "");
             String authEp = meta.optString("authorization_endpoint", "");
             String resUrl = prm != null && !prm.optString("resource", "").isEmpty() ? prm.optString("resource") : ep;
-            String authUrl = authEp + (authEp.contains("?") ? "&" : "?")
-                    + "response_type=code&client_id=" + URLEncoder.encode(cid, "UTF-8")
-                    + "&redirect_uri=" + URLEncoder.encode(redir, "UTF-8")
-                    + "&state=" + URLEncoder.encode(state, "UTF-8")
-                    + "&code_challenge=" + challenge + "&code_challenge_method=S256"
-                    + "&resource=" + URLEncoder.encode(resUrl, "UTF-8");
-            return out.put("ok", true).put("mode", "browser_oauth").put("id", sid)
+            StringBuilder authSb = new StringBuilder(authEp).append(authEp.contains("?") ? "&" : "?")
+                    .append("response_type=code&client_id=").append(URLEncoder.encode(cid, "UTF-8"))
+                    .append("&redirect_uri=").append(URLEncoder.encode(redir, "UTF-8"))
+                    .append("&state=").append(URLEncoder.encode(state, "UTF-8"))
+                    .append("&code_challenge=").append(challenge).append("&code_challenge_method=S256")
+                    .append("&resource=").append(URLEncoder.encode(resUrl, "UTF-8"));
+            if (!scopeStr.isEmpty()) {
+                authSb.append("&scope=").append(URLEncoder.encode(scopeStr, "UTF-8"));
+            }
+            String authUrl = authSb.toString();
+            out.put("ok", true).put("mode", "browser_oauth").put("id", sid)
                     .put("auth_url", authUrl).put("state", state).put("code_verifier", verifier)
                     .put("client_id", cid).put("client_secret", csec)
                     .put("token_endpoint", meta.optString("token_endpoint", ""))
-                    .put("redirect_uri", redir).put("resource", resUrl);
+                    .put("redirect_uri", redir).put("resource", resUrl).put("scope", scopeStr);
+            db.setSetting("pending_mcp_oauth_json", out.toString());
+            return out;
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    private static int pickAvailableLoopbackPort(int preferred) {
+        try (ServerSocket s = new ServerSocket()) {
+            s.setReuseAddress(true);
+            s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), preferred), 8);
+            return preferred;
+        } catch (Exception ignored) {}
+        try (ServerSocket s = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            return s.getLocalPort();
+        } catch (Exception ignored) {}
+        return preferred;
+    }
+
+    public JSONObject completeMcpManualInput(String sid, String rawInput) {
+        JSONObject out = new JSONObject();
+        try {
+            String trimmed = rawInput == null ? "" : rawInput.trim();
+            if (trimmed.contains("code=")) {
+                Uri u = Uri.parse(trimmed.startsWith("http") ? trimmed : ("https://local.cb/?" + trimmed.replaceFirst("^\\?", "")));
+                String code = u.getQueryParameter("code");
+                if (code != null && !code.isEmpty()) {
+                    String rawPend = db.getSetting("pending_mcp_oauth_json", "").trim();
+                    if (rawPend.startsWith("{")) {
+                        JSONObject pend = new JSONObject(rawPend);
+                        if (pend.optString("id", "").isEmpty() || pend.optString("id", "").equals(sid)) {
+                            db.setSetting("pending_mcp_oauth_json", "");
+                            return exchangeMcpOAuthCode(pend, code);
+                        }
+                    }
+                    return out.put("ok", false).put("error", "No matching pending OAuth session for " + sid + " — tap Sign In (Chrome) first.");
+                }
+            }
+            db.setSecret("mcp_token:" + sid, trimmed);
+            if (trimmed.isEmpty()) db.setSetting("mcp_probed:" + sid, "");
+            return callMcpServer(sid, "tools/list", "", new JSONObject());
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }
@@ -3465,9 +3864,10 @@ public class AgentNativeEngine {
             tc.setRequestMethod("POST");
             tc.setDoOutput(true);
             tc.setConnectTimeout(15000);
-            tc.setReadTimeout(15000);
+            tc.setReadTimeout(20000);
             tc.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
             tc.setRequestProperty("Accept", "application/json");
+            tc.setRequestProperty("User-Agent", "JarvisOS/8.3");
             tc.getOutputStream().write(form.toString().getBytes(StandardCharsets.UTF_8));
             int rc = tc.getResponseCode();
             InputStream is = rc >= 400 ? tc.getErrorStream() : tc.getInputStream();
@@ -3483,11 +3883,21 @@ public class AgentNativeEngine {
                 db.setSecret("mcp_token:" + sid, acc);
                 if (!tj.optString("refresh_token", "").isEmpty()) db.setSecret("mcp_refresh:" + sid, tj.optString("refresh_token"));
                 db.toggleMcpServer(sid, true);
-                return callMcpServer(sid, "tools/list", "", new JSONObject());
+                JSONObject probe = callMcpServer(sid, "tools/list", "", new JSONObject());
+                int tCnt = 0;
+                try { tCnt = probe.getJSONObject("result").getJSONArray("tools").length(); } catch (Exception ignored) {}
+                boolean probeOk = probe.optBoolean("ok", false);
+                return out.put("ok", true).put("signed_in", true).put("token_saved", true).put("id", sid)
+                        .put("status", probe.optInt("status", 200))
+                        .put("tools_count", tCnt)
+                        .put("probe_ok", probeOk)
+                        .put("message", probeOk
+                                ? ("Connected & Verified (" + (tCnt > 0 ? (tCnt + " tools") : "Live") + ")!")
+                                : "Signed in & token saved cleanly!");
             }
-            return out.put("ok", false).put("error", tj.optString("error_description", tj.optString("error", "HTTP " + rc)));
+            return out.put("ok", false).put("signed_in", false).put("error", tj.optString("error_description", tj.optString("error", "HTTP " + rc)));
         } catch (Exception e) {
-            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            try { return out.put("ok", false).put("signed_in", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }
         }
     }
@@ -3519,14 +3929,16 @@ public class AgentNativeEngine {
                 String email = b.getString("email", "");
                 String name = b.getString("name", "");
                 String channel = b.getString("channel_name", "");
+                String sc = b.getString("scope", "");
                 if (conn && (!acc.isEmpty() || !ref.isEmpty())) {
                     if (!acc.isEmpty()) {
                         db.setSecret("oauth_token:google_oauth", acc);
-                        db.setSecret("mcp_token:google_drive", acc);
-                        db.setSecret("mcp_token:google_search_console", acc);
-                        db.setSecret("mcp_token:google_analytics", acc);
                         db.setSecret("mcp_token:stitch", acc);
+                        if (sc.isEmpty() || sc.contains("drive")) db.setSecret("mcp_token:google_drive", acc);
+                        if (sc.isEmpty() || sc.contains("webmasters")) db.setSecret("mcp_token:google_search_console", acc);
+                        if (sc.isEmpty() || sc.contains("analytics")) db.setSecret("mcp_token:google_analytics", acc);
                     }
+                    if (!sc.isEmpty()) db.setSecret("oauth_scopes:google_oauth", sc);
                     if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
                     if (!cid.isEmpty()) db.setSecret("oauth_client:google_oauth", cid);
                     db.ensureCatalogProviderInDb("google_oauth");
@@ -3670,11 +4082,13 @@ public class AgentNativeEngine {
                                 JSONObject go = otoks.optJSONObject("google_oauth");
                                 if (go != null && !go.optString("access_token", "").isEmpty()) {
                                     String accTok = go.optString("access_token");
+                                    String sc = go.optString("scope", "");
                                     db.setSecret("oauth_token:google_oauth", accTok);
-                                    db.setSecret("mcp_token:google_drive", accTok);
-                                    db.setSecret("mcp_token:google_search_console", accTok);
-                                    db.setSecret("mcp_token:google_analytics", accTok);
+                                    if (!sc.isEmpty()) db.setSecret("oauth_scopes:google_oauth", sc);
                                     db.setSecret("mcp_token:stitch", accTok);
+                                    if (sc.isEmpty() || sc.contains("drive")) db.setSecret("mcp_token:google_drive", accTok);
+                                    if (sc.isEmpty() || sc.contains("webmasters")) db.setSecret("mcp_token:google_search_console", accTok);
+                                    if (sc.isEmpty() || sc.contains("analytics")) db.setSecret("mcp_token:google_analytics", accTok);
                                     if (!go.optString("refresh_token", "").isEmpty()) db.setSecret("oauth_refresh:google_oauth", go.optString("refresh_token"));
                                     if (!go.optString("client_id", "").isEmpty()) db.setSecret("oauth_client:google_oauth", go.optString("client_id"));
                                     db.ensureCatalogProviderInDb("google_oauth");
@@ -3748,8 +4162,8 @@ public class AgentNativeEngine {
 
             if (!getActiveBridgeBaseUrl().isEmpty()) {
                 String toolsParent = "~/.jarvis-tools";
-                String cloneCmd = "mkdir -p " + toolsParent + " && if [ -d " + toolsParent + "/" + repoName + "/.git ]; then git -C "
-                        + toolsParent + "/" + repoName + " pull --ff-only; else git clone --depth 1 "
+                String cloneCmd = "mkdir -p " + toolsParent + " && if [ -d ~/projects/" + repoName + "/.git ] && [ ! -e " + toolsParent + "/" + repoName + " ]; then ln -sfn ~/projects/" + repoName + " " + toolsParent + "/" + repoName + "; elif [ -d " + toolsParent + "/" + repoName + "/.git ]; then git -C "
+                        + toolsParent + "/" + repoName + " pull --ff-only || true; else git clone --depth 1 "
                         + quoteSh(rawUrl) + " " + toolsParent + "/" + repoName + "; fi && cd " + toolsParent + "/" + repoName
                         + (setupCmd != null && !setupCmd.trim().isEmpty() ? (" && " + setupCmd.trim()) : "")
                         + " && ls -la";
@@ -4011,7 +4425,18 @@ public class AgentNativeEngine {
         try {
             String activeB = getActiveAgyBridgeUrl(true);
             if (activeB.isEmpty()) return null;
-            JSONObject st = bridgeGetJson("/api/agy/status", 6000);
+            try {
+                JSONObject hPre = bridgeGetAt(activeB, "/api/health", 600);
+                if ("jarvis-termux-bridge".equals(hPre.optString("app"))
+                        && !BRIDGE_VERSION.equals(hPre.optString("bridge_version"))) {
+                    ensureOldTermuxBridgeUpgraded(activeB);
+                    String refreshed = getActiveAgyBridgeUrl(false);
+                    if (!refreshed.isEmpty()) activeB = refreshed;
+                }
+            } catch (Exception ignored) {}
+            final String jobBridgeUrl = activeB;
+            activeAgyBridgeUrl = jobBridgeUrl;
+            JSONObject st = bridgeGetAt(jobBridgeUrl, "/api/agy/status", 6000);
             if (!st.optBoolean("installed", false) || !st.optBoolean("connected", false)) {
                 if ("antigravity".equals(db.getSetting("active_provider", "")) || activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium")) {
                     emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
@@ -4073,11 +4498,13 @@ public class AgentNativeEngine {
                         .put("model", mappedModel)
                         .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high"), effectiveModelForEffort))
                         .put("conversation_id", savedConvId);
-                JSONObject startRes = bridgePostJson("/api/agy/run", startReq, 8000);
+                JSONObject startRes = bridgePostAt(jobBridgeUrl, "/api/agy/run", startReq, 8000);
                 String jobId = startRes.optString("job_id", "");
                 if (!startRes.optBoolean("ok", false) || jobId.isEmpty()) {
+                    activeAgyBridgeUrl = "";
                     return null;
                 }
+                activeAgyBridgeUrl = jobBridgeUrl;
                 activeAgyJobId = jobId;
 
                 int cursor = 0;
@@ -4096,7 +4523,7 @@ public class AgentNativeEngine {
                 while (!cancelled && !done) {
                     JSONObject poll;
                     try {
-                        poll = bridgeGetJson("/api/agy/job?id=" + URLEncoder.encode(jobId, "UTF-8") + "&since=" + cursor + "&wait_ms=8000", 13000);
+                        poll = bridgeGetAt(jobBridgeUrl, "/api/agy/job?id=" + URLEncoder.encode(jobId, "UTF-8") + "&since=" + cursor + "&wait_ms=8000", 13000);
                         pollErrCount = 0;
                     } catch (Exception pollEx) {
                         pollErrCount++;
@@ -4204,10 +4631,17 @@ public class AgentNativeEngine {
                             .put("text", "Switching within Antigravity to " + mappedModel + "..."));
                     continue;
                 }
+                if (agyAttempt == 0 && (errLow.contains("unknown agy job_id") || errLow.contains("bridge restarted")) && uiSteps.length() == 0) {
+                    try { Thread.sleep(700); } catch (Exception ignored) {}
+                    emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                            .put("text", "Reconnecting to Antigravity bridge & retrying turn cleanly..."));
+                    continue;
+                }
                 break;
             }
 
             activeAgyJobId = "";
+            activeAgyBridgeUrl = "";
             if (cancelled) return null;
             if (!ok && finalText.isEmpty()) {
                 if (!errStr.isEmpty() && !"0".equals(db.getSetting("auto_switch_enabled", "1"))) {
@@ -4228,6 +4662,7 @@ public class AgentNativeEngine {
                     null, null, new JSONArray(editedFiles), uiSteps, "antigravity", usedModel, turnMsgId, tokIn, tokOut);
         } catch (Exception ex) {
             activeAgyJobId = "";
+            activeAgyBridgeUrl = "";
             return null;
         }
     }
@@ -4321,6 +4756,109 @@ public class AgentNativeEngine {
             } catch (Exception ignored) {
                 return new JSONObject();
             }
+        }
+    }
+
+    public JSONObject searchLiveMcpRegistry(String rawQuery) {
+        JSONObject out = new JSONObject();
+        JSONArray items = new JSONArray();
+        try {
+            String q = rawQuery == null ? "" : rawQuery.trim();
+            Set<String> seen = new HashSet<>();
+            Map<String, String> hdr = new HashMap<>();
+            hdr.put("Accept", "application/json");
+            hdr.put("User-Agent", "JarvisOS/8.3");
+            String regUrl = "https://registry.modelcontextprotocol.io/v0.1/servers?limit=30"
+                    + (q.isEmpty() ? "" : ("&search=" + URLEncoder.encode(q, "UTF-8")));
+            try {
+                HttpResp r1 = httpCall(regUrl, "GET", null, hdr, 12000);
+                if (r1.code == 200 && r1.body != null && r1.body.trim().startsWith("{")) {
+                    JSONArray srvs = new JSONObject(r1.body).optJSONArray("servers");
+                    if (srvs != null) {
+                        for (int i = 0; i < srvs.length(); i++) {
+                            JSONObject raw = srvs.optJSONObject(i);
+                            JSONObject srv = raw != null && raw.has("server") ? raw.optJSONObject("server") : raw;
+                            if (srv == null) continue;
+                            String rName = srv.optString("name", "");
+                            String title = srv.optString("title", "").trim();
+                            if (title.isEmpty()) title = rName;
+                            String desc = srv.optString("description", title);
+                            String cmdUrl = "";
+                            String tr = "http";
+                            String auth = "none";
+                            JSONArray rems = srv.optJSONArray("remotes");
+                            if (rems != null) {
+                                for (int ri = 0; ri < rems.length(); ri++) {
+                                    JSONObject rm = rems.optJSONObject(ri);
+                                    String ru = rm != null ? rm.optString("url", "") : "";
+                                    if (ru.startsWith("http")) { cmdUrl = ru; break; }
+                                }
+                            }
+                            if (cmdUrl.isEmpty()) {
+                                JSONArray pkgs = srv.optJSONArray("packages");
+                                if (pkgs != null && pkgs.length() > 0) {
+                                    JSONObject pk = pkgs.optJSONObject(0);
+                                    String rt = pk.optString("registryType", "").toLowerCase(Locale.US);
+                                    String ident = pk.optString("identifier", "");
+                                    if (!ident.isEmpty()) {
+                                        tr = "stdio";
+                                        if ("pypi".equals(rt)) cmdUrl = "uvx " + ident;
+                                        else if ("oci".equals(rt)) cmdUrl = "docker run -i --rm " + ident;
+                                        else if ("npm".equals(rt)) cmdUrl = "npx -y " + ident;
+                                        else cmdUrl = ident;
+                                    }
+                                }
+                            }
+                            if (cmdUrl.isEmpty() || seen.contains(cmdUrl.toLowerCase(Locale.US))) continue;
+                            seen.add(cmdUrl.toLowerCase(Locale.US));
+                            String repoU = srv.optJSONObject("repository") != null ? srv.optJSONObject("repository").optString("url", "") : "";
+                            items.put(new JSONObject()
+                                    .put("name", title)
+                                    .put("transport", tr)
+                                    .put("command_or_url", cmdUrl)
+                                    .put("auth_type", auth)
+                                    .put("oauth_url", !srv.optString("websiteUrl", "").isEmpty() ? srv.optString("websiteUrl") : repoU)
+                                    .put("description", desc)
+                                    .put("source", "Official MCP Registry"));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            if (!q.isEmpty()) {
+                String npmUrl = "https://registry.npmjs.org/-/v1/search?text=" + URLEncoder.encode(q + " mcp", "UTF-8") + "&size=15";
+                try {
+                    HttpResp r2 = httpCall(npmUrl, "GET", null, hdr, 10000);
+                    if (r2.code == 200 && r2.body != null && r2.body.trim().startsWith("{")) {
+                        JSONArray objs = new JSONObject(r2.body).optJSONArray("objects");
+                        if (objs != null) {
+                            for (int i = 0; i < objs.length(); i++) {
+                                JSONObject pk = objs.optJSONObject(i) != null ? objs.optJSONObject(i).optJSONObject("package") : null;
+                                if (pk == null) continue;
+                                String pname = pk.optString("name", "");
+                                String pdesc = pk.optString("description", pname);
+                                String cmdUrl = "npx -y " + pname;
+                                if (pname.isEmpty() || seen.contains(cmdUrl.toLowerCase(Locale.US))) continue;
+                                seen.add(cmdUrl.toLowerCase(Locale.US));
+                                JSONObject lks = pk.optJSONObject("links");
+                                String repo = lks != null ? lks.optString("repository", lks.optString("npm", "")) : "";
+                                items.put(new JSONObject()
+                                        .put("name", pname)
+                                        .put("transport", "stdio")
+                                        .put("command_or_url", cmdUrl)
+                                        .put("auth_type", "oauth_or_token")
+                                        .put("oauth_url", repo)
+                                        .put("description", pdesc)
+                                        .put("source", "npm Registry"));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            return out.put("ok", true).put("query", q).put("items", items);
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())).put("items", items); }
+            catch (Exception ignored) { return out; }
         }
     }
 

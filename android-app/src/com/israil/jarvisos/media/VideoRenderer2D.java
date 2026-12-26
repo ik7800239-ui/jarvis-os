@@ -79,10 +79,19 @@ public class VideoRenderer2D {
             customMusic = MusicCatalog.loadTrackAs44kMono(ctx, songSrc, Math.max(script.durationSec + 8, 65));
         }
         float[] sceneWeights = new float[script.scenes.size()];
-        for (int i = 0; i < script.scenes.size(); i++) {
-            sceneWeights[i] = script.scenes.get(i).durationWeight;
+        java.util.List<String> sceneRecipes = new java.util.ArrayList<>();
+        java.util.Set<String> usedR = new java.util.HashSet<>();
+        String prevR = "";
+        int scN = script.scenes.size();
+        for (int i = 0; i < scN; i++) {
+            StoryScript.Scene sc = script.scenes.get(i);
+            sceneWeights[i] = sc.durationWeight;
+            String rec = HtmlMotionRenderer.resolveRecipe(script, sc, i, scN, 7, prevR, usedR);
+            prevR = rec;
+            usedR.add(rec);
+            sceneRecipes.add(rec);
         }
-        AudioMixer.TimelineAudio audio = AudioMixer.buildTimeline(voiceScenes, script.bgmMood, script.durationSec, FPS, customMusic, sceneWeights);
+        AudioMixer.TimelineAudio audio = AudioMixer.buildTimeline(voiceScenes, script.bgmMood, script.durationSec, FPS, customMusic, sceneWeights, sceneRecipes);
 
         int width = (script.aspectMode == 0) ? 720 : 1280;
         int height = (script.aspectMode == 0) ? 1280 : 720;
@@ -109,9 +118,27 @@ public class VideoRenderer2D {
 
         if (cb != null) cb.onProgress(22, "Rendering with " + preparedMedia.providerLabel + "...");
 
+        HtmlMotionRenderer htmlRenderer = null;
+        boolean htmlActive = false;
+        if ("html_motion".equals(preparedMedia.providerUsed)) {
+            String htmlDoc = HtmlMotionRenderer.buildMotionHtml(
+                    script, width, height, audio.totalDurationSec,
+                    audio.sceneStartSec, audio.sceneDurSec, audio.timelineWords,
+                    preparedMedia.hasBackdrops, preparedMedia.sceneStickerUrls);
+            if (!htmlDoc.isEmpty()) {
+                HtmlMotionRenderer.exportHtmlFile(new File(vault, "jarvis_vid_" + stamp + ".motion.html"), htmlDoc);
+                htmlRenderer = new HtmlMotionRenderer();
+                htmlActive = htmlRenderer.prepare(ctx, width, height, htmlDoc, preparedMedia.hasBackdrops);
+            }
+        }
+
         MediaFormat videoFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         videoFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        videoFmt.setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000);
+        int targetBitrate = (width * height > 921_600) ? 2_800_000 : 2_200_000;
+        videoFmt.setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate);
+        try {
+            videoFmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+        } catch (Throwable ignored) {}
         videoFmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
         videoFmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
@@ -167,11 +194,21 @@ public class VideoRenderer2D {
                         float sProg = Math.max(0f, Math.min(1f, (tSec - audio.sceneStartSec[sIdx]) / Math.max(0.1f, audio.sceneDurSec[sIdx])));
                         float energy = audio.frameEnergy[Math.min(frameIdx, audio.frameEnergy.length - 1)];
 
-                        sceneEngine.drawFrame(
-                                canvas, width, height, script, sIdx, sProg, tSec, energy,
-                                preparedMedia.backdropFor(sIdx, sProg),
-                                (sIdx > 0 && hasPrevSceneFrame) ? prevSceneFrame : null,
-                                audio.timelineWords);
+                        boolean renderedHtml = false;
+                        if (htmlActive && htmlRenderer != null) {
+                            if (preparedMedia.hasBackdrops) {
+                                Bitmap bg = preparedMedia.backdropFor(sIdx, sProg);
+                                drawKenBurnsBackdrop(canvas, bg, width, height, sProg);
+                            }
+                            renderedHtml = htmlRenderer.renderFrame(canvas, tSec, energy, -1);
+                        }
+                        if (!renderedHtml) {
+                            sceneEngine.drawFrame(
+                                    canvas, width, height, script, sIdx, sProg, tSec, energy,
+                                    preparedMedia.backdropFor(sIdx, sProg),
+                                    (sIdx > 0 && hasPrevSceneFrame) ? prevSceneFrame : null,
+                                    audio.timelineWords);
+                        }
                         long ptsNs = (frameIdx * 1_000_000_000L) / FPS;
                         eglInput.uploadBitmapAndSwap(frameBmp, ptsNs, energy);
                         frameIdx++;
@@ -270,6 +307,9 @@ public class VideoRenderer2D {
                 }
             }
         } finally {
+            if (htmlRenderer != null) {
+                try { htmlRenderer.release(); } catch (Exception ignored) {}
+            }
             preparedMedia.release();
             frameBmp.recycle();
             try { prevSceneFrame.recycle(); } catch (Exception ignored) {}
@@ -301,6 +341,24 @@ public class VideoRenderer2D {
             muxer.writeSampleData(track, ByteBuffer.wrap(ps.data), ps.info);
         }
         samples.clear();
+    }
+
+    private static void drawKenBurnsBackdrop(Canvas canvas, Bitmap bg, int w, int h, float prog) {
+        if (canvas == null) return;
+        if (bg == null || bg.isRecycled()) {
+            canvas.drawColor(android.graphics.Color.rgb(6, 10, 24));
+            return;
+        }
+        float bw = Math.max(1f, bg.getWidth());
+        float bh = Math.max(1f, bg.getHeight());
+        float scale = Math.max(w / bw, h / bh) * (1.0f + 0.08f * prog);
+        float dx = (w - bw * scale) * (0.5f + 0.06f * (prog - 0.5f));
+        float dy = (h - bh * scale) * 0.5f;
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        m.setScale(scale, scale);
+        m.postTranslate(dx, dy);
+        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG | android.graphics.Paint.FILTER_BITMAP_FLAG);
+        canvas.drawBitmap(bg, m, p);
     }
 
     private static int findSceneIndex(float t, float[] starts) {
