@@ -726,6 +726,8 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
                             env_s.update({"MCP_TOKEN": tok, "API_KEY": tok, "ACCESS_TOKEN": tok})
                             if "hf" in sid or "hfspace" in cu or "huggingface" in cu:
                                 env_s["HF_TOKEN"] = tok
+                            if "pixverse" in sid or "pixverse" in cu:
+                                env_s["PIXVERSE_OPENAPI_KEY"] = tok
                         if env_s:
                             rs["env"] = env_s
                         servers[sid] = rs
@@ -768,7 +770,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.0",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.1",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -781,7 +783,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.0"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.1"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2068,8 +2070,14 @@ def collect_local_device_bundle_standalone() -> dict[str, Any]:
     }
 
 
-def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback") -> dict[str, Any]:
-    """Run RFC 7591 MCP OAuth Discovery + PKCE URL construction for Android/Termux bridge."""
+def prepare_mcp_oauth_standalone(
+    mcp_id: str,
+    server_url: str,
+    redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback",
+    auth_type: str = "mcp_oauth",
+    oauth_url: str = "",
+) -> dict[str, Any]:
+    """Run RFC 7591 / CIMD MCP OAuth Discovery + PKCE URL construction for Android/Termux bridge."""
     import re
     core_dir = Path.home() / "projects" / "jarvis-os" / "core"
     if (core_dir / "jarvis_os_core" / "oauth.py").is_file():
@@ -2078,20 +2086,23 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
             if str(core_dir) not in sys.path:
                 sys.path.insert(0, str(core_dir))
             from jarvis_os_core.oauth import prepare_mcp_oauth_pkce  # type: ignore
-            return prepare_mcp_oauth_pkce(mcp_id, server_url, redirect_uri)
+            return prepare_mcp_oauth_pkce(mcp_id, server_url, redirect_uri, auth_type=auth_type, oauth_url=oauth_url, force_oauth=(auth_type != "none"))
         except Exception:
             pass
     www_auth = ""
+    init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.1"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.1"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.1"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
-                return {"ok": True, "mode": "direct_open", "id": mcp_id}
+                init_ok = True
     except urllib.error.HTTPError as he:
         www_auth = he.headers.get("WWW-Authenticate") or ""
     except Exception:
         pass
+    if init_ok and str(auth_type or "none") == "none" and not www_auth:
+        return {"ok": True, "mode": "direct_open", "id": mcp_id}
     parsed = urllib.parse.urlparse(server_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     path_part = parsed.path if parsed.path and parsed.path != "/" else ""
@@ -2157,8 +2168,10 @@ def prepare_mcp_oauth_standalone(mcp_id: str, server_url: str, redirect_uri: str
                 break
     if not cid and fallback_cid:
         cid = fallback_cid
+    if not cid and meta.get("client_id_metadata_document_supported"):
+        cid = "https://ik7800239-ui.github.io/Jarvis-app/mcp-client.json"
     if not cid:
-        return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "DCR unavailable — paste Bearer Token."}
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": oauth_url or meta.get("authorization_endpoint", ""), "message": "Paste API Key / Bearer Token below."}
     ver = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     chal = base64.urlsafe_b64encode(hashlib.sha256(ver.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = secrets.token_hex(16)
@@ -2201,7 +2214,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.1", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2379,7 +2392,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sid = str(body.get("id") or "").strip()
             surl = str(body.get("server_url") or "").strip()
             redir = str(body.get("redirect_uri") or "http://127.0.0.1:48123/oauth/mcp-callback").strip()
-            self._send(200, prepare_mcp_oauth_standalone(sid, surl, redir))
+            at = str(body.get("auth_type") or "mcp_oauth").strip()
+            oa = str(body.get("oauth_url") or "").strip()
+            self._send(200, prepare_mcp_oauth_standalone(sid, surl, redir, auth_type=at, oauth_url=oa))
             return
 
         if path == "/api/social/upload_ig":
@@ -2486,7 +2501,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.4.0"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.1"},
                     },
                 })
                 return

@@ -88,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.4.0";
+    public static final String BRIDGE_VERSION = "8.4.1";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -2549,6 +2549,10 @@ public class AgentNativeEngine {
         Map<String, String> wh = new HashMap<>();
         wh.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
         wh.put("Accept-Language", "en-US,en;q=0.9,hi;q=0.8");
+        try {
+            String ck = android.webkit.CookieManager.getInstance().getCookie(targetUrl);
+            if (ck != null && !ck.trim().isEmpty()) wh.put("Cookie", ck);
+        } catch (Throwable ignored) {}
 
         String vid = extractYoutubeVideoId(targetUrl);
         if (!vid.isEmpty() && !raw) {
@@ -2727,6 +2731,8 @@ public class AgentNativeEngine {
                 {"klipy", "(?:klipy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9_-]{18,})", "Klipy GIF"},
                 {"giphy", "(?:giphy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{24,})", "Giphy Sticker"},
                 {"pollinations", "(?:pollinations)[^A-Za-z0-9_-]{1,16}((?:pk|sk)_[A-Za-z0-9]{16,}|[A-Za-z0-9_-]{24,})", "Pollinations Video"},
+                {"pixverse", "(?:pixverse|picverse|pixverse_openapi_key)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9_.-]{20,})", "PixVerse Video MCP"},
+                {"openvideogen", "(?:openvideogen|openvideogenerator)[^A-Za-z0-9_-]{1,20}(sk_[A-Za-z0-9_-]{16,})", "OpenVideoGenerator MCP"},
                 {"monetag", "(?:monetag)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9._-]{24,})", "Monetag Publisher API"}
             };
             for (String[] cr : ctxRules) {
@@ -3679,18 +3685,20 @@ public class AgentNativeEngine {
             boolean rpcErr = parsed.has("error") && !parsed.isNull("error");
             boolean finalOk = hr.code < 400 && !rpcErr;
             int tCnt = 0;
+            boolean isNoAuth = "none".equals(srv.optString("auth_type", "none"));
+            boolean signedInNow = isNoAuth || !tok.isEmpty();
             if ("tools/list".equals(method)) {
                 if (finalOk && parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
                     tCnt = parsed.getJSONObject("result").getJSONArray("tools").length();
                     if (tCnt > 0) db.updateMcpToolsCount(sid, tCnt);
                 }
-                if (finalOk) {
+                if (finalOk && signedInNow) {
                     db.setSetting("mcp_probed:" + sid, String.valueOf(tCnt > 0 ? tCnt : Math.max(0, srv.optInt("tools_count", 0))));
                 } else {
                     db.setSetting("mcp_probed:" + sid, "");
                 }
             }
-            parsed.put("ok", finalOk).put("status", hr.code).put("tools_count", tCnt).put("signed_in", !tok.isEmpty());
+            parsed.put("ok", finalOk).put("status", hr.code).put("tools_count", tCnt).put("signed_in", finalOk && signedInNow);
             if (finalOk && "tools/call".equals(method)) {
                 maybeAutoCleanMcpVideo(sid, toolName, parsed);
             }
@@ -3848,17 +3856,31 @@ public class AgentNativeEngine {
             if (!bUrl.isEmpty() && ep.startsWith("http")) {
                 try {
                     JSONObject bp = bridgePostAt(bUrl, "/api/mcp/oauth/prepare",
-                            new JSONObject().put("id", sid).put("server_url", ep).put("redirect_uri", redir), 14000);
+                            new JSONObject().put("id", sid).put("server_url", ep).put("redirect_uri", redir)
+                                    .put("auth_type", authType).put("oauth_url", srv.optString("oauth_url", "")), 14000);
                     if (bp != null && bp.has("mode")) {
-                        if ("browser_oauth".equals(bp.optString("mode"))) db.setSetting("pending_mcp_oauth_json", bp.toString());
+                        if ("browser_oauth".equals(bp.optString("mode"))) {
+                            db.setSetting("pending_mcp_oauth_json", bp.toString());
+                            String bpSt = bp.optString("state", "");
+                            if (!bpSt.isEmpty()) db.setSetting("mcp_pending_state:" + bpSt, bp.toString());
+                        }
                         return bp;
                     }
                 } catch (Exception ignored) {}
             }
             if (!ep.startsWith("http")) {
-                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "Stdio MCP runs via Termux Bridge (paste env token if needed).");
+                JSONObject stRes = callMcpServer(sid, "tools/list", "", new JSONObject());
+                if (stRes.optBoolean("ok", false)) {
+                    int cnt = stRes.optInt("tools_count", 0);
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("tools_count", cnt)
+                            .put("message", "Stdio MCP connected cleanly" + (cnt > 0 ? (" (" + cnt + " tools)!") : "!"));
+                }
+                return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", srv.optString("oauth_url", ""))
+                        .put("message", stRes.optString("error", "Stdio MCP runs via Termux Bridge (paste env token if needed)."));
             }
             String wwwAuth = "";
+            boolean initDirectOk = false;
             try {
                 JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
                         .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
@@ -3866,18 +3888,20 @@ public class AgentNativeEngine {
                                 .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", BRIDGE_VERSION)));
                 Map<String, String> ph = new HashMap<>();
                 ph.put("Accept", "application/json, text/event-stream");
-                ph.put("User-Agent", "JarvisOS/8.3");
+                ph.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
                 HttpResp ir = httpCall(ep, "POST", initRpc.toString(), ph, 10000);
-                if (ir.code >= 200 && ir.code < 300) {
-                    db.toggleMcpServer(sid, true);
-                    JSONObject tl = callMcpServer(sid, "tools/list", "", new JSONObject());
-                    int cnt = 0;
-                    try { cnt = tl.getJSONObject("result").getJSONArray("tools").length(); } catch (Exception ignored) {}
-                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("tools_count", cnt)
-                            .put("message", "Connected directly" + (cnt > 0 ? (" (" + cnt + " tools)!") : "!"));
-                }
+                if (ir.code >= 200 && ir.code < 300) initDirectOk = true;
                 wwwAuth = ir.wwwAuthenticate == null ? "" : ir.wwwAuthenticate;
             } catch (Exception ignored) {}
+
+            // Never skip OAuth just because an auth-required server (like HuggingFace) returns HTTP 200 to anonymous initialize
+            if (initDirectOk && "none".equals(authType) && wwwAuth.isEmpty()) {
+                db.toggleMcpServer(sid, true);
+                JSONObject tl = callMcpServer(sid, "tools/list", "", new JSONObject());
+                int cnt = tl.optInt("tools_count", 0);
+                return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("tools_count", cnt)
+                        .put("message", "Connected directly" + (cnt > 0 ? (" (" + cnt + " tools)!") : "!"));
+            }
 
             URL u = new URL(ep);
             String origin = u.getProtocol() + "://" + u.getAuthority();
@@ -3925,10 +3949,18 @@ public class AgentNativeEngine {
                     }
                 } catch (Exception ignored) {}
             }
-            String regEp = meta == null ? "" : meta.optString("registration_endpoint", "");
-            if (meta == null || regEp.isEmpty()) {
+            if (meta == null) {
                 return out.put("ok", true).put("mode", "token_required").put("id", sid)
-                        .put("auth_url", meta != null ? meta.optString("authorization_endpoint", "") : srv.optString("oauth_url", ""))
+                        .put("auth_url", srv.optString("oauth_url", ""))
+                        .put("message", "Paste API / Bearer Token below to connect.");
+            }
+            String regEp = meta.optString("registration_endpoint", "");
+            boolean cimdOk = meta.optBoolean("client_id_metadata_document_supported", false);
+            if (regEp.isEmpty() && !cimdOk) {
+                String fallbackUrl = meta.optString("authorization_endpoint", "");
+                if (fallbackUrl.isEmpty()) fallbackUrl = srv.optString("oauth_url", "");
+                return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", fallbackUrl)
                         .put("message", "No dynamic OAuth registration — paste API / Bearer Token below.");
             }
             // Extract scopes cleanly from WWW-Authenticate -> PRM -> AS metadata
@@ -3980,8 +4012,13 @@ public class AgentNativeEngine {
                 JSONObject inv = prm.optJSONObject("invideo_device_authorization");
                 if (inv != null) cid = inv.optString("cli_client_id", inv.optString("client_id", ""));
             }
+            if (cid.isEmpty() && cimdOk) {
+                cid = "https://ik7800239-ui.github.io/Jarvis-app/mcp-client.json";
+            }
             if (cid.isEmpty()) {
-                return out.put("ok", true).put("mode", "token_required").put("id", sid).put("message", "DCR unavailable — paste Bearer Token.");
+                return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", srv.optString("oauth_url", ""))
+                        .put("message", "DCR unavailable — paste Bearer / API Token.");
             }
             byte[] rnd = new byte[32];
             new SecureRandom().nextBytes(rnd);
@@ -4007,6 +4044,7 @@ public class AgentNativeEngine {
                     .put("token_endpoint", meta.optString("token_endpoint", ""))
                     .put("redirect_uri", redir).put("resource", resUrl).put("scope", scopeStr);
             db.setSetting("pending_mcp_oauth_json", out.toString());
+            db.setSetting("mcp_pending_state:" + state, out.toString());
             return out;
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }

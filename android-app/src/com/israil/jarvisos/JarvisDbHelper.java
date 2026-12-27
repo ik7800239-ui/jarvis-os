@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 15;
+    private static final int DB_VERSION = 16;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -211,6 +211,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 12) {
             try {
                 seedMcpServers(db);
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 16) {
+            try {
+                seedMcpServers(db);
+                db.execSQL("DELETE FROM settings WHERE key='mcp_probed:huggingface'");
             } catch (Exception ignored) {}
         }
     }
@@ -1446,7 +1452,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"replicate", "Replicate Video & AI MCP (OAuth — Wan2.2/LTX)", "http", "https://mcp.replicate.com/mcp", "mcp_oauth", "https://mcp.replicate.com/mcp", 14},
                 {"runway", "Runway Gen-3/Gen-4 Video MCP (OAuth)", "http", "https://mcp.runwayml.com/mcp", "mcp_oauth", "https://mcp.runwayml.com/mcp", 10},
                 {"higgsfield", "Higgsfield Cinema Video MCP (OAuth)", "http", "https://mcp.higgsfield.ai/mcp", "mcp_oauth", "https://mcp.higgsfield.ai/mcp", 10},
-                {"hfspace_video", "HuggingFace ZeroGPU Video & FLUX MCP (@llmindset/mcp-hfspace — Free)", "stdio", "npx -y @llmindset/mcp-hfspace --work-dir=/sdcard/Download zerogpu-aoti/wan2-2-fp8da-aoti-faster multimodalart/wan2-1-fast Lightricks/ltx-video-distilled zai-org/CogVideoX-2B-Space black-forest-labs/FLUX.1-schnell", "none", "", 10},
+                {"hfspace_video", "HuggingFace ZeroGPU Video & FLUX MCP (@llmindset/mcp-hfspace — Daily Free)", "stdio", "npx -y @llmindset/mcp-hfspace --work-dir=/sdcard/Download zerogpu-aoti/wan2-2-fp8da-aoti-faster multimodalart/wan2-1-fast Lightricks/ltx-video-distilled zai-org/CogVideoX-2B-Space black-forest-labs/FLUX.1-schnell", "none", "", 10},
+                {"pixverse", "PixVerse V7 Video MCP (Daily Free Credits)", "http", "https://app-api.pixverse.ai/opanapi/mcp", "oauth_or_token", "https://platform.pixverse.ai/", 12},
+                {"pollinations_hosted", "Pollinations Hosted AI MCP (Daily Free Pollen)", "http", "https://gen.pollinations.ai/mcp/pollinations", "mcp_oauth", "https://enter.pollinations.ai/keys", 26},
+                {"pollinations_ffmpeg", "Pollinations Cloud FFmpeg MCP (Video Trim & Remix)", "http", "https://gen.pollinations.ai/mcp/ffmpeg", "mcp_oauth", "https://enter.pollinations.ai/keys", 8},
+                {"openvideogen", "OpenVideoGenerator MCP (Kling/Hailuo/Luma/Hunyuan — Free Credits)", "http", "https://openvideogenerator.com/api/mcp", "oauth_or_token", "https://openvideogenerator.com/settings/apikeys", 8},
                 {"heygen", "HeyGen AI Avatar Video MCP v1 (OAuth · Free Tier)", "http", "https://mcp.heygen.com/mcp/v1", "mcp_oauth", "https://mcp.heygen.com/mcp/v1", 14},
                 {"apipod", "APIPod 270+ Video/Image MCP (OAuth — Wan/Veo/Kling)", "http", "https://api.apipod.ai/mcp", "mcp_oauth", "https://api.apipod.ai/mcp", 14},
                 {"invideo", "InVideo AI Video & Editor MCP (OAuth · Free Credits)", "http", "https://mcp.invideo.io/mcp", "mcp_oauth", "https://mcp.invideo.io/mcp", 16},
@@ -1694,7 +1704,9 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             {"varg", "varg", "ffmpeg", "ugc"},
             {"ghostviral", "ghostviral", "faceless"},
             {"pictory", "pictory", "script to video"},
-            {"pollinations", "pollinations", "free video", "free image"},
+            {"pollinations", "pollinations", "pollination", "pollen", "seedance", "free video", "free image"},
+            {"pixverse", "pixverse", "picverse", "v7 video"},
+            {"openvideogen", "openvideogen", "kling", "hailuo", "luma", "hunyuan"},
             {"hfspace", "hfspace", "zerogpu", "wan2", "ltx", "cogvideo", "flux", "huggingface space"},
             {"vercel", "vercel", "deploy", "hosting"},
             {"github", "github", "git", "repo", "pr", "issue", "commit"},
@@ -2167,7 +2179,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 boolean isBuiltin = "builtin".equals(o.optString("transport"));
                 boolean hasTok = !tok.isEmpty();
                 String pVal = probedMap.get("mcp_probed:" + sid);
-                boolean probedLive = isBuiltin || (pVal != null && !pVal.isEmpty());
+                boolean probedLive = isBuiltin || (pVal != null && !pVal.isEmpty() && ("none".equals(authType) || hasTok));
                 o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
                 o.put("has_token", hasTok);
                 o.put("probed_ready", probedLive);
@@ -2242,20 +2254,60 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
 
     public JSONArray registerCustomMcp(String name, String url, String oauthUrl, String token) throws JSONException {
         String cleanName = (name == null || name.trim().isEmpty()) ? "Custom MCP" : name.trim();
-        String sid = "mcp_" + cleanName.toLowerCase().replaceAll("[^a-z0-9]", "_");
-        if (sid.length() > 24) sid = sid.substring(0, 24);
+        String baseSid = "mcp_" + cleanName.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "_");
+        if (baseSid.length() > 20) baseSid = baseSid.substring(0, 20);
+        String sid = baseSid;
+        int n = 2;
+        while (getMcpServer(sid) != null) {
+            sid = baseSid + "_" + n;
+            n++;
+        }
         ContentValues cv = new ContentValues();
         cv.put("id", sid);
         cv.put("name", cleanName);
         cv.put("transport", url != null && (url.trim().startsWith("http://") || url.trim().startsWith("https://")) ? "http" : "stdio");
         cv.put("command_or_url", url == null ? "" : url.trim());
-        cv.put("auth_type", "oauth_or_token");
+        cv.put("auth_type", (oauthUrl != null && !oauthUrl.trim().isEmpty()) || (token != null && !token.trim().isEmpty()) ? "oauth_or_token" : "none");
         cv.put("oauth_url", oauthUrl == null ? "" : oauthUrl.trim());
         cv.put("enabled", 1);
         cv.put("tools_count", 0);
         getWritableDatabase().insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         if (token != null && !token.trim().isEmpty()) setSecret("mcp_token:" + sid, token.trim());
         return listMcpServers();
+    }
+
+    public JSONArray cloneMcpAccount(String sourceId, String label) throws JSONException {
+        JSONObject src = getMcpServer(sourceId);
+        if (src == null) return listMcpServers();
+        String baseId = sourceId.replaceAll("__acc\\d+$", "");
+        int idx = 2;
+        String newId = baseId + "__acc" + idx;
+        while (getMcpServer(newId) != null) {
+            idx++;
+            newId = baseId + "__acc" + idx;
+        }
+        String tag = (label != null && !label.trim().isEmpty()) ? label.trim() : ("Account #" + idx);
+        String baseName = src.optString("name", baseId).replaceAll("\\s*\\[Account #\\d+\\]$", "").trim();
+        ContentValues cv = new ContentValues();
+        cv.put("id", newId);
+        cv.put("name", baseName + " [" + tag + "]");
+        cv.put("transport", src.optString("transport", "http"));
+        cv.put("command_or_url", src.optString("command_or_url", ""));
+        cv.put("auth_type", src.optString("auth_type", "oauth_or_token"));
+        cv.put("oauth_url", src.optString("oauth_url", ""));
+        cv.put("enabled", 1);
+        cv.put("tools_count", src.optInt("tools_count", 0));
+        getWritableDatabase().insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        return listMcpServers();
+    }
+
+    public void disconnectMcpServer(String sid) {
+        if (sid == null || sid.trim().isEmpty()) return;
+        String clean = sid.trim();
+        setSecret("mcp_token:" + clean, "");
+        setSecret("mcp_refresh:" + clean, "");
+        setSecret("oauth_token:" + clean, "");
+        setSetting("mcp_probed:" + clean, "");
     }
 
     private JSONObject cursorRowToJson(Cursor c) throws JSONException {

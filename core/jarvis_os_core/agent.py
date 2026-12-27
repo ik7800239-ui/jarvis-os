@@ -332,6 +332,8 @@ class JarvisAgent:
             ("klipy", r"(?:klipy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9_-]{18,})", "Klipy GIF"),
             ("giphy", r"(?:giphy)[^A-Za-z0-9_-]{1,16}([A-Za-z0-9]{24,})", "Giphy Sticker"),
             ("pollinations", r"(?:pollinations)[^A-Za-z0-9_-]{1,16}((?:pk|sk)_[A-Za-z0-9]{16,}|[A-Za-z0-9_-]{24,})", "Pollinations Video"),
+            ("pixverse", r"(?:pixverse|picverse|pixverse_openapi_key)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9_.-]{20,})", "PixVerse Video MCP"),
+            ("openvideogen", r"(?:openvideogen|openvideogenerator)[^A-Za-z0-9_-]{1,20}(sk_[A-Za-z0-9_-]{16,})", "OpenVideoGenerator MCP"),
             ("monetag", r"(?:monetag)[^A-Za-z0-9_-]{1,20}([A-Za-z0-9._-]{24,})", "Monetag Publisher API"),
         ]
         for pid, pat, label in ctx_pats:

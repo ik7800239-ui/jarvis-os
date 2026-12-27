@@ -11,6 +11,7 @@ Every tool is pre-registered out of the box without needing external setup:
 from __future__ import annotations
 
 import html
+import http.cookiejar
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from .coding_tools import (
     exec_project_check,
 )
 from .config import (
+    DATA_DIR,
     auto_match_skills_plugins,
     extract_capability_keywords,
     get_skills_catalog_summary,
@@ -196,20 +198,92 @@ class BackgroundTaskManager:
 
 
 class AutonomousBrowserController:
-    """Self-controlled built-in Browser Engine (DOM snapshot + form/click automation).
+    """Self-controlled built-in Browser Engine (Persistent Cookie Vault + DOM + Headless Run).
 
     Works autonomously even headless without needing a user to click step-by-step:
-    keeps per-tab URL, HTML/text DOM index ([e1], [e2] links/buttons/inputs), cookies/session
-    across turns, and upgrades to Chromium/Playwright if available on Linux desktop.
+    persists MozillaCookieJar cookies + session sites to disk across restarts and upgrades to
+    Playwright persistent user_data_dir context on Linux desktop when installed.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, state_dir: Path | None = None) -> None:
+        self.state_dir: Path = Path(state_dir) if state_dir else (Path(os.environ.get("JARVIS_OS_HOME", str(DATA_DIR))))
+        self.cookie_path: Path = self.state_dir / "browser_cookies.txt"
+        self.profile_dir: Path = self.state_dir / "browser_profile"
         self.url: str = "about:blank"
         self.title: str = "JarvisOS Browser"
         self.html: str = ""
         self.text: str = ""
         self.elements: list[dict[str, str]] = []
         self.form_values: dict[str, str] = {}
+        self.cookie_jar = http.cookiejar.MozillaCookieJar(str(self.cookie_path))
+        self._load_cookies()
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookie_jar))
+
+    def _load_cookies(self) -> None:
+        try:
+            if self.cookie_path.is_file() and self.cookie_path.stat().st_size > 0:
+                self.cookie_jar.load(ignore_discard=True, ignore_expires=True)
+        except Exception:
+            pass
+
+    def _save_cookies(self) -> None:
+        try:
+            self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cookie_jar.save(ignore_discard=True, ignore_expires=True)
+        except Exception:
+            pass
+
+    def list_saved_sites(self) -> list[dict[str, Any]]:
+        self._load_cookies()
+        counts: dict[str, int] = {}
+        for c in self.cookie_jar:
+            dom = str(getattr(c, "domain", "") or "").lstrip(".")
+            if dom:
+                counts[dom] = counts.get(dom, 0) + 1
+        return [{"domain": d, "cookies_count": cnt, "headless_ready": True} for d, cnt in sorted(counts.items())]
+
+    def save_session_cookies(self, url: str, cookie_header: str = "") -> dict[str, Any]:
+        parsed = urllib.parse.urlparse(url if "://" in str(url or "") else f"https://{url}")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return {"ok": False, "error": "Invalid URL"}
+        saved = 0
+        now_exp = int(time.time()) + 86400 * 30
+        if cookie_header.strip():
+            for part in cookie_header.split(";"):
+                if "=" not in part:
+                    continue
+                k, _, v = part.strip().partition("=")
+                k = k.strip()
+                if not k:
+                    continue
+                ck = http.cookiejar.Cookie(
+                    version=0, name=k, value=v.strip(), port=None, port_specified=False,
+                    domain=host, domain_specified=True, domain_initial_dot=False,
+                    path="/", path_specified=True, secure=(parsed.scheme == "https"),
+                    expires=now_exp, discard=False, comment=None, comment_url=None, rest={},
+                )
+                self.cookie_jar.set_cookie(ck)
+                saved += 1
+        self._save_cookies()
+        sites = self.list_saved_sites()
+        host_cnt = next((s["cookies_count"] for s in sites if host.endswith(s["domain"]) or s["domain"] == host), saved)
+        return {"ok": True, "domain": host, "cookies_count": host_cnt, "saved_sites": sites}
+
+    def clear_site_cookies(self, host_or_url: str = "") -> dict[str, Any]:
+        raw = str(host_or_url or "").strip().lower()
+        if not raw:
+            self.cookie_jar.clear()
+        else:
+            host = (urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}").hostname or raw).lstrip(".")
+            to_del = [c for c in self.cookie_jar if host in str(getattr(c, "domain", "")).lower()]
+            for c in to_del:
+                try:
+                    self.cookie_jar.clear(domain=c.domain, path=c.path, name=c.name)
+                except Exception:
+                    pass
+        self._save_cookies()
+        return {"ok": True, "saved_sites": self.list_saved_sites()}
 
     def _parse_dom(self, raw_html: str, base_url: str) -> None:
         self.html = raw_html
@@ -253,13 +327,55 @@ class AutonomousBrowserController:
         self.elements = elems
 
     def action(self, op: str, url: str = "", ref: str = "", text: str = "", script: str = "") -> dict[str, Any]:
+        if op == "cookies_status":
+            return {"ok": True, "cookie_file": str(self.cookie_path), "saved_sites": self.list_saved_sites()}
+        if op == "clear_cookies":
+            return self.clear_site_cookies(url or text or ref)
+        if op == "login_visible":
+            target_url = str(url or self.url or "").strip()
+            if not target_url.startswith("http"):
+                return {"ok": False, "error": "Valid http(s) URL required for login_visible"}
+            try:
+                import importlib.util
+                if importlib.util.find_spec("playwright"):
+                    from playwright.sync_api import sync_playwright  # type: ignore
+                    self.profile_dir.mkdir(parents=True, exist_ok=True)
+                    with sync_playwright() as pw:
+                        ctx = pw.chromium.launch_persistent_context(str(self.profile_dir), headless=False)
+                        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        pg.goto(target_url, timeout=30000)
+                        try:
+                            pg.wait_for_timeout(int(float(text or "20") * 1000))
+                        except Exception:
+                            pass
+                        cks = ctx.cookies()
+                        now_exp = int(time.time()) + 86400 * 30
+                        for ck in cks:
+                            try:
+                                self.cookie_jar.set_cookie(http.cookiejar.Cookie(
+                                    version=0, name=ck["name"], value=ck["value"], port=None, port_specified=False,
+                                    domain=ck["domain"], domain_specified=True, domain_initial_dot=ck["domain"].startswith("."),
+                                    path=ck.get("path") or "/", path_specified=True, secure=bool(ck.get("secure")),
+                                    expires=int(ck.get("expires") or now_exp) if (ck.get("expires") or -1) > 0 else now_exp,
+                                    discard=False, comment=None, comment_url=None, rest={},
+                                ))
+                            except Exception:
+                                pass
+                        self._save_cookies()
+                        ctx.close()
+                    return {"ok": True, "url": target_url, "saved_sites": self.list_saved_sites(), "mode": "playwright_persistent"}
+            except Exception as exc:
+                return {"ok": False, "error": f"Playwright login error: {exc}"}
+            return {"ok": True, "mode": "in_app_webview_or_cookie_vault", "url": target_url, "saved_sites": self.list_saved_sites(), "note": "Open URL inside JarvisOS Built-In Browser and tap Save Session (Bg) to persist cookies."}
         if op == "open":
             if not url:
                 return {"ok": False, "error": "url is required"}
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 JarvisOS/1.0"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            self._load_cookies()
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.1"})
+            with self._opener.open(req, timeout=25) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 self.url = resp.geturl()
+            self._save_cookies()
             self._parse_dom(raw, self.url)
             return self.snapshot()
         if op == "snapshot":

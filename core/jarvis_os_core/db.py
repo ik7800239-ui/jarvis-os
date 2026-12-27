@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -253,20 +254,25 @@ class JarvisDatabase:
                 mcp_rows,
             )
             curated_updates = [
-                (m["name"], json.dumps({
-                    "auth_type": m.get("auth_type", "none"),
-                    "oauth_url": m.get("oauth_url", ""),
-                    "category": m.get("category", "ai"),
-                    "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
-                    "description": m.get("description", m.get("name", "")),
-                    "icon_url": m.get("icon_url", ""),
-                    "curated": True,
-                }), m["id"])
+                (
+                    m["name"],
+                    m.get("command_or_url") or f"builtin://{m['id']}",
+                    json.dumps({
+                        "auth_type": m.get("auth_type", "none"),
+                        "oauth_url": m.get("oauth_url", ""),
+                        "category": m.get("category", "ai"),
+                        "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
+                        "description": m.get("description", m.get("name", "")),
+                        "icon_url": m.get("icon_url", ""),
+                        "curated": True,
+                    }),
+                    m["id"],
+                )
                 for m in load_full_mcp_catalog() if m.get("curated")
             ]
             if curated_updates:
                 conn.executemany(
-                    "UPDATE mcp_servers SET name = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                    "UPDATE mcp_servers SET name = ?, command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
                     curated_updates,
                 )
             defaults = {
@@ -941,17 +947,70 @@ class JarvisDatabase:
         name: str,
         transport: str,
         command_or_url: str,
-        env: dict[str, str] | None = None,
+        env: dict[str, Any] | None = None,
         enabled: bool = True,
-    ) -> None:
+        allow_unique: bool = False,
+    ) -> str:
+        sid = str(server_id or f"mcp_{int(time.time())}").strip()
         with self._connect() as conn:
+            if allow_unique:
+                base = sid
+                n = 2
+                while conn.execute("SELECT 1 FROM mcp_servers WHERE id = ?", (sid,)).fetchone():
+                    sid = f"{base}_{n}"
+                    n += 1
             conn.execute(
                 """
                 INSERT OR REPLACE INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
                 VALUES (?, ?, ?, ?, ?, ?, 0)
                 """,
-                (server_id, name, transport, command_or_url, json.dumps(env or {}), 1 if enabled else 0),
+                (sid, name, transport, command_or_url, json.dumps(env or {}), 1 if enabled else 0),
             )
+        return sid
+
+    def clone_mcp_server(self, source_id: str, label: str = "") -> dict[str, Any] | None:
+        """Duplicate an existing MCP server cleanly so multiple accounts/keys can run side by side."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (source_id,)).fetchone()
+            if not row:
+                return None
+            src = dict(row)
+            base_id = re.sub(r"__acc\d+$", "", str(src["id"]))
+            idx = 2
+            new_id = f"{base_id}__acc{idx}"
+            while conn.execute("SELECT 1 FROM mcp_servers WHERE id = ?", (new_id,)).fetchone():
+                idx += 1
+                new_id = f"{base_id}__acc{idx}"
+            tag = label.strip() or f"Account #{idx}"
+            base_name = re.sub(r"\s*\[Account #\d+\]$", "", str(src.get("name") or base_id)).strip()
+            new_name = f"{base_name} [{tag}]"
+            conn.execute(
+                """
+                INSERT INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (new_id, new_name, src["transport"], src["command_or_url"], src.get("env_json") or "{}", int(src.get("tools_count") or 0)),
+            )
+        return next((m for m in self.list_mcp_servers() if m["id"] == new_id), None)
+
+    def disconnect_mcp_server(self, server_id: str, vault: Any | None = None) -> None:
+        """Clear probed & auth token state for an MCP server so it cleanly shows Not Connected."""
+        sid = str(server_id or "").strip()
+        if not sid:
+            return
+        self.set_setting(f"mcp_probed:{sid}", "")
+        if vault is not None:
+            try:
+                if hasattr(vault, "clear_platform_secret"):
+                    vault.clear_platform_secret(f"mcp:{sid}")
+                else:
+                    vault.set_platform_secret(f"mcp:{sid}", {"token": ""})
+            except Exception:
+                pass
+            try:
+                vault.set_oauth_token(sid, {})
+            except Exception:
+                pass
 
     def add_schedule(self, prompt: str, cron_expr: str = "", run_at: float = 0.0, thread_id: str = "") -> str:
         sid = uuid.uuid4().hex[:12]

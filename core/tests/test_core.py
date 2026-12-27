@@ -1544,7 +1544,7 @@ class JarvisCoreTests(unittest.TestCase):
                 self.assertEqual(by_id[oauth_id].get("auth_type"), "mcp_oauth")
         for item in cat:
             self.assertTrue(str(item.get("description") or "").strip(), f"Missing description on {item.get('id')}")
-            self.assertIn(item.get("pricing_tier"), ("free", "freemium", "paid"))
+            self.assertIn(item.get("pricing_tier"), ("free", "daily_free", "freemium", "paid"))
 
         class _R:
             def __init__(self, body: bytes, status: int = 200, headers: dict | None = None):
@@ -2047,6 +2047,133 @@ class JarvisCoreTests(unittest.TestCase):
                 srv.pty_mgr.close_all()
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v841_oauth_hf_no_false_connect_and_cimd_pollinations(self):
+        import urllib.error
+        from unittest.mock import patch
+        from jarvis_os_core.oauth import _CIMD_CLIENT_ID, prepare_mcp_oauth_pkce
+
+        class _FakeJsonResp:
+            def __init__(self, obj, status=200):
+                self.obj = obj
+                self.status = status
+            def read(self): return json.dumps(self.obj).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        # 1. HuggingFace returns unauthenticated HTTP 200 to initialize/tools/list -> must NOT skip to direct_open
+        hf_meta = {
+            "meta": {
+                "authorization_endpoint": "https://huggingface.co/oauth/authorize",
+                "token_endpoint": "https://huggingface.co/oauth/token",
+                "registration_endpoint": "https://huggingface.co/oauth/register",
+            },
+            "scopes": ["openid", "profile"],
+            "resource": "https://huggingface.co/mcp",
+        }
+        def _hf_urlopen(req, timeout=8):
+            u = getattr(req, "full_url", str(req))
+            if "register" in u:
+                return _FakeJsonResp({"client_id": "hf_dcr_test"}, status=201)
+            return _FakeJsonResp({"jsonrpc": "2.0", "id": 1, "result": {}}, status=200)
+
+        with patch("urllib.request.urlopen", side_effect=_hf_urlopen), \
+             patch("jarvis_os_core.oauth.discover_mcp_oauth_metadata", return_value=hf_meta):
+            prep_hf = prepare_mcp_oauth_pkce(
+                "huggingface",
+                "https://huggingface.co/mcp",
+                auth_type="mcp_oauth",
+                oauth_url="https://huggingface.co/mcp",
+                force_oauth=True,
+            )
+        self.assertEqual(prep_hf["mode"], "browser_oauth", prep_hf)
+        self.assertIn("https://huggingface.co/oauth/authorize", prep_hf["auth_url"])
+
+        # 2. Pollinations Hosted has CIMD enabled without DCR registration_endpoint -> must resolve _CIMD_CLIENT_ID
+        poll_meta = {
+            "meta": {
+                "authorization_endpoint": "https://enter.pollinations.ai/authorize",
+                "token_endpoint": "https://enter.pollinations.ai/token",
+                "client_id_metadata_document_supported": True,
+            },
+            "scopes": ["generate"],
+            "resource": "https://gen.pollinations.ai/mcp/pollinations",
+        }
+        def _poll_urlopen(req, timeout=8):
+            raise urllib.error.HTTPError(
+                getattr(req, "full_url", "https://gen.pollinations.ai/mcp/pollinations"),
+                401,
+                "Unauthorized",
+                {"WWW-Authenticate": 'Bearer authorization_servers="https://enter.pollinations.ai"'},
+                None,
+            )
+
+        with patch("urllib.request.urlopen", side_effect=_poll_urlopen), \
+             patch("jarvis_os_core.oauth.discover_mcp_oauth_metadata", return_value=poll_meta):
+            prep_poll = prepare_mcp_oauth_pkce(
+                "pollinations_hosted",
+                "https://gen.pollinations.ai/mcp/pollinations",
+                auth_type="mcp_oauth",
+                oauth_url="https://enter.pollinations.ai/keys",
+                force_oauth=True,
+            )
+        self.assertEqual(prep_poll["mode"], "browser_oauth", prep_poll)
+        self.assertEqual(prep_poll["client_id"], _CIMD_CLIENT_ID)
+        self.assertIn("mcp-client.json", prep_poll["auth_url"])
+
+    def test_v841_daily_free_mcps_clone_disconnect_and_enriched_status(self):
+        from jarvis_os_core.config import load_full_mcp_catalog
+        from jarvis_os_core.server import _enriched_mcp_list
+
+        cat_by_id = {m["id"]: m for m in load_full_mcp_catalog()}
+        for req_id in ("pixverse", "pollinations_hosted", "pollinations_ffmpeg", "openvideogen", "huggingface"):
+            self.assertIn(req_id, cat_by_id)
+            self.assertEqual(cat_by_id[req_id].get("pricing_tier"), "daily_free", cat_by_id[req_id])
+
+        # Stale probe flag on auth MCP without token must NEVER report signed_in=True or probed_ready=True
+        self.db.set_setting("mcp_probed:huggingface", "8")
+        enriched = {m["id"]: m for m in _enriched_mcp_list(self.db, self.vault)}
+        self.assertIn("huggingface", enriched)
+        self.assertFalse(enriched["huggingface"]["has_token"])
+        self.assertFalse(enriched["huggingface"]["probed_ready"])
+        self.assertFalse(enriched["huggingface"]["signed_in"])
+
+        # Clone + Account isolation + Disconnect
+        cloned = self.db.clone_mcp_server("pixverse", "Backup Key")
+        self.assertIsNotNone(cloned)
+        self.assertEqual(cloned["id"], "pixverse__acc2")
+        self.vault.set_platform_secret("mcp:pixverse", {"token": "pv-key-1"})
+        self.vault.set_platform_secret("mcp:pixverse__acc2", {"token": "pv-key-2"})
+        enriched2 = {m["id"]: m for m in _enriched_mcp_list(self.db, self.vault)}
+        self.assertTrue(enriched2["pixverse"]["signed_in"])
+        self.assertTrue(enriched2["pixverse__acc2"]["signed_in"])
+
+        self.db.disconnect_mcp_server("pixverse", self.vault)
+        enriched3 = {m["id"]: m for m in _enriched_mcp_list(self.db, self.vault)}
+        self.assertFalse(enriched3["pixverse"]["signed_in"])
+        self.assertFalse(enriched3["pixverse"]["has_token"])
+        self.assertTrue(enriched3["pixverse__acc2"]["signed_in"])
+
+    def test_v841_browser_persistent_cookie_vault(self):
+        from jarvis_os_core.tools import AutonomousBrowserController
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            cpath = sdir / "browser_cookies.txt"
+            br1 = AutonomousBrowserController(state_dir=sdir)
+            saved = br1.save_session_cookies("https://platform.pixverse.ai/app", "pv_sess=tok_abc; pref=hd")
+            self.assertTrue(saved["ok"], saved)
+            self.assertGreaterEqual(saved["cookies_count"], 2)
+            self.assertTrue(cpath.is_file())
+
+            # Simulate cold restart reading the saved jar
+            br2 = AutonomousBrowserController(state_dir=sdir)
+            sites = br2.list_saved_sites()
+            self.assertTrue(any(s["domain"] == "platform.pixverse.ai" and s["cookies_count"] >= 2 and s["headless_ready"] for s in sites), sites)
+
+            cleared = br2.clear_site_cookies("platform.pixverse.ai")
+            self.assertTrue(cleared["ok"])
+            self.assertFalse(any("pixverse.ai" in s["domain"] for s in br2.list_saved_sites()))
 
 
 if __name__ == "__main__":

@@ -115,6 +115,21 @@ class SecretVault:
                 cur[k] = v.strip() if isinstance(v, str) else (json.dumps(v) if isinstance(v, (dict, list)) else str(v))
         self._save_data(data)
 
+    def clear_platform_secret(self, platform: str, key: str = "") -> None:
+        """Delete one key or an entire platform secret bucket cleanly."""
+        data = self._load_data()
+        plats = data.setdefault("platforms", {})
+        if key:
+            bucket = plats.get(platform)
+            if isinstance(bucket, dict) and key in bucket:
+                bucket.pop(key, None)
+                if not bucket:
+                    plats.pop(platform, None)
+                self._save_data(data)
+        elif platform in plats:
+            plats.pop(platform, None)
+            self._save_data(data)
+
     def get_platform_secret(self, platform: str) -> dict[str, str]:
         return dict(self._load_data().get("platforms", {}).get(platform, {}))
 

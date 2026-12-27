@@ -360,7 +360,7 @@ def remove_video_watermark(
         if not safe_n.lower().endswith((".mp4", ".mov", ".webm", ".m4v")):
             safe_n += ".mp4"
         dl_path = dest_dir / f"src_{stamp}_{safe_n}"
-        hdrs = {"User-Agent": "JarvisOS/8.4.0", **(extra_headers or {})}
+        hdrs = {"User-Agent": "JarvisOS/8.4.1", **(extra_headers or {})}
         try:
             with urllib.request.urlopen(urllib.request.Request(raw_in, headers=hdrs), timeout=65) as r:
                 blob = r.read()

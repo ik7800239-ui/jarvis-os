@@ -615,6 +615,8 @@
     </div>
     <div style="display:flex;gap:7px;padding:4px 12px 7px;overflow-x:auto;border-bottom:1px solid var(--border);scrollbar-width:none">
       <button class="btn-ghost" id="btnToggleBrVis" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="toggleBrowserPreview()">Hide</button>
+      <button class="btn-ind" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="saveBrowserSessionNow()">🔒 Save Session (Bg)</button>
+      <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openCurrentInExternalBrowser()">Chrome</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="snapshotBrowserToChat()">Read DOM</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="showBrowserLogsModal()">Logs</button>
@@ -623,10 +625,11 @@
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openUrlInBrowser('http://127.0.0.1:5173')">:5173</button>
     </div>
     <div id="browserHiddenHint" style="display:none;flex:1;align-items:center;justify-content:center;flex-direction:column;gap:10px;padding:24px;text-align:center">
-      <b>Browser Preview Hidden</b>
-      <div style="font-size:12.5px;color:var(--muted)">Tap Show Preview to restore the live WebView or open it in Chrome.</div>
-      <div style="display:flex;gap:8px">
+      <b>Browser Preview Hidden — Headless Cookie Session Active</b>
+      <div style="font-size:12.5px;color:var(--muted)">Saved cookies stay active across restarts so Jarvis runs actions silently in the background. Tap Show Preview or Saved Sites anytime.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
         <button class="btn-ind" onclick="toggleBrowserPreview(true)">Show Preview</button>
+        <button class="btn-ghost" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
         <button class="btn-ghost" onclick="openCurrentInExternalBrowser()">Open in Chrome</button>
       </div>
     </div>
@@ -3271,6 +3274,23 @@ function openDetail(id, title) {
       <input id="petPrompt" class="field" placeholder="Or type custom pet prompt..." />
       <button class="btn-ghost" onclick="applyPetPrompt()">Apply Custom Pet</button></div>`;
   } else if (id === "platforms") {
+    let savedSites = [];
+    try { savedSites = JSON.parse(callBridge("listBrowserSavedSites") || "[]"); } catch (e) {}
+    html += `<div class="sub-card">
+      <b>🔒 Browser Persistent Cookie Vault (1-Time Sign In → Background Run)</b>
+      <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Sign in once inside Built-In Browser and tap <b>Save Session (Bg)</b>. Jarvis reuses saved cookies in background headless calls across restarts. <i>Note: Google Flow (labs.google/fx) blocks WebView Google login (403 disallowed_useragent); use Chrome OAuth / Pollinations / PixVerse instead.</i></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://platform.pixverse.ai/')">Sign In PixVerse</button>
+        <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://enter.pollinations.ai/')">Sign In Pollinations</button>
+        <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://klingai.com/')">Sign In Kling</button>
+        <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://huggingface.co/login')">Sign In HF</button>
+      </div>
+      ${savedSites.length ? savedSites.map(s => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid rgba(148,163,184,0.14)">
+        <div style="min-width:0;flex:1"><b>${esc(s.domain || s.url)}</b> <span class="${(s.cookies_count||0)>0?'badge-ok':'badge-err'}">${s.cookies_count || 0} cookies</span></div>
+        <button class="btn-ghost" style="padding:5px 9px;font-size:11px" onclick="openUrlInBrowser('${esc(s.url || ("https://" + (s.domain||"")))}')">Open</button>
+        <button class="btn-ghost" style="padding:5px 9px;font-size:11px" onclick="clearBrowserSiteCookiesUi('${esc(s.domain || s.url || "")}');openDetail('platforms','Platforms Vault')">Clear</button>
+      </div>`).join("") : `<div style="font-size:12px;color:var(--muted)">No saved browser site sessions yet.</div>`}
+    </div>`;
     ["github","vercel","monetag","unity_levelplay","applovin","itchio","google_search_console"].forEach(pl => {
       const has = !!(state.platforms_summary && state.platforms_summary[pl]);
       html += `<div class="sub-card"><b>${pl.toUpperCase()}</b> <span class="${has?'badge-ok':'badge-err'}" style="margin-left:6px">${has ? 'Saved' : 'Empty'}</span>
@@ -3309,9 +3329,11 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "plugins" || id === "mcp") {
+    window._mcpSelectedIds = window._mcpSelectedIds || new Set();
     const mcps = state.mcp_servers || [];
     const totalMcpCnt = mcps.length;
     const connectedMcpCnt = mcps.filter(m => m.signed_in).length;
+    const dailyFreeCnt = mcps.filter(m => (m.pricing_tier || "") === "daily_free").length;
     const freeMcpCnt = mcps.filter(m => (m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid")) === "free").length;
     const paidMcpCnt = mcps.filter(m => {
       const t = m.pricing_tier || "";
@@ -3324,11 +3346,12 @@ function openDetail(id, title) {
         <b>JarvisOS ${totalMcpCnt.toLocaleString()}+ Global MCP Store</b>
         <span class="badge-ok">${idleMode ? "Zero-Idle · 0% Drain" : "Always Alive"}</span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${freeMcpCnt} Free • ${paidMcpCnt} Paid/OAuth • ${stdioCnt} CLI/Stdio. Har MCP ki <b>Khasyat</b>, pricing tier &amp; live OAuth 2.1 PKCE included.</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${dailyFreeCnt} Daily Free • ${freeMcpCnt} Free • ${paidMcpCnt} Paid/OAuth • ${stdioCnt} CLI/Stdio. Multi-MCP parallel OAuth, Reconnect &amp; <code>+ Add Account</code> included.</div>
       <div id="mcpFilterPills" style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
         <button class="btn-ind" onclick="callBridge('syncAntigemMcpAsync');showToast('Syncing AntiGem &amp; Device APIs...')">Sync APIs</button>
         <button class="btn-ind" style="background:linear-gradient(135deg,#0EA5E9,#6366F1)" onclick="searchLiveMcpNow()">🌐 Live Registry</button>
         <button id="mcpf-all" class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt})</button>
+        <button id="mcpf-daily_free" class="btn-ghost" onclick="renderMcpCards('daily_free',true)">⚡ Daily Free (${dailyFreeCnt})</button>
         <button id="mcpf-free" class="btn-ghost" onclick="renderMcpCards('free',true)">Free (${freeMcpCnt})</button>
         <button id="mcpf-paid" class="btn-ghost" onclick="renderMcpCards('paid',true)">Paid / OAuth (${paidMcpCnt})</button>
         <button id="mcpf-video" class="btn-ghost" onclick="renderMcpCards('video',true)">Video &amp; Image</button>
@@ -3338,7 +3361,12 @@ function openDetail(id, title) {
         <button id="mcpf-stdio" class="btn-ghost" onclick="renderMcpCards('stdio',true)">CLI / Stdio</button>
         <button id="mcpf-builtin" class="btn-ghost" onclick="renderMcpCards('builtin',true)">Built-in</button>
       </div>
-      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt}+ MCPs (hfspace, zerogpu, heygen, invideo, varg, ghostviral, fal, runway, insta...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
+      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt}+ MCPs (pixverse, pollinations, openvideogen, huggingface, hfspace, heygen, invideo, varg...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">
+        <button id="btnMcpBatchConnect" class="btn-ind" style="font-size:12px;padding:6px 11px" onclick="connectSelectedMcpsUi()">⚡ Connect Selected (${window._mcpSelectedIds.size})</button>
+        <button class="btn-ghost" style="font-size:12px;padding:6px 11px" onclick="selectDailyFreeMcpsUi()">Select Daily-Free Video Pack</button>
+        <button class="btn-ghost" style="font-size:12px;padding:6px 11px" onclick="clearMcpSelectionUi()">Clear Selection</button>
+      </div>
     </div>
     <div id="mcpLiveRoot"></div>
     <div id="mcpCardsRoot"></div>
@@ -3910,7 +3938,7 @@ function mcpLogoSvg(m) {
   const brands = [
     ["github", "#1F2937", "#F8FAFC", '<path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49v-1.72c-2.78.62-3.37-1.38-3.37-1.38-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.56 2.35 1.11 2.92.85.09-.67.35-1.11.64-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05a9.35 9.35 0 015 0c1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9v2.82c0 .27.18.59.69.49A10.26 10.26 0 0022 12.26C22 6.58 17.52 2 12 2z" fill="currentColor"/>'],
     ["youtube", "#7F1D1D", "#EF4444", '<rect x="2.5" y="5" width="19" height="14" rx="4" fill="currentColor"/><polygon points="10,9 16,12 10,15" fill="#fff"/>'],
-    ["fal|runway|higgsfield|apipod|heygen|invideo|varg|ghostviral|pictory|pollinations|remotion|video_gen|hfspace", "#312E81", "#38BDF8", '<polygon points="9,6 18,12 9,18" fill="currentColor"/><rect x="3" y="4" width="18" height="16" rx="4" stroke="currentColor" stroke-width="1.8" fill="none"/>'],
+    ["fal|runway|higgsfield|pixverse|openvideogen|apipod|heygen|invideo|varg|ghostviral|pictory|pollinations|remotion|video_gen|hfspace", "#312E81", "#38BDF8", '<polygon points="9,6 18,12 9,18" fill="currentColor"/><rect x="3" y="4" width="18" height="16" rx="4" stroke="currentColor" stroke-width="1.8" fill="none"/>'],
     ["replicate", "#18181B", "#F43F5E", '<path d="M5 5h14v3H5zm0 5h14v3H5zm0 5h8v3H5z" fill="currentColor"/>'],
     ["instagram", "#831843", "#F472B6", '<rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="17.2" cy="6.8" r="1.2" fill="currentColor"/>'],
     ["google|gmail|drive|stitch|searchconsole", "#1E3A8A", "#60A5FA", '<path d="M12 11v3.6h5.1c-.2 1.3-1.5 3.8-5.1 3.8-3.1 0-5.6-2.6-5.6-5.8s2.5-5.8 5.6-5.8c1.8 0 2.9.8 3.6 1.4l2.5-2.4C16.5 4.3 14.4 3.4 12 3.4 7.1 3.4 3.2 7.4 3.2 12.4s3.9 9 8.8 9c5.1 0 8.5-3.6 8.5-8.7 0-.6-.1-1-.2-1.5H12z" fill="currentColor"/>'],
@@ -3958,9 +3986,10 @@ function renderMcpCards(filterMode, resetPage) {
     const hay = `${m.name||""} ${m.id||""} ${m.description||""} ${m.category||""} ${m.command_or_url||""}`.toLowerCase();
     if (q && !hay.includes(q)) return false;
     const tier = m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid");
+    if (filterMode === "daily_free") return tier === "daily_free";
     if (filterMode === "free") return tier === "free";
     if (filterMode === "paid") return tier === "paid" || tier === "freemium" || (m.auth_type && m.auth_type !== "none");
-    if (filterMode === "video") return /video|image|fal|runway|higgsfield|heygen|invideo|varg|ghostviral|pictory|pollinations|remotion|hfspace|zerogpu|apipod|replicate|luma|kling|veo|minimax|eachlabs|51studio|clipflare|elevenlabs|audio|canva|figma|design/.test(hay);
+    if (filterMode === "video") return /video|image|fal|runway|higgsfield|pixverse|openvideogen|heygen|invideo|varg|ghostviral|pictory|pollinations|remotion|hfspace|zerogpu|apipod|replicate|luma|kling|veo|minimax|eachlabs|51studio|clipflare|elevenlabs|audio|canva|figma|design/.test(hay);
     if (filterMode === "social") return /social|insta|instagram|facebook|meta|youtube|tiktok|twitter|reddit|linkedin|14all|adweave|telegram|whatsapp|discord|slack/.test(hay);
     if (filterMode === "dev") return m.category === "dev" || m.category === "data" || /github|vercel|cloudflare|supabase|neon|prisma|postgres|docker|sentry|playwright|linear|atlassian|gitmcp|context7/.test(hay);
     if (filterMode === "oauth") return m.auth_type && m.auth_type !== "none";
@@ -3971,37 +4000,55 @@ function renderMcpCards(filterMode, resetPage) {
     return true;
   });
   const slice = list.slice(0, window._mcpShowLimit);
+  window._mcpSelectedIds = window._mcpSelectedIds || new Set();
   let outHtml = slice.map(m => {
     const isAuth = m.auth_type && m.auth_type !== "none";
     const tier = m.pricing_tier || (!isAuth ? "free" : "paid");
-    const tierBadge = tier === "free"
-      ? `<span style="font-size:10px;font-weight:700;color:#34D399;background:rgba(52,211,153,0.14);padding:1px 6px;border-radius:6px">FREE</span>`
-      : (tier === "freemium"
-        ? `<span style="font-size:10px;font-weight:700;color:#38BDF8;background:rgba(56,189,248,0.14);padding:1px 6px;border-radius:6px">FREEMIUM</span>`
-        : `<span style="font-size:10px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.14);padding:1px 6px;border-radius:6px">PAID / OAUTH</span>`);
+    const tierBadge = tier === "daily_free"
+      ? `<span style="font-size:10px;font-weight:700;color:#22D3EE;background:rgba(34,211,238,0.16);padding:1px 6px;border-radius:6px">DAILY FREE</span>`
+      : (tier === "free"
+        ? `<span style="font-size:10px;font-weight:700;color:#34D399;background:rgba(52,211,153,0.14);padding:1px 6px;border-radius:6px">FREE</span>`
+        : (tier === "freemium"
+          ? `<span style="font-size:10px;font-weight:700;color:#38BDF8;background:rgba(56,189,248,0.14);padding:1px 6px;border-radius:6px">FREEMIUM</span>`
+          : `<span style="font-size:10px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.14);padding:1px 6px;border-radius:6px">PAID / OAUTH</span>`));
+    const isConnected = m.transport === "builtin" || (!isAuth && m.probed_ready) || (isAuth && !!m.has_token);
+    const statusColor = isConnected ? "#34D399" : (isAuth ? "#FBBF24" : "var(--muted)");
+    const statusBadge = m.transport === "builtin"
+      ? `<span class="badge-ok">Built-in</span>`
+      : (isAuth && !m.has_token)
+        ? `<span class="badge-err">Not Connected</span>`
+        : isConnected
+          ? `<span class="badge-ok">Connected</span>`
+          : "";
     const statusText = m.transport === "builtin"
       ? "Built-in Ready ✅"
       : (isAuth && !m.has_token)
-        ? (m.auth_type === "google_oauth" ? "Google OAuth Required · Tap Sign In" : (m.auth_type === "oauth_or_token" ? "OAuth / API Key Required" : "RFC 7591 OAuth · Tap Sign In"))
+        ? (m.auth_type === "google_oauth" ? "Not Connected · Tap Google Sign In" : (m.auth_type === "oauth_or_token" ? "Not Connected · OAuth / API Key Required" : "Not Connected · Chrome Sign In Required"))
         : (m.has_token && m.probed_ready)
           ? `Connected &amp; Verified ✅ (${m.tools_count || 0} tools)`
           : m.has_token
             ? "Connected · Token Saved ✅"
             : m.probed_ready
-              ? `Free MCP Verified ✅ (${m.tools_count || 0} tools)`
+              ? `Free Ready ✅ (${m.tools_count || 0} tools)`
               : m.transport === "stdio"
-                ? "CLI / Stdio MCP (Termux Bridge)"
-                : "Free Zero-Auth HTTP · Tap Probe";
+                ? "CLI / Stdio MCP (Tap Connect / Probe)"
+                : "Free Zero-Auth HTTP · Tap Connect / Probe";
+    const selChk = window._mcpSelectedIds.has(m.id);
+    const primaryLabel = (isConnected || m.probed_ready || m.has_token)
+      ? "Reconnect"
+      : (m.transport === "stdio" ? "Connect &amp; Probe" : (isAuth ? "Sign In (Chrome)" : "Connect &amp; Probe"));
     return `<div class="sub-card">
       <div style="display:flex;align-items:flex-start;gap:10px">
+        ${m.transport !== "builtin" ? `<input type="checkbox" ${selChk ? "checked" : ""} onchange="toggleMcpSelectUi('${esc(m.id)}',this.checked)" style="width:17px;height:17px;accent-color:#6366F1;margin-top:5px;cursor:pointer;flex-shrink:0" title="Select for multi-connect" />` : ""}
         ${mcpLogoSvg(m)}
         <div style="flex:1;min-width:0">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <b>${esc(m.name)}</b>
             ${tierBadge}
+            ${statusBadge}
             <span style="font-size:10px;color:#94A3B8;background:rgba(148,163,184,0.12);padding:1px 6px;border-radius:6px">${esc((m.category||"ai").toUpperCase())}</span>
           </div>
-          <div id="mcpst-${m.id}" style="font-size:11.5px;margin-top:2px;color:${m.signed_in ? '#34D399' : 'var(--muted)'}">${m.tools_count || 0} tools • ${statusText}</div>
+          <div id="mcpst-${m.id}" style="font-size:11.5px;margin-top:2px;color:${statusColor}">${m.tools_count || 0} tools • ${statusText}</div>
           ${m.description ? `<div style="font-size:11.5px;color:#CBD5E1;margin-top:4px;line-height:1.38;white-space:normal">${esc(m.description)}</div>` : ""}
         </div>
         <label class="switch"><input type="checkbox" ${m.enabled ? "checked" : ""} onchange="toggleMcpUi('${esc(m.id)}',this.checked)"><span class="slider"></span></label>
@@ -4009,8 +4056,10 @@ function renderMcpCards(filterMode, resetPage) {
       ${m.transport !== "builtin" ? `
       <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all">${esc(m.command_or_url || "")}</div>
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
-        ${m.transport !== "stdio" ? `<button class="btn-ind" onclick="connectMcpAuthUi('${esc(m.id)}')">${m.has_token ? 'Reconnect (Chrome)' : (isAuth ? 'Sign In (Chrome)' : 'Connect &amp; Probe')}</button>` : ""}
-        ${isAuth ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Bearer / API Key</button>` : ""}
+        <button class="btn-ind" onclick="${m.transport === "stdio" ? `probeMcpNow('${esc(m.id)}')` : `connectMcpAuthUi('${esc(m.id)}')`}">${primaryLabel}</button>
+        ${(isAuth || m.has_token) ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Switch / Token</button>` : ""}
+        <button class="btn-ghost" onclick="cloneMcpAccountUi('${esc(m.id)}','${esc(m.name)}')">+ Add Account</button>
+        ${(m.has_token || m.probed_ready || isConnected) ? `<button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(251,113,133,0.35)" onclick="disconnectMcpUi('${esc(m.id)}')">Disconnect</button>` : ""}
         <button class="btn-ghost" onclick="probeMcpNow('${esc(m.id)}')">Probe Tools</button>
       </div>
       <div id="mcptok-${m.id}" style="display:none;margin-top:8px">
@@ -4138,6 +4187,80 @@ function probeMcpNow(sid) {
   if (el) el.textContent = "Probing tools/list...";
   callBridge("probeMcpAsync", sid);
 }
+
+function updateMcpBatchBtn() {
+  window._mcpSelectedIds = window._mcpSelectedIds || new Set();
+  const btn = document.getElementById("btnMcpBatchConnect");
+  if (btn) btn.textContent = "⚡ Connect Selected (" + window._mcpSelectedIds.size + ")";
+}
+
+function toggleMcpSelectUi(sid, checked) {
+  window._mcpSelectedIds = window._mcpSelectedIds || new Set();
+  if (checked) window._mcpSelectedIds.add(sid);
+  else window._mcpSelectedIds.delete(sid);
+  updateMcpBatchBtn();
+}
+
+function selectDailyFreeMcpsUi() {
+  window._mcpSelectedIds = window._mcpSelectedIds || new Set();
+  const targets = ["pixverse", "pollinations_hosted", "pollinations_ffmpeg", "openvideogen", "hfspace_video", "huggingface", "heygen", "invideo", "varg", "varg_skills", "ghostviral", "pictory", "pollinations_mcp"];
+  (state.mcp_servers || []).forEach(m => {
+    if (targets.includes(m.id) || (m.pricing_tier || "") === "daily_free") window._mcpSelectedIds.add(m.id);
+  });
+  renderMcpCards("daily_free", true);
+  updateMcpBatchBtn();
+  showToast("Selected " + window._mcpSelectedIds.size + " Daily-Free Video/AI MCPs!");
+}
+
+function clearMcpSelectionUi() {
+  window._mcpSelectedIds = new Set();
+  renderMcpCards(window._mcpFilterMode || "all", false);
+  updateMcpBatchBtn();
+}
+
+function connectSelectedMcpsUi() {
+  const ids = Array.from(window._mcpSelectedIds || []);
+  if (!ids.length) {
+    showToast("Check 1+ MCPs first or tap Select Daily-Free Video Pack!");
+    return;
+  }
+  showToast("Connecting " + ids.length + " MCPs in parallel...");
+  ids.forEach((sid, idx) => {
+    const srv = (state.mcp_servers || []).find(x => x.id === sid);
+    setTimeout(() => {
+      if (srv && (srv.transport === "stdio" || (!srv.auth_type || srv.auth_type === "none"))) {
+        probeMcpNow(sid);
+      } else {
+        connectMcpAuthUi(sid);
+      }
+    }, idx * 250);
+  });
+}
+
+function disconnectMcpUi(sid) {
+  const raw = callBridge("disconnectMcp", sid);
+  if (raw) { try { state.mcp_servers = JSON.parse(raw); } catch (e) {} }
+  else {
+    const b = callBridge("bootstrap");
+    if (b) { try { state.mcp_servers = JSON.parse(b).mcp_servers || state.mcp_servers; } catch (e) {} }
+  }
+  renderMcpCards(window._mcpFilterMode || "all", false);
+  renderSettingsHome();
+  showToast("Disconnected " + sid);
+}
+
+function cloneMcpAccountUi(sid, nm) {
+  const label = prompt("Optional label for extra " + (nm || sid) + " account (daily free limit):", "Account 2");
+  if (label === null) return;
+  const raw = callBridge("cloneMcpAccount", sid, label || "Account 2");
+  if (raw) { try { state.mcp_servers = JSON.parse(raw); } catch (e) {} }
+  const sIn = document.getElementById("mcpSearchIn");
+  if (sIn) sIn.value = sid.replace(/__acc\d+$/, "");
+  renderMcpCards(window._mcpFilterMode || "all", true);
+  renderSettingsHome();
+  showToast("Added extra account slot for " + (nm || sid) + "!");
+}
+
 window.onMcpProbed = function(sid, res) {
   const raw = callBridge("bootstrap");
   if (raw) {
@@ -4148,11 +4271,19 @@ window.onMcpProbed = function(sid, res) {
   }
   const el = document.getElementById("mcpst-" + sid);
   if (el && res) {
+    const srv = (state.mcp_servers || []).find(x => x.id === sid);
+    const isAuth = srv && srv.auth_type && srv.auth_type !== "none";
+    const hasTok = !!(srv && srv.has_token) || !!(res && res.signed_in);
     const tCnt = res.tools_count || 0;
-    el.textContent = res.ok
-      ? (tCnt ? `Connected & Verified ✅ (${tCnt} tools)` : `Connected ✅ (HTTP ${res.status || 200})`)
-      : (`Status ${res.status || "Err"}: ` + (res.error || res.message || "Check Auth"));
-    el.style.color = res.ok ? "#34D399" : "#F87171";
+    if (res.ok && isAuth && !hasTok) {
+      el.textContent = "Reachable (HTTP " + (res.status || 200) + ") · Not Connected (Sign In Required)";
+      el.style.color = "#FBBF24";
+    } else {
+      el.textContent = res.ok
+        ? (tCnt ? `Connected & Verified ✅ (${tCnt} tools)` : `Connected ✅ (HTTP ${res.status || 200})`)
+        : (`Status ${res.status || "Err"}: ` + (res.error || res.message || "Check Auth"));
+      el.style.color = res.ok ? "#34D399" : "#F87171";
+    }
   }
 };
 function openAccountExternalSignIn() {
@@ -4321,6 +4452,7 @@ function renderProviderCatalogList(query) {
       <button class="btn-ghost" onclick="testProv('${p.id}')">Test</button>
       <button class="btn-ghost" onclick="loadProvModels('${p.id}')">Sync Live</button>
       <button class="btn-ghost" onclick="showProvModelsModal('${p.id}')">View ${(p.models_count || (p.models||[]).length)} Models</button>
+      ${p.connected ? `<button class="btn-ghost" onclick="reconnectProvUi('${p.id}','${esc(p.auth_type||"")}')">Reconnect</button>` : ""}
       ${String(p.auth_type || "").includes("oauth") ? `<button class="btn-ind" onclick="launchExternalAuth('${p.id}')">Sign In (Default Browser)</button>` : ""}
     </div>
     <div id="pinl-${p.id}" style="display:none;margin-top:8px">
@@ -4429,6 +4561,49 @@ function snapshotBrowserToChat() {
   if (raw) {
     appendMessageDom({ role: "assistant", steps: [{ tool: "browser_action", args: { op: "snapshot" }, output: raw, preview: raw }], content: "Live browser DOM snapshot captured. Tell me what action to run next or I can automate it directly." });
   }
+}
+function reconnectProvUi(pid, authType) {
+  showToast("Reconnecting " + pid + "...");
+  loadProvModels(pid);
+  testProv(pid);
+  if (String(authType || "").includes("oauth")) launchExternalAuth(pid);
+}
+function saveBrowserSessionNow() {
+  const u = (document.getElementById("brUrl").value || "").trim();
+  let res = {};
+  try { res = JSON.parse(callBridge("saveBrowserSessionCookies", u, "") || "{}"); } catch (e) {}
+  if (res && res.ok) {
+    showToast("Saved " + (res.cookies_count || 0) + " cookies for " + (res.domain || "site") + " (Bg Ready)");
+  } else {
+    showToast((res && res.error) || "Open an https:// site first to save session");
+  }
+}
+function clearBrowserSiteCookiesUi(dom) {
+  callBridge("clearBrowserSiteCookies", dom || "");
+  showToast(dom ? ("Cleared cookies for " + dom) : "Cleared all browser site cookies");
+}
+function openBrowserSavedSitesSheet() {
+  let sites = [];
+  try { sites = JSON.parse(callBridge("listBrowserSavedSites") || "[]"); } catch (e) {}
+  document.getElementById("sheetTitle").textContent = "Saved Browser Sessions (Bg Vault)";
+  document.getElementById("sheetBody").innerHTML = `
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Sign in once inside Built-In Browser and tap <b>Save Session (Bg)</b>. Saved cookies persist across restarts so Jarvis runs headless tasks in the background. <i>(Google Flow labs.google/fx blocks WebView login; use Pollinations/PixVerse/Chrome OAuth.)</i></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://platform.pixverse.ai/')">PixVerse</button>
+      <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://enter.pollinations.ai/')">Pollinations</button>
+      <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://klingai.com/')">Kling</button>
+      <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://app.heygen.com/')">HeyGen</button>
+      <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://huggingface.co/login')">HuggingFace</button>
+    </div>
+    ${sites.length ? sites.map(s => `<div class="sub-card" style="padding:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div style="min-width:0;flex:1"><b>${esc(s.domain || s.url)}</b><div style="font-size:11px;color:#34D399">${s.cookies_count || 0} cookies • Headless ready</div></div>
+        <button class="btn-ind" style="padding:6px 10px;font-size:11.5px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('${esc(s.url || ("https://" + (s.domain||"")))}')">Open</button>
+        <button class="btn-ghost" style="padding:6px 10px;font-size:11.5px" onclick="clearBrowserSiteCookiesUi('${esc(s.domain || s.url || "")}');openBrowserSavedSitesSheet()">Clear</button>
+      </div>
+    </div>`).join("") : `<div class="sub-card" style="color:var(--muted)">No saved sites yet. Tap a site above, sign in, and tap 🔒 Save Session (Bg).</div>`}
+    ${sites.length ? `<button class="btn-ghost" style="width:100%;margin-top:8px;color:#FDA4AF" onclick="clearBrowserSiteCookiesUi('');openBrowserSavedSitesSheet()">Clear All Saved Cookies</button>` : ""}`;
+  document.getElementById("bottomSheet").classList.add("open");
 }
 window.onBrowserUrlChange = function(u) { if (u && !u.startsWith("data:")) document.getElementById("brUrl").value = u; };
 

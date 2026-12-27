@@ -46,6 +46,32 @@ def _find_agy_bin() -> str:
     return find_agy_binary()
 
 
+def _enriched_mcp_list(db_inst: JarvisDatabase, vault_inst: SecretVault) -> list[dict[str, Any]]:
+    settings = db_inst.get_all_settings()
+    gh_tok = str(vault_inst.get_platform_secret("github").get("token") or (vault_inst.get_oauth_token("github_oauth") or {}).get("access_token") or "")
+    google_tok = str((vault_inst.get_oauth_token("google_oauth") or {}).get("access_token") or "")
+    out = []
+    for m in db_inst.list_mcp_servers():
+        sid = str(m.get("id") or "")
+        auth_type = str(m.get("auth_type") or "none")
+        transport = str(m.get("transport") or "http")
+        tok = str(vault_inst.get_platform_secret(f"mcp:{sid}").get("token") or "")
+        if not tok and sid == "github":
+            tok = gh_tok
+        if not tok and (sid.startswith("google_") or sid == "stitch"):
+            tok = google_tok
+        has_tok = bool(tok)
+        raw_probed = bool(settings.get(f"mcp_probed:{sid}", ""))
+        probed_live = (transport == "builtin") or (raw_probed and (auth_type == "none" or has_tok))
+        out.append({
+            **m,
+            "has_token": has_tok,
+            "probed_ready": probed_live,
+            "signed_in": (transport == "builtin") or has_tok or (transport == "http" and auth_type == "none" and probed_live),
+        })
+    return out
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 18765,
@@ -167,7 +193,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.4.0",
+                        "bridge_version": "8.4.1",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -185,7 +211,7 @@ def create_server(
                         "languages": LANGUAGE_CATALOG,
                         "memories": db_inst.list_memories(),
                         "notes": db_inst.list_notes(),
-                        "mcp_servers": db_inst.list_mcp_servers(),
+                        "mcp_servers": _enriched_mcp_list(db_inst, vault_inst),
                         "saved_accounts": db_inst.list_saved_accounts(),
                         "skills": db_inst.list_skills(),
                         "skills_catalog_stats": get_skills_catalog_summary().get("stats", {}),
@@ -552,16 +578,28 @@ def create_server(
                     if act == "toggle":
                         db_inst.toggle_mcp_server(sid, bool(body.get("enabled", True)))
                     elif act == "token":
-                        vault_inst.set_platform_secret(f"mcp:{sid}", {"token": body.get("token", "")})
+                        tv = str(body.get("token", "")).strip()
+                        if tv:
+                            vault_inst.set_platform_secret(f"mcp:{sid}", {"token": tv})
+                        else:
+                            vault_inst.clear_platform_secret(f"mcp:{sid}", "token")
+                            db_inst.set_setting(f"mcp_probed:{sid}", "")
+                    elif act == "disconnect":
+                        db_inst.disconnect_mcp_server(sid, vault=vault_inst)
+                    elif act == "clone":
+                        db_inst.clone_mcp_server(sid, str(body.get("label") or ""))
                     elif act == "register":
-                        db_inst.register_mcp_server(
+                        new_id = db_inst.register_mcp_server(
                             sid or f"custom_{int(time.time())}",
                             body["name"],
                             body.get("transport", "http"),
                             body["command_or_url"],
                             env={"auth_type": "oauth_or_token", "oauth_url": body.get("oauth_url", "")},
+                            allow_unique=True,
                         )
-                    self._send_json(200, {"ok": True, "mcp_servers": db_inst.list_mcp_servers()})
+                        if str(body.get("token") or "").strip():
+                            vault_inst.set_platform_secret(f"mcp:{new_id}", {"token": str(body["token"]).strip()})
+                    self._send_json(200, {"ok": True, "mcp_servers": _enriched_mcp_list(db_inst, vault_inst)})
                     return
 
                 if path == "/api/skills-catalog/activate":

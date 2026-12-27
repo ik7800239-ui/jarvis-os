@@ -32,6 +32,7 @@ import android.speech.tts.TextToSpeech;
 import android.util.Base64;
 import android.view.View;
 import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
@@ -58,6 +59,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -92,7 +94,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private volatile String pendingPkceState = "";
     private volatile String pendingPkceRedirectUri = LOOPBACK_REDIRECT_URI;
     private volatile String pendingPkceScope = "";
-    private volatile JSONObject pendingMcpOAuth = null;
+    private final ConcurrentHashMap<String, JSONObject> pendingMcpOAuthMap = new ConcurrentHashMap<>();
+    private volatile JSONObject lastPendingMcpOAuth = null;
+    private volatile String lastBrowserUrl = "";
     private volatile java.net.ServerSocket activeLoopbackSocket = null;
     private volatile java.net.ServerSocket activeBridgeSetupSocket = null;
     private volatile java.net.ServerSocket activeMediaSocket = null;
@@ -123,9 +127,14 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(Color.parseColor("#0B1020"));
 
-        // Secondary Self-Controlling Built-In WebView Browser (strictly non-auth browsing)
+        // Secondary Self-Controlling Built-In WebView Browser (Persistent Cookies + Headless Automation)
         browserWeb = new WebView(this);
         browserWeb.setVisibility(View.GONE);
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setAcceptThirdPartyCookies(browserWeb, true);
+        } catch (Throwable ignored) {}
         WebSettings bs = browserWeb.getSettings();
         bs.setJavaScriptEnabled(true);
         bs.setDomStorageEnabled(true);
@@ -134,6 +143,17 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (url != null && url.startsWith("http")) {
+                    lastBrowserUrl = url;
+                    try {
+                        CookieManager cm = CookieManager.getInstance();
+                        cm.flush();
+                        String ck = cm.getCookie(url);
+                        if (ck != null && !ck.trim().isEmpty()) {
+                            recordBrowserSavedSite(url, ck);
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 uiWeb.post(() -> uiWeb.evaluateJavascript("window.onBrowserUrlChange && window.onBrowserUrlChange(" + JSONObject.quote(url) + ");", null));
             }
         });
@@ -945,6 +965,36 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
     }
 
+    private void recordBrowserSavedSite(String url, String cookieHeader) {
+        try {
+            if (url == null || !url.startsWith("http")) return;
+            String host = Uri.parse(url).getHost();
+            String dom = host != null ? host.trim().toLowerCase(Locale.US) : "";
+            if (dom.isEmpty()) return;
+            int cnt = 0;
+            if (cookieHeader != null && !cookieHeader.trim().isEmpty()) {
+                for (String p : cookieHeader.split(";")) {
+                    if (p != null && p.trim().contains("=")) cnt++;
+                }
+            }
+            JSONArray cur = new JSONArray(db.getSetting("browser_saved_sites", "[]"));
+            JSONArray out = new JSONArray();
+            out.put(new JSONObject()
+                    .put("domain", dom)
+                    .put("url", url)
+                    .put("cookies_count", cnt)
+                    .put("headless_ready", cnt > 0)
+                    .put("updated_at", System.currentTimeMillis() / 1000L));
+            for (int i = 0; i < cur.length(); i++) {
+                JSONObject it = cur.optJSONObject(i);
+                if (it == null) continue;
+                String d = it.optString("domain", "").trim().toLowerCase(Locale.US);
+                if (!d.isEmpty() && !d.equals(dom)) out.put(it);
+            }
+            db.setSetting("browser_saved_sites", out.toString());
+        } catch (Throwable ignored) {}
+    }
+
     private void launchExternalBrowserUrl(String url) {
         if (url == null || url.trim().isEmpty()) return;
         mainHandler.post(() -> {
@@ -1437,6 +1487,104 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
 
         @JavascriptInterface
+        public String disconnectMcp(String sid) {
+            try {
+                db.disconnectMcpServer(sid);
+                return db.listMcpServers().toString();
+            } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String cloneMcpAccount(String sid, String label) {
+            try { return db.cloneMcpAccount(sid, label).toString(); } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String saveBrowserSessionCookies(String rawUrl, String cookieHeader) {
+            try {
+                String useUrl = (rawUrl != null && !rawUrl.trim().isEmpty()) ? rawUrl.trim() : lastBrowserUrl;
+                if (useUrl.isEmpty() || !useUrl.startsWith("http")) {
+                    return "{\"ok\":false,\"error\":\"Open a website URL first before saving cookies.\"}";
+                }
+                CookieManager cm = CookieManager.getInstance();
+                if (cookieHeader != null && !cookieHeader.trim().isEmpty()) {
+                    for (String part : cookieHeader.split(";")) {
+                        String p = part.trim();
+                        if (!p.isEmpty() && p.contains("=")) cm.setCookie(useUrl, p);
+                    }
+                }
+                cm.flush();
+                String ck = cm.getCookie(useUrl);
+                recordBrowserSavedSite(useUrl, ck == null ? "" : ck);
+                String host = Uri.parse(useUrl).getHost();
+                int cnt = (ck == null || ck.trim().isEmpty()) ? 0 : ck.split(";").length;
+                return new JSONObject().put("ok", true)
+                        .put("domain", host == null ? useUrl : host)
+                        .put("cookies_count", cnt)
+                        .put("saved_sites", new JSONArray(listBrowserSavedSites())).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public String listBrowserSavedSites() {
+            try {
+                JSONArray rawArr = new JSONArray(db.getSetting("browser_saved_sites", "[]"));
+                JSONArray out = new JSONArray();
+                CookieManager cm = CookieManager.getInstance();
+                for (int i = 0; i < rawArr.length(); i++) {
+                    JSONObject item = rawArr.optJSONObject(i);
+                    if (item == null) continue;
+                    String dom = item.optString("domain", "");
+                    String liveCk = !dom.isEmpty() ? cm.getCookie("https://" + dom) : "";
+                    int cnt = (liveCk != null && !liveCk.trim().isEmpty()) ? liveCk.split(";").length : item.optInt("cookies_count", 0);
+                    item.put("cookies_count", cnt);
+                    item.put("headless_ready", cnt > 0);
+                    out.put(item);
+                }
+                return out.toString();
+            } catch (Exception e) { return "[]"; }
+        }
+
+        @JavascriptInterface
+        public String clearBrowserSiteCookies(String hostOrUrl) {
+            try {
+                String cleanHost = hostOrUrl == null ? "" : hostOrUrl.trim().toLowerCase(Locale.US);
+                if (cleanHost.startsWith("http")) {
+                    String h = Uri.parse(cleanHost).getHost();
+                    if (h != null) cleanHost = h.toLowerCase(Locale.US);
+                }
+                CookieManager cm = CookieManager.getInstance();
+                if (cleanHost.isEmpty()) {
+                    cm.removeAllCookies(null);
+                    cm.flush();
+                    db.setSetting("browser_saved_sites", "[]");
+                } else {
+                    String rawCk = cm.getCookie("https://" + cleanHost);
+                    if (rawCk != null) {
+                        for (String p : rawCk.split(";")) {
+                            int eq = p.indexOf('=');
+                            if (eq > 0) {
+                                String nm = p.substring(0, eq).trim();
+                                cm.setCookie("https://" + cleanHost, nm + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
+                            }
+                        }
+                    }
+                    cm.flush();
+                    JSONArray cur = new JSONArray(db.getSetting("browser_saved_sites", "[]"));
+                    JSONArray kept = new JSONArray();
+                    for (int i = 0; i < cur.length(); i++) {
+                        JSONObject it = cur.optJSONObject(i);
+                        if (it != null && !it.optString("domain", "").toLowerCase(Locale.US).contains(cleanHost)) kept.put(it);
+                    }
+                    db.setSetting("browser_saved_sites", kept.toString());
+                }
+                return new JSONObject().put("ok", true).put("saved_sites", new JSONArray(listBrowserSavedSites())).toString();
+            } catch (Exception e) { return "{\"ok\":false}"; }
+        }
+
+        @JavascriptInterface
         public void probeMcpAsync(String sid) {
             new Thread(() -> {
                 JSONObject res = engine.callMcpServer(sid, "tools/list", "", new JSONObject());
@@ -1456,7 +1604,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     return;
                 }
                 if ("browser_oauth".equals(mode) && !prep.optString("auth_url", "").isEmpty()) {
-                    pendingMcpOAuth = prep;
+                    String stKey = prep.optString("state", "");
+                    if (!stKey.isEmpty()) pendingMcpOAuthMap.put(stKey, prep);
+                    lastPendingMcpOAuth = prep;
                     openExternalAuthUrl(prep.optString("auth_url"), "mcp:" + sid);
                     mainHandler.post(() -> uiWeb.evaluateJavascript(
                             "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + ",{\"ok\":true,\"mode\":\"browser_oauth\",\"message\":\"Opened OAuth in Chrome — returning automatically...\"});", null));
@@ -2508,8 +2658,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             });
         }
 
-        private void startLoopbackReceiver(String prov, int port) {
+        private synchronized void startLoopbackReceiver(String prov, int port) {
             try {
+                if (activeLoopbackSocket != null && !activeLoopbackSocket.isClosed() && activeLoopbackSocket.getLocalPort() == port) {
+                    return;
+                }
                 if (activeLoopbackSocket != null && !activeLoopbackSocket.isClosed()) {
                     activeLoopbackSocket.close();
                 }
@@ -2583,7 +2736,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                                     s.close();
                                     continue;
                                 }
-                                JSONObject pend = pendingMcpOAuth;
+                                JSONObject pend = (st != null && !st.isEmpty()) ? pendingMcpOAuthMap.remove(st) : null;
+                                if (pend == null && st != null && !st.isEmpty()) {
+                                    String rawSt = db.getSetting("mcp_pending_state:" + st, "").trim();
+                                    if (rawSt.startsWith("{")) pend = new JSONObject(rawSt);
+                                }
+                                if (pend == null) pend = lastPendingMcpOAuth;
                                 if (pend == null) {
                                     String rawPend = db.getSetting("pending_mcp_oauth_json", "").trim();
                                     if (rawPend.startsWith("{")) pend = new JSONObject(rawPend);
@@ -2598,8 +2756,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                                 } else if (!expectedState.isEmpty() && st != null && !st.isEmpty() && !expectedState.equals(st)) {
                                     exRes = new JSONObject().put("ok", false).put("error", "OAuth state mismatch");
                                 } else {
-                                    pendingMcpOAuth = null;
-                                    db.setSetting("pending_mcp_oauth_json", "");
+                                    if (st != null && !st.isEmpty()) db.setSetting("mcp_pending_state:" + st, "");
+                                    if (lastPendingMcpOAuth == pend) lastPendingMcpOAuth = null;
+                                    if (pendingMcpOAuthMap.isEmpty()) db.setSetting("pending_mcp_oauth_json", "");
                                     exRes = engine.exchangeMcpOAuthCode(pend, code);
                                 }
                                 boolean ok = exRes.optBoolean("ok", false);
@@ -2628,7 +2787,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                                     uiWeb.evaluateJavascript("window.onMcpProbed && window.onMcpProbed(" + JSONObject.quote(fSid) + "," + fExRes.toString() + ");", null);
                                     uiWeb.evaluateJavascript("window.onExternalAuthCompleted && window.onExternalAuthCompleted(" + JSONObject.quote("mcp:" + fSid) + "," + ok + "," + JSONObject.quote(fMsg) + ");", null);
                                 });
-                                break;
+                                if (pendingMcpOAuthMap.isEmpty()) break;
+                                continue;
                             }
 
                             java.io.OutputStream os = s.getOutputStream();

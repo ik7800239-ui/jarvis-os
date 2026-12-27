@@ -17,6 +17,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import shutil
 import signal
 import socketserver
@@ -162,6 +163,9 @@ class JarvisDesktopBridge:
             "getBrowserConsoleLogs": self.get_browser_console_logs,
             "showEmbeddedBrowser": self.show_embedded_browser,
             "browserExec": self.browser_exec,
+            "saveBrowserSessionCookies": self.save_browser_session_cookies,
+            "listBrowserSavedSites": self.list_browser_saved_sites,
+            "clearBrowserSiteCookies": self.clear_browser_site_cookies,
             "installGitToolAsync": self.install_git_tool_async,
             "saveProviderKeys": self.save_provider_keys,
             "searchCatalog": self.search_catalog,
@@ -175,6 +179,8 @@ class JarvisDesktopBridge:
             "toggleMcpServer": self.toggle_mcp_server,
             "saveMcpToken": self.save_mcp_token,
             "addCustomMcp": self.add_custom_mcp,
+            "disconnectMcp": self.disconnect_mcp,
+            "cloneMcpAccount": self.clone_mcp_account,
             "probeMcpAsync": self.probe_mcp_async,
             "connectMcpAuthAsync": self.connect_mcp_auth_async,
             "searchLiveMcpRegistryAsync": self.search_live_mcp_registry_async,
@@ -395,16 +401,18 @@ class JarvisDesktopBridge:
                 tok = gh_tok
             if not tok and (sid.startswith("google_") or sid == "stitch"):
                 tok = google_tok
-            probed_live = (transport == "builtin") or bool(settings.get(f"mcp_probed:{sid}", ""))
+            has_tok = bool(tok)
+            raw_probed = bool(settings.get(f"mcp_probed:{sid}", ""))
+            probed_live = (transport == "builtin") or (raw_probed and (auth_type == "none" or has_tok))
             out.append({
                 **m,
                 "enabled": bool(m.get("enabled", 1)),
                 "auth_type": auth_type,
                 "oauth_url": meta.get("oauth_url", ""),
                 "pricing_tier": meta.get("pricing_tier", "free" if auth_type == "none" else "freemium"),
-                "has_token": bool(tok),
+                "has_token": has_tok,
                 "probed_ready": probed_live,
-                "signed_in": (transport == "builtin") or bool(tok) or (transport == "http" and auth_type == "none" and probed_live),
+                "signed_in": (transport == "builtin") or has_tok or (transport == "http" and auth_type == "none" and probed_live),
             })
         return out
 
@@ -781,42 +789,73 @@ class JarvisDesktopBridge:
     def save_mcp_token(self, sid: str = "", token: str = "") -> None:
         if sid:
             val = str(token or "").strip()
-            self.vault.set_platform_secret(f"mcp:{sid}", {"token": val})
-            if not val:
+            if val:
+                self.vault.set_platform_secret(f"mcp:{sid}", {"token": val})
+            else:
+                self.vault.clear_platform_secret(f"mcp:{sid}", "token")
                 self.db.set_setting(f"mcp_probed:{sid}", "")
 
     def add_custom_mcp(self, name: str = "", url: str = "", auth_url: str = "", token: str = "") -> str:
-        sid = "custom_" + uuid.uuid4().hex[:8]
-        tr = "http" if str(url or "").strip().startswith(("http://", "https://")) else "stdio"
-        env = {"auth_type": "oauth_or_token" if (auth_url or token) else "none", "oauth_url": str(auth_url or "")}
-        self.db.register_mcp_server(sid, str(name or "Custom MCP"), tr, str(url or ""), env=env, enabled=True)
+        slug = re.sub(r"[^a-z0-9]+", "_", str(name or "custom").lower()).strip("_")[:20] or "custom"
+        sid = self.db.register_mcp_server(
+            f"mcp_{slug}",
+            str(name or "Custom MCP"),
+            "http" if str(url or "").strip().startswith(("http://", "https://")) else "stdio",
+            str(url or ""),
+            env={"auth_type": "oauth_or_token" if (auth_url or token) else "none", "oauth_url": str(auth_url or "")},
+            enabled=True,
+            allow_unique=True,
+        )
         if str(token or "").strip():
             self.vault.set_platform_secret(f"mcp:{sid}", {"token": str(token).strip()})
+        return json.dumps(self._enriched_mcp_servers(), ensure_ascii=False)
+
+    def disconnect_mcp(self, sid: str = "") -> str:
+        self.db.disconnect_mcp_server(str(sid or ""), vault=self.vault)
+        return json.dumps(self._enriched_mcp_servers(), ensure_ascii=False)
+
+    def clone_mcp_account(self, sid: str = "", label: str = "") -> str:
+        self.db.clone_mcp_server(str(sid or ""), str(label or ""))
         return json.dumps(self._enriched_mcp_servers(), ensure_ascii=False)
 
     def probe_mcp_async(self, sid: str = "") -> None:
         def _worker() -> None:
             mcps = {m["id"]: m for m in self._enriched_mcp_servers()}
             srv = mcps.get(str(sid))
+            has_tok = False
             if not srv:
                 res = {"ok": False, "error": "Unknown MCP server"}
             elif srv.get("transport") == "builtin":
                 res = {"ok": True, "status": 200, "tools": srv.get("tools_count", 0)}
+                has_tok = True
             elif srv.get("transport") == "stdio":
-                res = call_stdio_mcp(srv.get("command_or_url", ""), "tools/list", {})
+                tok_s = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+                res = call_stdio_mcp(srv.get("command_or_url", ""), "tools/list", {}, token=tok_s)
+                has_tok = bool(tok_s)
             else:
                 tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
                 if not tok and srv.get("auth_type") == "google_oauth":
                     tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
+                has_tok = bool(tok)
                 res = call_http_mcp(srv.get("command_or_url", ""), "tools/list", {}, bearer_token=tok)
             tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
             rpc_err = bool(isinstance(res, dict) and res.get("error"))
             ok = bool(res.get("ok", not rpc_err) and int(res.get("status") or 200) < 400 and not rpc_err)
-            if ok:
-                cnt = len(tools_arr) if tools_arr else int(srv.get("tools_count") or 0)
+            auth_type = str((srv or {}).get("auth_type") or "none")
+            tr = str((srv or {}).get("transport") or "http")
+            actually_authed = (tr == "builtin") or has_tok or (auth_type == "none")
+            res["signed_in"] = ok and actually_authed
+            if ok and actually_authed:
+                cnt = len(tools_arr) if tools_arr else int((srv or {}).get("tools_count") or 0)
                 if tools_arr:
                     self.db.update_mcp_tools_count(str(sid), len(tools_arr))
                 self.db.set_setting(f"mcp_probed:{sid}", str(cnt))
+                res["tools_count"] = cnt
+                res["ok"] = True
+            elif ok:
+                # Reachable unauthenticated (e.g. HuggingFace anonymous mode) -> NOT signed in!
+                cnt = len(tools_arr) if tools_arr else int((srv or {}).get("tools_count") or 0)
+                self.db.set_setting(f"mcp_probed:{sid}", "")
                 res["tools_count"] = cnt
                 res["ok"] = True
             else:
@@ -826,7 +865,7 @@ class JarvisDesktopBridge:
         self._run_bg(_worker)
 
     def connect_mcp_auth_async(self, sid: str = "") -> None:
-        """One-tap Jarvis-AI style MCP connector (Zero-Auth, Google OAuth, GitHub, or RFC 7591 Browser PKCE)."""
+        """One-tap Jarvis-AI style MCP connector (Zero-Auth, Stdio Probe, Google OAuth, or RFC 7591 / CIMD PKCE)."""
         def _worker() -> None:
             msid = str(sid or "").strip()
             mcps = {m["id"]: m for m in self._enriched_mcp_servers()}
@@ -840,6 +879,26 @@ class JarvisDesktopBridge:
                 self.db.toggle_mcp_server(msid, True)
                 self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "tools_count": srv.get("tools_count", 0), "message": f"{srv.get('name', msid)} ready!"})
                 return
+            if srv.get("transport") == "stdio":
+                tok_s = self.vault.get_platform_secret(f"mcp:{msid}").get("token", "")
+                if auth_type != "none" and not tok_s:
+                    if srv.get("oauth_url"):
+                        open_url_in_external_browser(str(srv["oauth_url"]))
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "auth_url": srv.get("oauth_url", ""), "message": "Paste API Key / Env Token below (or run via Termux Bridge)."})
+                    return
+                pr = call_stdio_mcp(cmd_url, "tools/list", {}, token=tok_s)
+                t_arr = pr.get("result", {}).get("tools", []) if isinstance(pr.get("result"), dict) else []
+                ok_s = bool(pr.get("ok", not pr.get("error")) and not pr.get("error"))
+                if ok_s:
+                    cnt = len(t_arr) if t_arr else int(srv.get("tools_count") or 0)
+                    if t_arr:
+                        self.db.update_mcp_tools_count(msid, len(t_arr))
+                    self.db.toggle_mcp_server(msid, True)
+                    self.db.set_setting(f"mcp_probed:{msid}", str(cnt))
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "signed_in": True, "tools_count": cnt, "message": f"Connected Stdio MCP ({cnt} tools)!"})
+                else:
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "direct_open", "error": pr.get("error") or "Stdio probe failed — ensure npx/uvx installed."})
+                return
             if auth_type == "none" and srv.get("transport") == "http":
                 res = call_http_mcp(cmd_url, "tools/list", {})
                 tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
@@ -849,7 +908,7 @@ class JarvisDesktopBridge:
                     cnt = len(tools_arr) if tools_arr else int(srv.get("tools_count") or 0)
                     self.db.toggle_mcp_server(msid, True)
                     self.db.set_setting(f"mcp_probed:{msid}", str(cnt))
-                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "tools_count": cnt, "message": f"{srv.get('name', msid)} ready ({cnt} tools)"})
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "signed_in": True, "tools_count": cnt, "message": f"{srv.get('name', msid)} ready ({cnt} tools)"})
                     return
                 if int(res.get("status") or 0) not in (401, 403):
                     self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "direct_open", "error": res.get("error") or f"HTTP {res.get('status')}"})
@@ -875,7 +934,13 @@ class JarvisDesktopBridge:
                 self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "message": "Opened GitHub token page in browser — paste token once generated."})
                 return
             if srv.get("transport") == "http" and cmd_url.startswith("http"):
-                prep = prepare_mcp_oauth_pkce(msid, cmd_url, redirect_uri="http://127.0.0.1:48123/oauth/mcp-callback")
+                prep = prepare_mcp_oauth_pkce(
+                    msid, cmd_url,
+                    redirect_uri="http://127.0.0.1:48123/oauth/mcp-callback",
+                    auth_type=auth_type,
+                    oauth_url=str(srv.get("oauth_url") or ""),
+                    force_oauth=(auth_type != "none"),
+                )
                 if prep.get("mode") == "direct_open":
                     self.db.toggle_mcp_server(msid, True)
                     self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "message": "Connected directly (no OAuth needed)!"})
@@ -895,10 +960,13 @@ class JarvisDesktopBridge:
                             cnt = len(t_arr) if t_arr else int(srv.get("tools_count") or 0)
                             self.db.set_setting(f"mcp_probed:{msid}", str(cnt))
                         cb["tools_count"] = len(t_arr)
+                        cb["signed_in"] = True
                         cb["message"] = f"Connected & token saved ({len(t_arr)} tools)!" if t_arr else "Connected & token saved!"
                     self.emit_callback("onMcpProbed", msid, cb)
                     self.emit_callback("onExternalAuthCompleted", f"mcp:{msid}", bool(cb.get("ok")), cb.get("message") or cb.get("error") or "Done")
                     return
+                if prep.get("mode") == "token_required" and prep.get("auth_url"):
+                    open_url_in_external_browser(str(prep["auth_url"]))
                 self.emit_callback("onMcpAuthDone", msid, prep)
                 return
             self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "message": "Paste token or configure command."})
@@ -1580,6 +1648,16 @@ class JarvisDesktopBridge:
 
     def get_browser_console_logs(self) -> str:
         return json.dumps(list(self._browser_logs), ensure_ascii=False)
+
+    def save_browser_session_cookies(self, raw_url: str = "", cookie_header: str = "") -> str:
+        res = self.agent.tools.browser.save_session_cookies(str(raw_url or self.agent.tools.browser.url), str(cookie_header or ""))
+        return json.dumps(res, ensure_ascii=False)
+
+    def list_browser_saved_sites(self) -> str:
+        return json.dumps(self.agent.tools.browser.list_saved_sites(), ensure_ascii=False)
+
+    def clear_browser_site_cookies(self, host_or_url: str = "") -> str:
+        return json.dumps(self.agent.tools.browser.clear_site_cookies(str(host_or_url or "")), ensure_ascii=False)
 
     # --- 11. Speech, Clipboard, Floating Orb & Hybrid Monetag Ads Parity ---
     def speak_text(self, text: str = "") -> None:

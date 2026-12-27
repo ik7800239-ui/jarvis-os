@@ -370,25 +370,45 @@ def discover_mcp_oauth_metadata(mcp_url: str, www_auth: str = "") -> dict[str, A
     return {"prm": prm, "meta": meta, "resource": (prm or {}).get("resource") or mcp_url, "scopes": scopes}
 
 
-def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback") -> dict[str, Any]:
-    """Run RFC 7591 Dynamic Client Registration + PKCE URL construction for any remote HTTP MCP server."""
+_CIMD_CLIENT_ID = "https://ik7800239-ui.github.io/Jarvis-app/mcp-client.json"
+_PENDING_MCP_BY_STATE: dict[str, dict[str, Any]] = {}
+
+
+def prepare_mcp_oauth_pkce(
+    mcp_id: str,
+    server_url: str,
+    redirect_uri: str = "http://127.0.0.1:48123/oauth/mcp-callback",
+    auth_type: str = "mcp_oauth",
+    oauth_url: str = "",
+    force_oauth: bool = False,
+) -> dict[str, Any]:
+    """Run RFC 7591 DCR / CIMD OAuth + PKCE URL construction for any remote HTTP MCP server."""
     import urllib.error
     www_auth = ""
+    init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.3.1"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.1"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.1"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
-                return {"ok": True, "mode": "direct_open", "id": mcp_id}
+                init_ok = True
     except urllib.error.HTTPError as he:
         www_auth = he.headers.get("WWW-Authenticate") or ""
     except Exception:
         pass
 
+    # Only short-circuit to direct_open for genuinely zero-auth MCPs unless OAuth metadata is discovered first
+    if init_ok and not force_oauth and str(auth_type or "none") == "none" and not www_auth:
+        return {"ok": True, "mode": "direct_open", "id": mcp_id}
+
     disc = discover_mcp_oauth_metadata(server_url, www_auth)
     meta = disc.get("meta")
     if not meta:
-        return {"ok": True, "mode": "token_required", "id": mcp_id, "message": "This MCP requires a Personal Access Token / Bearer Token."}
+        if init_ok and not force_oauth and str(auth_type or "none") == "none":
+            return {"ok": True, "mode": "direct_open", "id": mcp_id}
+        if init_ok and str(auth_type or "none") in ("mcp_oauth", "oauth_or_token") and not oauth_url:
+            return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": oauth_url, "message": "Paste API / Bearer Token for this MCP."}
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": oauth_url, "message": "Paste Personal Access Token / API Key for this MCP."}
     reg_ep = meta.get("registration_endpoint") or ""
     prm = disc.get("prm") or {}
     invideo_dev = prm.get("invideo_device_authorization") if isinstance(prm, dict) else None
@@ -417,8 +437,10 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
                 break
     if not client_id and fallback_cid:
         client_id = fallback_cid
+    if not client_id and meta.get("client_id_metadata_document_supported"):
+        client_id = _CIMD_CLIENT_ID
     if not client_id:
-        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": meta.get("authorization_endpoint", ""), "message": "Paste Personal Access Token or custom OAuth Client ID."}
+        return {"ok": True, "mode": "token_required", "id": mcp_id, "auth_url": oauth_url or meta.get("authorization_endpoint", ""), "message": "Paste API Key / Personal Access Token or custom OAuth Client ID."}
 
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
@@ -437,7 +459,7 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
         qp["resource"] = str(disc["resource"])
     sep = "&" if "?" in meta["authorization_endpoint"] else "?"
     auth_url = f"{meta['authorization_endpoint']}{sep}{urllib.parse.urlencode(qp)}"
-    return {
+    prep = {
         "ok": True,
         "mode": "browser_oauth",
         "id": mcp_id,
@@ -450,6 +472,8 @@ def prepare_mcp_oauth_pkce(mcp_id: str, server_url: str, redirect_uri: str = "ht
         "redirect_uri": redirect_uri,
         "resource": disc.get("resource") or "",
     }
+    _PENDING_MCP_BY_STATE[state] = prep
+    return prep
 
 
 def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: int = 48123, timeout_sec: int = 120) -> dict[str, Any]:
@@ -495,7 +519,10 @@ def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: i
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if err or (pending.get("state") and state != pending.get("state")):
+            matched = _PENDING_MCP_BY_STATE.pop(state, None) if state else None
+            use_pend = matched or pending
+            target_id = str(use_pend.get("id") or mcp_id)
+            if err or (not matched and pending.get("state") and state != pending.get("state")):
                 result["error"] = f"{err}: {err_desc}".strip(": ") or "Invalid OAuth state"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -508,27 +535,27 @@ def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: i
                 form = {
                     "grant_type": "authorization_code",
                     "code": code,
-                    "redirect_uri": str(pending["redirect_uri"]),
-                    "client_id": str(pending["client_id"]),
-                    "code_verifier": str(pending["code_verifier"]),
+                    "redirect_uri": str(use_pend["redirect_uri"]),
+                    "client_id": str(use_pend["client_id"]),
+                    "code_verifier": str(use_pend["code_verifier"]),
                 }
-                if pending.get("client_secret"):
-                    form["client_secret"] = str(pending["client_secret"])
-                if pending.get("resource"):
-                    form["resource"] = str(pending["resource"])
+                if use_pend.get("client_secret"):
+                    form["client_secret"] = str(use_pend["client_secret"])
+                if use_pend.get("resource"):
+                    form["resource"] = str(use_pend["resource"])
                 t_req = urllib.request.Request(
-                    str(pending["token_endpoint"]),
+                    str(use_pend["token_endpoint"]),
                     data=urllib.parse.urlencode(form).encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "JarvisOS/8.3"},
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.1"},
                     method="POST",
                 )
                 with urllib.request.urlopen(t_req, timeout=20) as resp:
                     tj = json.loads(resp.read().decode("utf-8"))
                 tok = str(tj.get("access_token") or "")
                 if tok:
-                    vault.set_platform_secret(f"mcp:{mcp_id}", {"token": tok, "refresh_token": str(tj.get("refresh_token") or "")})
+                    vault.set_platform_secret(f"mcp:{target_id}", {"token": tok, "refresh_token": str(tj.get("refresh_token") or "")})
                     result.clear()
-                    result.update({"ok": True, "id": mcp_id, "signed_in": True, "token_saved": True, "message": f"Connected {mcp_id}!"})
+                    result.update({"ok": True, "id": target_id, "signed_in": True, "token_saved": True, "message": f"Connected {target_id}!"})
                 else:
                     result["error"] = tj.get("error_description") or tj.get("error") or "No access_token returned"
             except Exception as exc:
