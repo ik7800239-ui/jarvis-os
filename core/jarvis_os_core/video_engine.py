@@ -568,7 +568,7 @@ def _try_generate_hf_zerogpu_video(prompt: str, vault: Any, db: Any, out_file: P
                 tok = str(ks[0]).strip()
         except Exception:
             pass
-    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.2"}
+    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.3"}
     if tok:
         hdrs["Authorization"] = f"Bearer {tok}"
     clean_p = f"{str(prompt or '').strip()[:260]}, dynamic fluid motion, high quality animation"
@@ -599,7 +599,7 @@ def _try_generate_hf_zerogpu_video(prompt: str, vault: Any, db: Any, out_file: P
                 continue
             sse_req = urllib.request.Request(
                 f"{base}/gradio_api/call{ep_name}/{urllib.parse.quote(ev_id)}",
-                headers={"Accept": "text/event-stream", **({k: v for k, v in hdrs.items() if k == "Authorization"}), "User-Agent": "JarvisOS/8.4.2"},
+                headers={"Accept": "text/event-stream", **({k: v for k, v in hdrs.items() if k == "Authorization"}), "User-Agent": "JarvisOS/8.4.3"},
             )
             with urllib.request.urlopen(sse_req, timeout=120) as sr:
                 raw_sse = sr.read().decode("utf-8", errors="replace")

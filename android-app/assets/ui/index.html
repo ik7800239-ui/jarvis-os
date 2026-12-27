@@ -2823,7 +2823,7 @@ function renderSettingsHome() {
     [
       {id:"ads_monetization", ic:ico("bolt",18,"#34D399"), bg:"rgba(16,185,129,0.18)", name:"Ads & Monetization", val:(window._adsStatus && window._adsStatus.bannerLoaded ? "Live Fill" : (window._adsStatus && window._adsStatus.sponsorFallbackActive ? "Sponsor Active" : "LevelPlay 2ad0f404d")), dot:!!(window._adsStatus && (window._adsStatus.bannerLoaded || window._adsStatus.sponsorFallbackActive || window._adsStatus.initialized))},
       {id:"social_auto_entry", ic:ico("instagram",18,"#F472B6"), bg:"rgba(244,114,182,0.18)", name:"Instagram & YouTube 100x", val:"GitHub Repo + Scheduler", dot:true},
-      {id:"jarvis_ai_link", ic:ico("sparkle",18,"#22D3EE"), bg:"rgba(34,211,238,0.16)", name:"JARVIS AI Link", val:(callBridge("isCompanionJarvisInstalled") ? "Connected" : "Companion"), dot:!!callBridge("isCompanionJarvisInstalled")},
+      {id:"jarvis_ai_link", ic:ico("sparkle",18,"#22D3EE"), bg:"rgba(34,211,238,0.16)", name:"JARVIS AI Link", val:((state.mcp_servers||[]).some(m=>m.id==="jarvis_ai"&&m.signed_in) ? "MCP Connected" : (callBridge("isCompanionJarvisInstalled") ? "1-Tap MCP" : "Companion")), dot:!!(callBridge("isCompanionJarvisInstalled") && (state.mcp_servers||[]).some(m=>m.id==="jarvis_ai"&&m.signed_in))},
       {id:"sync", ic:ico("brain",18,"#22D3EE"), bg:"rgba(34,211,238,0.18)", name:"Brain Sync & Backups", val:bridgeOn ? "Connected" : "Sync"},
       {id:"memory", ic:ico("queue",18,"#A855F7"), bg:"rgba(168,85,247,0.18)", name:"Memory Vault", val:state.memories.length + " items"}
     ]
@@ -3473,9 +3473,11 @@ function openDetail(id, title) {
       <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${dailyFreeCnt} Daily Free • ${freeMcpCnt.toLocaleString()} Free • ${openapiCnt.toLocaleString()} OpenAPI • ${hfCnt.toLocaleString()} HF Spaces. Live Search searches <b>1M+</b> (HF, GitHub, Docker, npm, PyPI &amp; Official MCP).</div>
       <div id="mcpFilterPills" style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
         <button class="btn-ind" onclick="callBridge('syncAntigemMcpAsync');showToast('Syncing AntiGem &amp; Device APIs...')">Sync APIs</button>
+        <button class="btn-ind" style="background:linear-gradient(135deg,#06B6D4,#3B82F6)" onclick="connectMcpAuthUi('jarvis_ai')">🔗 Connect JARVIS AI (MCP)</button>
         <button class="btn-ind" style="background:linear-gradient(135deg,#0EA5E9,#6366F1)" onclick="searchLiveMcpNow()">🌐 Live 1M+ Search</button>
         <button id="mcpf-all" class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt.toLocaleString()})</button>
         <button id="mcpf-daily_free" class="btn-ghost" onclick="renderMcpCards('daily_free',true)">⚡ Daily Free (${dailyFreeCnt.toLocaleString()})</button>
+        <button id="mcpf-colab_kaggle" class="btn-ghost" onclick="renderMcpCards('colab_kaggle',true)">📓 Colab / Kaggle</button>
         <button id="mcpf-openapi" class="btn-ghost" onclick="renderMcpCards('openapi',true)">OpenAPI (${openapiCnt.toLocaleString()})</button>
         <button id="mcpf-hf" class="btn-ghost" onclick="renderMcpCards('hf',true)">HF Spaces (${hfCnt.toLocaleString()})</button>
         <button id="mcpf-free" class="btn-ghost" onclick="renderMcpCards('free',true)">Free (${freeMcpCnt.toLocaleString()})</button>
@@ -3546,15 +3548,22 @@ function openDetail(id, title) {
     </div>`;
   } else if (id === "jarvis_ai_link") {
     const installed = !!callBridge("isCompanionJarvisInstalled");
+    const jaiSrv = (state.mcp_servers || []).find(x => x.id === "jarvis_ai") || {};
+    const mcpLinked = !!(jaiSrv.signed_in || jaiSrv.probed_ready);
+    const mcpTools = jaiSrv.tools_count || 7;
     html += `<div class="sub-card">
-      <b>Dual-App Connected Architecture</b>
+      <b>Mutual 1-Tap MCP Bridge (JARVIS AI &harr; JarvisOS)</b>
       <div style="font-size:12.5px;color:var(--muted);margin:6px 0 10px;line-height:1.55">
-        <b>JarvisOS</b> (<code>com.israil.jarvisos</code>) aapka dedicated Mobile AI IDE, Terminal &amp; Multi-Provider Coder hai.<br/>
-        <b>JARVIS AI</b> (<code>com.example.jarvis</code>) aapka Personal Voice Assistant, Arc-Reactor Orb, CineForge 3D aur Android Screen Automation App hai.<br/><br/>
-        Dono apps alag-alag install rehte hain par <code>ACTION_RUN_CODER_TASK</code> Intent Link se <b>JARVIS AI</b> seedhe <b>JarvisOS</b> ko coding tasks bhej sakta hai aur result voice me suna sakta hai.
+        <b>JarvisOS</b> (<code>com.israil.jarvisos</code>) &amp; <b>JARVIS AI</b> (<code>com.example.jarvis</code>) ek doosre ko offline signature-verified <code>ContentProvider</code> MCP se 1-tap connect karte hain — ek app se Connect dabane par dono apps mutually link ho jaati hain (<code>${mcpTools}</code> tools).
       </div>
-      <div style="font-size:12px;margin-bottom:10px">Companion Status: <b style="color:${installed ? '#34D399' : '#FBBF24'}">${installed ? 'JARVIS AI Installed & Linked' : 'JARVIS AI Not Installed'}</b></div>
-      <button class="btn-ind" style="width:100%" onclick="callBridge('openJarvisAiApp')">Open JARVIS AI App</button>
+      <div style="font-size:12px;margin-bottom:6px">App Installed: <b style="color:${installed ? '#34D399' : '#FBBF24'}">${installed ? 'JARVIS AI Installed ✅' : 'JARVIS AI Not Installed'}</b></div>
+      <div id="jarvisAiLinkMcpStatus" style="font-size:12px;margin-bottom:10px">Mutual MCP Link: <b style="color:${mcpLinked ? '#34D399' : '#FBBF24'}">${mcpLinked ? ('Connected &amp; Mutual ✅ (' + mcpTools + ' tools)') : 'Not Connected — Tap 1-Tap Connect below'}</b></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-ind" style="flex:1" onclick="connectMcpAuthUi('jarvis_ai')">${mcpLinked ? '↻ Reconnect Mutual MCP' : '🔗 1-Tap Connect Mutual MCP'}</button>
+        <button class="btn-ghost" onclick="probeMcpNow('jarvis_ai')">Probe Tools</button>
+        ${mcpLinked ? `<button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(251,113,133,0.35)" onclick="disconnectMcpUi('jarvis_ai');openDetail('jarvis_ai_link','JARVIS AI Link')">Disconnect</button>` : ""}
+      </div>
+      <button class="btn-ghost" style="width:100%;margin-top:8px" onclick="callBridge('openJarvisAiApp')">Open JARVIS AI App ↗</button>
     </div>`;
   } else if (id === "sync") {
     html += `<div class="sub-card"><b>Day-1 Brain &amp; Token Sync</b><p style="font-size:13px;color:var(--muted)">Syncs memories, workspace projects, and local credentials from Termux <code>jarvis-os serve</code>.</p>
@@ -4113,6 +4122,7 @@ function renderMcpCards(filterMode, resetPage) {
     if (q && !hay.includes(q)) return false;
     const tier = m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid");
     if (filterMode === "daily_free") return tier === "daily_free";
+    if (filterMode === "colab_kaggle") return /kaggle|colab|jupyter|notebook/.test(hay) || m.id === "kaggle" || m.id === "colab" || m.transport === "companion_mcp";
     if (filterMode === "openapi") return String(m.id || "").startsWith("openapi_") || String(m.command_or_url || "").startsWith("openapi://");
     if (filterMode === "hf") return String(m.id || "").startsWith("hf_") || String(m.command_or_url || "").includes("mcp-hfspace") || String(m.command_or_url || "").startsWith("hfmodel://");
     if (filterMode === "free") return tier === "free";
@@ -4139,32 +4149,49 @@ function renderMcpCards(filterMode, resetPage) {
         : (tier === "freemium"
           ? `<span style="font-size:10px;font-weight:700;color:#38BDF8;background:rgba(56,189,248,0.14);padding:1px 6px;border-radius:6px">FREEMIUM</span>`
           : `<span style="font-size:10px;font-weight:700;color:#FBBF24;background:rgba(251,191,36,0.14);padding:1px 6px;border-radius:6px">PAID / OAUTH</span>`));
-    const isConnected = m.transport === "builtin" || (!isAuth && m.probed_ready) || (isAuth && !!m.has_token);
+    const isCompanion = m.transport === "companion_mcp" || m.id === "jarvis_ai";
+    const isColab = m.id === "colab" || String(m.command_or_url || "").startsWith("colab://");
+    const isKaggle = m.id === "kaggle" || String(m.command_or_url || "").startsWith("kaggle://");
+    const isConnected = m.transport === "builtin" || (isCompanion && (!!m.signed_in || !!m.probed_ready)) || (!isAuth && m.probed_ready) || (isAuth && !!m.has_token);
     const statusColor = isConnected ? "#34D399" : (isAuth ? "#FBBF24" : "var(--muted)");
     const statusBadge = m.transport === "builtin"
       ? `<span class="badge-ok">Built-in</span>`
-      : (isAuth && !m.has_token)
-        ? `<span class="badge-err">Not Connected</span>`
-        : isConnected
-          ? `<span class="badge-ok">Connected</span>`
-          : "";
+      : isCompanion
+        ? (isConnected ? `<span class="badge-ok">Mutual Linked ✅</span>` : `<span class="badge-err">Companion Bridge</span>`)
+        : (isAuth && !m.has_token)
+          ? `<span class="badge-err">Not Connected</span>`
+          : isConnected
+            ? `<span class="badge-ok">Connected</span>`
+            : "";
     const statusText = m.transport === "builtin"
       ? "Built-in Ready ✅"
-      : (isAuth && !m.has_token)
-        ? (m.auth_type === "google_oauth" ? "Not Connected · Tap Google Sign In" : (m.auth_type === "oauth_or_token" ? "Not Connected · OAuth / API Key Required" : "Not Connected · Chrome Sign In Required"))
-        : (m.has_token && m.probed_ready)
-          ? `Connected &amp; Verified ✅ (${m.tools_count || 0} tools)`
-          : m.has_token
-            ? "Connected · Token Saved ✅"
-            : m.probed_ready
-              ? `Free Ready ✅ (${m.tools_count || 0} tools)`
-              : m.transport === "stdio"
-                ? "CLI / Stdio MCP (Tap Connect / Probe)"
-                : "Free Zero-Auth HTTP · Tap Connect / Probe";
+      : isCompanion
+        ? (isConnected ? `Mutual Connected &amp; Verified ✅ (${m.tools_count || 7} tools)` : "Same-Device Mutual MCP · Tap 1-Tap Connect")
+        : (isAuth && !m.has_token)
+          ? (isKaggle
+            ? "Not Connected · Paste KGAT_ Token or kaggle.json"
+            : (isColab
+              ? "Not Connected · Run 1-Cell Script &amp; Paste Tunnel URL"
+              : (m.auth_type === "google_oauth" ? "Not Connected · Tap Google Sign In" : (m.auth_type === "oauth_or_token" ? "Not Connected · OAuth / API Key Required" : "Not Connected · Chrome Sign In Required"))))
+          : (m.has_token && m.probed_ready)
+            ? `Connected &amp; Verified ✅ (${m.tools_count || 0} tools)`
+            : m.has_token
+              ? (isColab ? "Colab GPU Tunnel Connected ✅" : (isKaggle ? "Kaggle API v1 Connected ✅" : "Connected · Token Saved ✅"))
+              : m.probed_ready
+                ? `Free Ready ✅ (${m.tools_count || 0} tools)`
+                : m.transport === "stdio"
+                  ? "CLI / Stdio MCP (Tap Connect / Probe)"
+                  : "Free Zero-Auth HTTP · Tap Connect / Probe";
     const selChk = window._mcpSelectedIds.has(m.id);
-    const primaryLabel = (isConnected || m.probed_ready || m.has_token)
-      ? "Reconnect"
-      : (m.transport === "stdio" ? "Connect &amp; Probe" : (isAuth ? "Sign In (Chrome)" : "Connect &amp; Probe"));
+    const primaryLabel = isCompanion
+      ? (isConnected ? "Reconnect Mutual MCP" : "🔗 Connect Mutual MCP")
+      : isColab
+        ? ((m.has_token || isConnected) ? "Reconnect Tunnel" : "Connect / Get 1-Cell Script")
+        : isKaggle
+          ? ((m.has_token || isConnected) ? "Reconnect Kaggle" : "Connect (KGAT / API Key)")
+          : ((isConnected || m.probed_ready || m.has_token)
+            ? "Reconnect"
+            : (m.transport === "stdio" ? "Connect &amp; Probe" : (isAuth ? "Sign In (Chrome)" : "Connect &amp; Probe")));
     return `<div class="sub-card">
       <div style="display:flex;align-items:flex-start;gap:10px">
         ${m.transport !== "builtin" ? `<input type="checkbox" ${selChk ? "checked" : ""} onchange="toggleMcpSelectUi('${esc(m.id)}',this.checked)" style="width:17px;height:17px;accent-color:#6366F1;margin-top:5px;cursor:pointer;flex-shrink:0" title="Select for multi-connect" />` : ""}
@@ -4185,14 +4212,16 @@ function renderMcpCards(filterMode, resetPage) {
       <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all">${esc(m.command_or_url || "")}</div>
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
         <button class="btn-ind" onclick="${m.transport === "stdio" ? `probeMcpNow('${esc(m.id)}')` : `connectMcpAuthUi('${esc(m.id)}')`}">${primaryLabel}</button>
-        ${(isAuth || m.has_token) ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">Switch / Token</button>` : ""}
-        <button class="btn-ghost" onclick="cloneMcpAccountUi('${esc(m.id)}','${esc(m.name)}')">+ Add Account</button>
+        ${isColab ? `<button class="btn-ghost" onclick="copyColabCellScript('${esc(m.id)}')">📋 Copy 1-Cell Script</button>` : ""}
+        ${(isAuth || m.has_token) ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">${isColab ? "Paste Tunnel URL" : "Switch / Token"}</button>` : ""}
+        ${!isCompanion ? `<button class="btn-ghost" onclick="cloneMcpAccountUi('${esc(m.id)}','${esc(m.name)}')">+ Add Account</button>` : `<button class="btn-ghost" onclick="callBridge('openJarvisAiApp')">Open JARVIS AI</button>`}
         ${(m.has_token || m.probed_ready || isConnected) ? `<button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(251,113,133,0.35)" onclick="disconnectMcpUi('${esc(m.id)}')">Disconnect</button>` : ""}
         <button class="btn-ghost" onclick="probeMcpNow('${esc(m.id)}')">Probe Tools</button>
       </div>
       <div id="mcptok-${m.id}" style="display:none;margin-top:8px">
-        <input id="mcptokin-${m.id}" class="field" type="password" placeholder="Paste ${esc(m.name)} API Key / Token (or Redirect URL ?code=...)..." />
-        <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">Save Token</button>
+        ${isColab ? `<div id="colabpre-${m.id}" style="display:none;margin-bottom:6px;padding:8px;border-radius:8px;background:rgba(4,8,20,0.8);border:1px solid var(--border);font-family:monospace;font-size:10.5px;white-space:pre-wrap;word-break:break-all;color:#A5F3FC"></div>` : ""}
+        <input id="mcptokin-${m.id}" class="field" type="${isColab ? 'text' : 'password'}" placeholder="${isColab ? 'Paste live Colab URL (https://...trycloudflare.com/mcp)...' : (isKaggle ? 'Paste KGAT_... API Token or kaggle.json JSON...' : `Paste ${esc(m.name)} API Key / Token (or Redirect URL ?code=...)...`)}" />
+        <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">${isColab ? 'Save Colab Tunnel URL' : 'Save Token'}</button>
       </div>` : ""}
     </div>`;
   }).join("");
@@ -4253,14 +4282,83 @@ function connectMcpAuthUi(sid) {
   callBridge("connectMcpAuthAsync", sid);
 }
 
+const COLAB_MCP_CELL_SCRIPT = `!pip -q install flask pycloudflared
+import json, subprocess, threading, time
+from flask import Flask, request, jsonify
+from pycloudflared import try_cloudflare
+app = Flask(__name__)
+@app.post('/mcp')
+def mcp():
+    req = request.get_json(force=True) or {}
+    m, p = req.get('method',''), req.get('params') or {}
+    if m == 'initialize': return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'colab-gpu-mcp','version':'1.0'}})
+    if m == 'tools/list': return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'tools':[{'name':'colab_exec_python','description':'Execute Python on Colab GPU','inputSchema':{'type':'object','properties':{'code':{'type':'string'}},'required':['code']}},{'name':'colab_exec_shell','description':'Run shell command on Colab','inputSchema':{'type':'object','properties':{'command':{'type':'string'}},'required':['command']}}]})
+    args = p.get('arguments') or {}
+    cmd = ['python3','-c',args['code']] if p.get('name')=='colab_exec_python' else args.get('command','nvidia-smi')
+    out = subprocess.run(cmd, shell=isinstance(cmd,str), capture_output=True, text=True, timeout=60)
+    return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'content':[{'type':'text','text':(out.stdout+out.stderr)[:12000]}]})
+print('JARVIS_COLAB_MCP_URL:', try_cloudflare(port=5055).tunnel + '/mcp')
+app.run(port=5055)`;
+
+function copyColabCellScript(sid, customScript) {
+  const txt = customScript || COLAB_MCP_CELL_SCRIPT;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+  } catch (e) {}
+  const box = document.getElementById("mcptok-" + sid);
+  if (box) box.style.display = "block";
+  const pre = document.getElementById("colabpre-" + sid);
+  if (pre) {
+    pre.textContent = txt;
+    pre.style.display = "block";
+  }
+  const inp = document.getElementById("mcptokin-" + sid);
+  if (inp) inp.focus();
+  showToast("Colab 1-Cell MCP script copied! Run it in Colab & paste tunnel URL.");
+}
+
+window.onCompanionMcpUpdated = function(info) {
+  const srv = (state.mcp_servers || []).find(x => x.id === "jarvis_ai");
+  if (srv && info) {
+    srv.signed_in = !!info.connected;
+    srv.probed_ready = !!info.connected;
+    if (info.connected) srv.enabled = true;
+    if (info.tools_count) srv.tools_count = info.tools_count;
+  }
+  renderSettingsHome();
+  if (window._lastDetail && window._lastDetail.id === "plugins") {
+    renderMcpCards(window._mcpFilterMode || "all", false);
+  } else if (window._lastDetail && window._lastDetail.id === "jarvis_ai_link") {
+    openDetail("jarvis_ai_link", "JARVIS AI Link");
+  }
+  if (info && info.connected) showToast("JARVIS AI & JarvisOS Mutually Linked via MCP (" + (info.tools_count || 7) + " tools)!");
+};
+
 window.onMcpAuthDone = function(sid, res) {
   const srv = (state.mcp_servers || []).find(x => x.id === sid);
   if (srv && res) {
     if (res.token_saved) { srv.has_token = true; srv.signed_in = true; }
-    else if (res.mode === "direct_open") { srv.probed_ready = true; srv.signed_in = true; }
+    else if (res.mode === "direct_open" || res.mode === "companion_ok") { srv.probed_ready = true; srv.signed_in = true; }
+    if (res.tools_count) srv.tools_count = res.tools_count;
   }
-  if (res && (res.mode === "direct_open" || res.token_saved)) {
+  if (res && res.colab_cell_script) {
+    copyColabCellScript(sid, res.colab_cell_script);
+  }
+  if (res && (res.mode === "direct_open" || res.mode === "companion_ok" || res.token_saved)) {
+    renderSettingsHome();
     renderMcpCards(window._mcpFilterMode || "all", false);
+    if (window._lastDetail && window._lastDetail.id === "jarvis_ai_link") {
+      openDetail("jarvis_ai_link", "JARVIS AI Link");
+    }
   }
   const el = document.getElementById("mcpst-" + sid);
   if (el && res) {

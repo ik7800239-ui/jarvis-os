@@ -529,6 +529,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 "window.onSocialStateUpdated && window.onSocialStateUpdated();", null));
     }
 
+    public static void dispatchCompanionMcpUpdatedToUi() {
+        MainActivity act = activeUiRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.uiWeb == null) return;
+        act.mainHandler.post(() -> act.uiWeb.evaluateJavascript(
+                "window.onCompanionMcpUpdated && window.onCompanionMcpUpdated();", null));
+    }
+
     private void registerAndroidBackHandler() {
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -1490,6 +1497,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public String disconnectMcp(String sid) {
             try {
                 db.disconnectMcpServer(sid);
+                if ("jarvis_ai".equals(sid)) {
+                    try {
+                        getContentResolver().call(Uri.parse("content://com.example.jarvis.auth.provider"), "mcp_disconnect", "jarvis_os", null);
+                    } catch (Exception ignored) {}
+                }
                 return db.listMcpServers().toString();
             } catch (Exception e) { return "[]"; }
         }
@@ -1601,6 +1613,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     startGooglePkceExternalAuth("", googleScopeModeForMcp(sid));
                     mainHandler.post(() -> uiWeb.evaluateJavascript(
                             "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + ",{\"ok\":true,\"mode\":\"google_oauth\",\"message\":\"Opened Google Sign-In in Chrome\"});", null));
+                    return;
+                }
+                if ("direct_open".equals(mode) && ("jarvis_ai".equals(sid) || prep.optBoolean("token_saved", false))) {
+                    mainHandler.post(() -> uiWeb.evaluateJavascript(
+                            "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + "," + prep.toString() + ");window.onCompanionMcpUpdated && window.onCompanionMcpUpdated();", null));
                     return;
                 }
                 if ("browser_oauth".equals(mode) && !prep.optString("auth_url", "").isEmpty()) {

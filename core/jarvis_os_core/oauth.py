@@ -387,8 +387,8 @@ def prepare_mcp_oauth_pkce(
     www_auth = ""
     init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.2"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.2"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.3"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.3"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 init_ok = True
@@ -546,7 +546,7 @@ def wait_mcp_oauth_callback(vault: SecretVault, pending: dict[str, Any], port: i
                 t_req = urllib.request.Request(
                     str(use_pend["token_endpoint"]),
                     data=urllib.parse.urlencode(form).encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"},
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"},
                     method="POST",
                 )
                 with urllib.request.urlopen(t_req, timeout=20) as resp:

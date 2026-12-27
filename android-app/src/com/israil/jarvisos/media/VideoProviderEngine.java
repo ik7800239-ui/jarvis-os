@@ -1627,7 +1627,7 @@ public class VideoProviderEngine {
     private static boolean fillHfZeroGpuVideo(MediaPrefsAdapter prefs, StoryScript script, File cacheDir, PreparedMedia media) {
         String tok = prefs.getHfVideoToken();
         Map<String, String> h = new HashMap<>();
-        h.put("User-Agent", "JarvisOS/8.4.2");
+        h.put("User-Agent", "JarvisOS/8.4.3");
         h.put("Accept", "application/json, text/event-stream");
         if (tok != null && !tok.isEmpty()) h.put("Authorization", "Bearer " + tok);
         int count = Math.min(2, Math.max(1, script != null && script.scenes != null ? script.scenes.size() : 1));

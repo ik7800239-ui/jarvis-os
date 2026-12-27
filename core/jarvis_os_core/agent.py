@@ -184,7 +184,7 @@ class JarvisAgent:
         auto_ids = {str(m.get("id") or "") for m in ((self._turn_auto_caps or {}).get("mcps") or [])}
         try:
             for m in self.db.list_mcp_servers():
-                if not m.get("enabled") or m.get("transport") == "builtin":
+                if not m.get("enabled") or m.get("transport") in ("builtin", "companion_mcp"):
                     continue
                 sid = str(m.get("id") or "")
                 if not sid or sid in seen:
@@ -310,7 +310,16 @@ class JarvisAgent:
             ("github", r"\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b", "oauth_mcp", "GitHub"),
             ("vercel", r"\bvcp_[A-Za-z0-9]{20,}\b", "platform_mcp", "Vercel"),
             ("stripe", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", "mcp", "Stripe"),
+            ("kaggle", r"\bKGAT_[A-Za-z0-9_-]{20,}\b", "mcp", "Kaggle"),
         ]
+        # Auto-detect full kaggle.json {"username":"...","key":"..."}
+        m_kjson = re.search(r"\{\s*\"username\"\s*:\s*\"[^\"]{2,64}\"\s*,\s*\"key\"\s*:\s*\"[^\"]{16,128}\"\s*\}", scan_text)
+        if m_kjson:
+            kj = m_kjson.group(0)
+            self.vault.set_platform_secret("mcp:kaggle", {"token": kj})
+            self.vault.set_platform_secret("kaggle", {"token": kj})
+            self.db.toggle_mcp_server("kaggle", True)
+            notes.append("[Auto-Vaulted: Saved Kaggle kaggle.json credential into Vault & activated Kaggle MCP immediately]")
         seen_vals: set[str] = set()
         for pid, pat, kind, label in rules:
             for val in dict.fromkeys(re.findall(pat, scan_text)):

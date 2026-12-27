@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 17;
+    private static final int DB_VERSION = 18;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -1428,6 +1428,9 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         }
         Object[][] packs = {
                 {"jarvis_mcp", "JarvisOS Core Control", "builtin", "builtin://jarvis_mcp", "none", "", 67},
+                {"jarvis_ai", "JARVIS AI Companion MCP (Voice / Orb / Screen Control)", "companion_mcp", "mcp://com.example.jarvis.auth.provider", "companion", "com.example.jarvis", 7},
+                {"kaggle", "Kaggle Notebooks, GPU Kernels & Datasets MCP", "http", "kaggle://api/v1", "oauth_or_token", "https://www.kaggle.com/settings/account", 7},
+                {"colab", "Google Colab GPU & Notebook Bridge MCP", "http", "colab://tunnel", "oauth_or_token", "https://colab.research.google.com/", 4},
                 {"browser_mcp", "Autonomous Browser Controller", "builtin", "builtin://browser_mcp", "none", "", 18},
                 {"terminal_mcp", "PTY Shell & Background Tasks", "builtin", "builtin://terminal_mcp", "none", "", 6},
                 {"notes_mcp", "Notes & To-Do Manager", "builtin", "builtin://notes_mcp", "none", "", 9},
@@ -1739,7 +1742,10 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             {"telegram", "telegram", "miniapp", "bot"},
             {"shopify", "shopify", "ecommerce", "store"},
             {"notion", "notion", "docs", "wiki"},
-            {"linear", "linear", "ticket", "sprint"}
+            {"linear", "linear", "ticket", "sprint"},
+            {"kaggle", "kaggle", "kernel", "kernels", "notebook", "dataset", "datasets", "competition", "p100", "t4"},
+            {"colab", "colab", "colaboratory", "ipynb", "notebook", "jupyter", "trycloudflare", "tunnel"},
+            {"jarvis_ai", "jarvis_ai", "jarvis", "companion", "orb", "voice", "accessibility"}
     };
 
     public List<String> extractCapabilityKeywords(String text) {

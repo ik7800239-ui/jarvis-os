@@ -2346,5 +2346,90 @@ class JarvisCoreTests(unittest.TestCase):
                 self.assertEqual(len(yt_calls), 2)
 
 
+class V843MutualMcpKaggleColabTests(unittest.TestCase):
+    def test_v843_mutual_companion_mcp_kaggle_and_colab(self) -> None:
+        import gzip
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from jarvis_os_core.agent import JarvisAgent
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.tools import call_colab_mcp, call_http_mcp, call_kaggle_mcp
+        from jarvis_os_core.vault import SecretVault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db = JarvisDatabase(tdir / "jarvis.db")
+            vault = SecretVault(tdir / "vault.json")
+            ag = JarvisAgent(db=db, vault=vault)
+
+            mcps = {m["id"]: m for m in db.list_mcp_servers()}
+            for req_id in ("jarvis_ai", "kaggle", "colab"):
+                self.assertIn(req_id, mcps, f"Missing curated MCP {req_id} in DB")
+
+            self.assertEqual(mcps["jarvis_ai"]["transport"], "companion_mcp")
+            self.assertEqual(mcps["kaggle"]["command_or_url"], "kaggle://api/v1")
+            self.assertEqual(mcps["colab"]["command_or_url"], "colab://tunnel")
+
+            # Verify Android bundled gzip catalog also contains all 3 curated MCPs
+            cat_gz = Path(__file__).resolve().parents[2] / "android-app" / "assets" / "mcp_catalog.json.gz"
+            self.assertTrue(cat_gz.is_file())
+            with gzip.open(cat_gz, "rt", encoding="utf-8") as gz_f:
+                rows = json.load(gz_f)
+            cat_ids = {r.get("id") for r in rows}
+            for req_id in ("jarvis_ai", "kaggle", "colab"):
+                self.assertIn(req_id, cat_ids, f"Missing {req_id} in android-app/assets/mcp_catalog.json.gz")
+
+            # Auto-ingest KGAT_ token and kaggle.json from pasted chat text
+            r_kgat = ag._auto_ingest_pasted_credentials("use KGAT_1234567890abcdefghijklmnop for kaggle")
+            self.assertIn("Kaggle", r_kgat)
+            self.assertEqual(vault.get_platform_secret("mcp:kaggle")["token"], "KGAT_1234567890abcdefghijklmnop")
+            r_kjson = ag._auto_ingest_pasted_credentials('{"username":"israil","key":"ksecret0123456789abcdef"}')
+            self.assertIn("kaggle.json", r_kjson)
+            self.assertIn("israil", vault.get_platform_secret("mcp:kaggle")["token"])
+
+            # Test Kaggle Bearer auth vs Basic kaggle.json auth
+            seen_auth: list[str] = []
+
+            class _FakeResp(io.BytesIO):
+                def __init__(self, payload: bytes, status: int = 200) -> None:
+                    super().__init__(payload)
+                    self.status = status
+                    self.headers: dict[str, str] = {}
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            def _fake_urlopen(req: object, timeout: int = 25) -> _FakeResp:
+                seen_auth.append(str(req.headers.get("Authorization") or req.get_header("Authorization") or ""))  # type: ignore[attr-defined]
+                return _FakeResp(b'[{"ref":"user/ds","title":"Sample Dataset"}]', 200)
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                res_b = call_kaggle_mcp("tools/call", {"name": "kaggle_list_datasets", "arguments": {"search": "llm"}}, token="KGAT_abc123")
+                self.assertTrue(res_b["ok"], res_b)
+                self.assertEqual(seen_auth[-1], "Bearer KGAT_abc123")
+
+                res_j = call_http_mcp("kaggle://api/v1", method="tools/call", params={"name": "kaggle_list_datasets", "arguments": {}}, bearer_token='{"username":"israil","key":"ksecret99"}')
+                self.assertTrue(res_j["ok"], res_j)
+                self.assertTrue(seen_auth[-1].startswith("Basic "))
+
+            # Test Colab MCP: without tunnel URL returns 1-cell script; with tunnel URL forwards via HTTP MCP
+            c_no_url = call_colab_mcp("tools/call", {"name": "colab_exec_python", "arguments": {"code": "print(1)"}}, tunnel_url_or_tok="")
+            self.assertFalse(c_no_url["ok"])
+            self.assertTrue(c_no_url.get("needs_tunnel_url"))
+            self.assertIn("try_cloudflare", c_no_url.get("colab_cell_script", ""))
+
+            with patch("urllib.request.urlopen", side_effect=lambda req, timeout=25: _FakeResp(b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Tesla T4"}]}}', 200)):
+                c_ok = call_http_mcp("colab://tunnel", method="tools/call", params={"name": "colab_exec_shell", "arguments": {"command": "nvidia-smi"}}, bearer_token="https://demo-gpu.trycloudflare.com/mcp")
+                self.assertIn("result", c_ok)
+                self.assertIn("Tesla T4", json.dumps(c_ok))
+
+
 if __name__ == "__main__":
     unittest.main()

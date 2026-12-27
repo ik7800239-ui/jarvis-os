@@ -571,7 +571,9 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if not cmd_u:
             return {"ok": False, "error": f"Unknown MCP server/command in bridge: {sid}"}
         params = {"name": tool_name, "arguments": m_args} if method == "tools/call" else m_args
-        if tr == "http" or cmd_u.startswith(("http://", "https://", "openapi://", "hfmodel://")):
+        if tr == "companion_mcp" or cmd_u.startswith("mcp://"):
+            return {"ok": False, "error": "Companion Android ContentProvider MCP is directly handled inside the JarvisOS / JARVIS AI Android apps."}
+        if tr == "http" or cmd_u.startswith(("http://", "https://", "openapi://", "hfmodel://", "kaggle://", "colab://")):
             return _call_bridge_http_mcp(cmd_u, method=method, params=params, bearer_token=tok)
         env = os.environ.copy()
         if tok:
@@ -790,7 +792,7 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
 
 
 def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str, Any] | None = None, bearer_token: str = "") -> dict[str, Any]:
-    if str(url or "").startswith(("openapi://", "hfmodel://")):
+    if str(url or "").startswith(("openapi://", "hfmodel://", "kaggle://", "colab://")):
         for core_cand in (str(Path.home() / "projects" / "jarvis-os" / "core"), "/usr/lib/jarvis-os"):
             if os.path.isdir(core_cand) and core_cand not in sys.path:
                 sys.path.insert(0, core_cand)
@@ -804,7 +806,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.2",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.3",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -817,7 +819,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.2"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.3"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2126,8 +2128,8 @@ def prepare_mcp_oauth_standalone(
     www_auth = ""
     init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.2"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.2"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.3"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.3"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 init_ok = True
@@ -2148,7 +2150,7 @@ def prepare_mcp_oauth_standalone(
     prm_urls.extend([f"{origin}/.well-known/oauth-protected-resource{path_part}", f"{origin}/.well-known/oauth-protected-resource"])
     for pu in prm_urls:
         try:
-            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}), timeout=8) as r:
+            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}), timeout=8) as r:
                 d = json.loads(r.read().decode("utf-8"))
                 if isinstance(d, dict) and d.get("authorization_servers"):
                     prm = d
@@ -2248,7 +2250,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.2", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.3", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2535,7 +2537,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.4.2"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.3"},
                     },
                 })
                 return

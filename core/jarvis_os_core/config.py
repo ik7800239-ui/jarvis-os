@@ -392,6 +392,9 @@ BUILTIN_AGENTS: list[dict[str, Any]] = [
 
 BUILTIN_MCP_PACKS: list[dict[str, Any]] = [
     {"id": "jarvis_mcp", "name": "JarvisOS Core Control", "tools_count": 67, "builtin": True, "enabled": True, "transport": "builtin", "auth_type": "none"},
+    {"id": "jarvis_ai", "name": "JARVIS AI Companion MCP (Voice / Orb / Screen Control)", "tools_count": 7, "builtin": False, "enabled": True, "transport": "companion_mcp", "command_or_url": "mcp://com.example.jarvis.auth.provider", "auth_type": "companion", "oauth_url": "com.example.jarvis", "pricing_tier": "free", "category": "ai", "description": "Mutual 1-Tap MCP link to companion JARVIS AI APK (Voice TTS, Floating Orb, Device/Accessibility Automation, CineForge 3D & Google/YT Auth Sync)."},
+    {"id": "kaggle", "name": "Kaggle Notebooks, GPU Kernels & Datasets MCP", "tools_count": 7, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "kaggle://api/v1", "auth_type": "oauth_or_token", "oauth_url": "https://www.kaggle.com/settings/account", "pricing_tier": "daily_free", "category": "ai", "description": "Official Kaggle REST API v1 MCP (List/Pull/Push GPU Notebooks & Kernels, Output Fetch, Datasets & Competitions via KGAT_ Token or kaggle.json)."},
+    {"id": "colab", "name": "Google Colab GPU & Notebook Bridge MCP", "tools_count": 4, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "colab://tunnel", "auth_type": "oauth_or_token", "oauth_url": "https://colab.research.google.com/", "pricing_tier": "daily_free", "category": "ai", "description": "1-Tap Google Colab T4 GPU / Notebook MCP Bridge (Copy 1-cell Flask/MCP/Ollama Cloudflare tunnel script & paste tunnel HTTPS URL to connect)."},
     {"id": "browser_mcp", "name": "Autonomous Browser Controller", "tools_count": 18, "builtin": True, "enabled": True, "transport": "builtin", "auth_type": "none"},
     {"id": "terminal_mcp", "name": "PTY Shell & Background Tasks", "tools_count": 6, "builtin": True, "enabled": True, "transport": "builtin", "auth_type": "none"},
     {"id": "notes_mcp", "name": "Notes & To-Do Manager", "tools_count": 9, "builtin": True, "enabled": True, "transport": "builtin", "auth_type": "none"},
@@ -733,6 +736,9 @@ _CAPABILITY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "shopify": ("shopify", "ecommerce", "store"),
     "notion": ("notion", "docs", "wiki"),
     "linear": ("linear", "ticket", "sprint"),
+    "kaggle": ("kaggle", "kernel", "kernels", "notebook", "dataset", "datasets", "competition", "p100", "t4"),
+    "colab": ("colab", "colaboratory", "ipynb", "notebook", "jupyter", "trycloudflare", "tunnel", "t4"),
+    "jarvis_ai": ("jarvis_ai", "jarvis", "companion", "orb", "voice", "accessibility"),
 }
 
 

@@ -88,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.4.2";
+    public static final String BRIDGE_VERSION = "8.4.3";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -2686,8 +2686,19 @@ public class AgentNativeEngine {
                 {"elevenlabs", "\\bsk_[A-Za-z0-9]{32,}\\b", "platform_mcp", "ElevenLabs"},
                 {"github", "\\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\\b", "oauth_mcp", "GitHub"},
                 {"vercel", "\\bvcp_[A-Za-z0-9]{20,}\\b", "platform_mcp", "Vercel"},
-                {"stripe", "\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\\b", "mcp", "Stripe"}
+                {"stripe", "\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\\b", "mcp", "Stripe"},
+                {"kaggle", "\\bKGAT_[A-Za-z0-9_-]{20,}\\b", "mcp", "Kaggle"}
         };
+        try {
+            Matcher mKjson = Pattern.compile("\\{\\s*\"username\"\\s*:\\s*\"[^\"]{2,64}\"\\s*,\\s*\"key\"\\s*:\\s*\"[^\"]{16,128}\"\\s*\\}").matcher(scanText);
+            if (mKjson.find()) {
+                String kj = mKjson.group(0).trim();
+                db.setSecret("mcp_token:kaggle", kj);
+                db.setSecret("plat:kaggle", kj);
+                db.toggleMcpServer("kaggle", true);
+                notes.append("[Auto-Vaulted: Saved Kaggle kaggle.json credential & activated Kaggle MCP immediately]\n");
+            }
+        } catch (Exception ignored) {}
         try {
             Set<String> seenVals = new HashSet<>();
             for (String[] r : rules) {
@@ -3637,6 +3648,9 @@ public class AgentNativeEngine {
                 return new JSONObject().put("ok", true).put("server", sid).put("auto_enabled", wasDisabled)
                         .put("note", "Built-in MCP enabled & ready (use run_command, browser_action, list_files, memory_and_notes directly).");
             }
+            if ("companion_mcp".equals(tr) || "jarvis_ai".equals(sid)) {
+                return callCompanionJarvisAiMcp(method, toolName, arguments);
+            }
             JSONObject params = "tools/call".equals(method)
                     ? new JSONObject().put("name", toolName).put("arguments", arguments)
                     : arguments;
@@ -3663,6 +3677,29 @@ public class AgentNativeEngine {
                 return new JSONObject().put("ok", false).put("error", "Start Termux Bridge to run CLI/stdio MCP: " + srv.optString("command_or_url"));
             }
             String ep = srv.optString("command_or_url", "");
+            if (ep.startsWith("kaggle://")) {
+                JSONObject kRes = callKaggleMcp(method, toolName, arguments, tok);
+                boolean okK = kRes.optBoolean("ok", false);
+                if ("tools/list".equals(method) || "tools/call".equals(method)) {
+                    boolean siK = okK && !tok.isEmpty();
+                    if (siK) {
+                        db.updateMcpToolsCount(sid, 7);
+                        db.setSetting("mcp_probed:" + sid, "7");
+                    } else if ("tools/list".equals(method) && tok.isEmpty()) {
+                        db.setSetting("mcp_probed:" + sid, "");
+                    }
+                    kRes.put("signed_in", siK).put("tools_count", 7);
+                }
+                return kRes;
+            }
+            if (ep.startsWith("colab://")) {
+                if (tok != null && tok.trim().startsWith("http")) {
+                    ep = tok.trim();
+                    tok = "";
+                } else {
+                    return callColabMcp(method, toolName, arguments, tok);
+                }
+            }
             if (ep.startsWith("openapi://")) {
                 JSONObject oRes = callOpenApiMcp(ep, method, toolName, arguments, tok);
                 boolean okO = oRes.optBoolean("ok", false);
@@ -3853,6 +3890,49 @@ public class AgentNativeEngine {
             if ("builtin".equals(tr)) {
                 return out.put("ok", true).put("mode", "direct_open").put("id", sid)
                         .put("message", srv.optString("name", sid) + " ready!");
+            }
+            if ("companion".equals(authType) || "companion_mcp".equals(tr) || "jarvis_ai".equals(sid)) {
+                return connectCompanionJarvisAiMcp();
+            }
+            if (ep.startsWith("kaggle://")) {
+                String kTok = db.getMcpAuthToken(sid);
+                if (kTok.isEmpty()) {
+                    return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                            .put("auth_url", "https://www.kaggle.com/settings/account")
+                            .put("message", "Create/copy your Kaggle API Token (KGAT_... or kaggle.json) and paste it below!");
+                }
+                JSONObject kTest = callKaggleMcp("tools/call", "kaggle_list_kernels", new JSONObject().put("page", 1), kTok);
+                if (kTest.optBoolean("ok", false) && kTest.optInt("status", 200) < 400) {
+                    db.toggleMcpServer(sid, true);
+                    db.updateMcpToolsCount(sid, 7);
+                    db.setSetting("mcp_probed:" + sid, "7");
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("token_saved", true)
+                            .put("signed_in", true).put("tools_count", 7)
+                            .put("message", "Kaggle MCP connected & verified (7 tools)!");
+                }
+                return out.put("ok", false).put("mode", "token_required").put("id", sid)
+                        .put("auth_url", "https://www.kaggle.com/settings/account")
+                        .put("error", kTest.optString("error", "Kaggle auth failed — check token or kaggle.json"));
+            }
+            if (ep.startsWith("colab://")) {
+                String cTok = db.getMcpAuthToken(sid);
+                if (!cTok.startsWith("http")) {
+                    return out.put("ok", true).put("mode", "token_required").put("id", sid)
+                            .put("auth_url", "https://colab.research.google.com/")
+                            .put("message", "Run the 1-Cell Colab MCP server on Colab & paste the live https://...trycloudflare.com/mcp URL below!");
+                }
+                JSONObject cPr = callMcpServer(sid, "tools/list", "", new JSONObject());
+                int cntC = cPr.optInt("tools_count", 2);
+                if (cPr.optBoolean("ok", false)) {
+                    db.toggleMcpServer(sid, true);
+                    db.updateMcpToolsCount(sid, cntC);
+                    db.setSetting("mcp_probed:" + sid, String.valueOf(cntC));
+                    return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("token_saved", true)
+                            .put("signed_in", true).put("tools_count", cntC)
+                            .put("message", "Google Colab GPU MCP connected (" + cntC + " tools)!");
+                }
+                return out.put("ok", false).put("mode", "token_required").put("id", sid)
+                        .put("error", cPr.optString("error", "Colab tunnel unreachable"));
             }
             if ("none".equals(authType)) {
                 JSONObject pr = callMcpServer(sid, "tools/list", "", new JSONObject());
@@ -4180,6 +4260,200 @@ public class AgentNativeEngine {
         } catch (Exception e) {
             try { return out.put("ok", false).put("signed_in", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }
+        }
+    }
+
+    public JSONObject connectCompanionJarvisAiMcp() {
+        JSONObject out = new JSONObject();
+        try {
+            if (!isPackageInstalled("com.example.jarvis")) {
+                return out.put("ok", false).put("mode", "companion_missing").put("id", "jarvis_ai")
+                        .put("error", "Install JARVIS AI (com.example.jarvis) APK first to link mutually via MCP.");
+            }
+            PackageManager pm = ctx.getPackageManager();
+            if (pm.resolveContentProvider("com.example.jarvis.auth.provider", 0) == null) {
+                return out.put("ok", false).put("mode", "companion_update").put("id", "jarvis_ai")
+                        .put("error", "Update JARVIS AI to v6.9.7+ so its mutual MCP provider is active.");
+            }
+            if (pm.checkSignatures(ctx.getPackageName(), "com.example.jarvis") != PackageManager.SIGNATURE_MATCH) {
+                return out.put("ok", false).put("mode", "signature_mismatch").put("id", "jarvis_ai")
+                        .put("error", "APK signing certificate mismatch with com.example.jarvis");
+            }
+            Uri uri = Uri.parse("content://com.example.jarvis.auth.provider");
+            JSONObject initRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "initialize")
+                    .put("params", new JSONObject().put("protocolVersion", "2024-11-05")
+                            .put("clientInfo", new JSONObject().put("name", "jarvis-os").put("version", BRIDGE_VERSION)));
+            ctx.getContentResolver().call(uri, "mcp_rpc", initRpc.toString(), null);
+            JSONObject listRpc = new JSONObject().put("jsonrpc", "2.0").put("id", 2).put("method", "tools/list").put("params", new JSONObject());
+            Bundle listB = ctx.getContentResolver().call(uri, "mcp_rpc", listRpc.toString(), null);
+            int cnt = 7;
+            if (listB != null) {
+                String js = listB.getString("json", "{}");
+                if (js.trim().startsWith("{")) {
+                    JSONObject parsed = new JSONObject(js);
+                    if (parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
+                        cnt = Math.max(1, parsed.getJSONObject("result").getJSONArray("tools").length());
+                    }
+                }
+            }
+            JSONObject handshakeArg = new JSONObject()
+                    .put("companion_pkg", ctx.getPackageName())
+                    .put("tools", JarvisOsMcpProvider.buildMcpToolsList());
+            ctx.getContentResolver().call(uri, "mcp_handshake", handshakeArg.toString(), null);
+            db.toggleMcpServer("jarvis_ai", true);
+            db.setSecret("mcp_token:jarvis_ai", "companion_sig_linked");
+            db.updateMcpToolsCount("jarvis_ai", cnt);
+            db.setSetting("mcp_probed:jarvis_ai", String.valueOf(cnt));
+            try { syncGoogleFromCompanionApp(); } catch (Exception ignored) {}
+            return out.put("ok", true)
+                    .put("mode", "direct_open")
+                    .put("id", "jarvis_ai")
+                    .put("token_saved", true)
+                    .put("signed_in", true)
+                    .put("tools_count", cnt)
+                    .put("message", "JARVIS AI & JarvisOS mutually connected via MCP (" + cnt + " tools)!");
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("id", "jarvis_ai").put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    public JSONObject callCompanionJarvisAiMcp(String method, String toolName, JSONObject arguments) {
+        try {
+            if (!isPackageInstalled("com.example.jarvis")) {
+                return new JSONObject().put("ok", false).put("error", "JARVIS AI APK not installed");
+            }
+            PackageManager pm = ctx.getPackageManager();
+            if (pm.resolveContentProvider("com.example.jarvis.auth.provider", 0) == null) {
+                return new JSONObject().put("ok", false).put("error", "Update JARVIS AI to v6.9.7+ for MCP support");
+            }
+            if (pm.checkSignatures(ctx.getPackageName(), "com.example.jarvis") != PackageManager.SIGNATURE_MATCH) {
+                return new JSONObject().put("ok", false).put("error", "Signature mismatch with com.example.jarvis");
+            }
+            String m = (method == null || method.trim().isEmpty()) ? "tools/call" : method.trim();
+            JSONObject params = "tools/call".equals(m)
+                    ? new JSONObject().put("name", toolName == null ? "" : toolName).put("arguments", arguments == null ? new JSONObject() : arguments)
+                    : (arguments == null ? new JSONObject() : arguments);
+            JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", m).put("params", params);
+            Bundle resB = ctx.getContentResolver().call(Uri.parse("content://com.example.jarvis.auth.provider"), "mcp_rpc", rpc.toString(), null);
+            if (resB == null) return new JSONObject().put("ok", false).put("error", "No MCP response from JARVIS AI");
+            String js = resB.getString("json", "{}");
+            JSONObject parsed = js.trim().startsWith("{") ? new JSONObject(js) : new JSONObject().put("raw", js);
+            boolean rpcErr = parsed.has("error") && !parsed.isNull("error");
+            boolean ok = resB.getBoolean("ok", true) && !rpcErr;
+            int tCnt = 0;
+            if ("tools/list".equals(m) && parsed.has("result") && parsed.getJSONObject("result").has("tools")) {
+                tCnt = parsed.getJSONObject("result").getJSONArray("tools").length();
+                if (tCnt > 0) db.updateMcpToolsCount("jarvis_ai", tCnt);
+                db.setSetting("mcp_probed:jarvis_ai", String.valueOf(tCnt));
+                db.setSecret("mcp_token:jarvis_ai", "companion_sig_linked");
+            }
+            parsed.put("ok", ok).put("status", ok ? 200 : 400).put("tools_count", tCnt).put("signed_in", ok);
+            return parsed;
+        } catch (Exception e) {
+            try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return new JSONObject(); }
+        }
+    }
+
+    private JSONObject callKaggleMcp(String method, String toolName, JSONObject arguments, String token) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONArray tList = new JSONArray()
+                    .put(new JSONObject().put("name", "kaggle_list_datasets").put("description", "List/search Kaggle datasets"))
+                    .put(new JSONObject().put("name", "kaggle_list_kernels").put("description", "List/search Kaggle notebooks"))
+                    .put(new JSONObject().put("name", "kaggle_pull_kernel").put("description", "Pull Kaggle notebook code"))
+                    .put(new JSONObject().put("name", "kaggle_push_kernel").put("description", "Push & run Python notebook on Kaggle GPU"))
+                    .put(new JSONObject().put("name", "kaggle_kernel_status").put("description", "Get notebook execution status"))
+                    .put(new JSONObject().put("name", "kaggle_kernel_output").put("description", "List notebook output files"))
+                    .put(new JSONObject().put("name", "kaggle_list_competitions").put("description", "List Kaggle competitions"));
+            if ("initialize".equals(method)) {
+                return out.put("ok", true).put("status", 200).put("result", new JSONObject().put("protocolVersion", "2024-11-05").put("serverInfo", new JSONObject().put("name", "kaggle-mcp").put("version", BRIDGE_VERSION)));
+            }
+            if ("tools/list".equals(method)) {
+                return out.put("ok", true).put("status", 200).put("tools_count", tList.length()).put("result", new JSONObject().put("tools", tList));
+            }
+            Map<String, String> hdrs = new HashMap<>();
+            hdrs.put("Accept", "application/json");
+            hdrs.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+            String tok = token == null ? "" : token.trim();
+            String kUser = "";
+            if (tok.startsWith("{")) {
+                JSONObject kd = new JSONObject(tok);
+                kUser = kd.optString("username", "").trim();
+                String kKey = kd.optString("key", kd.optString("token", "")).trim();
+                if (kKey.startsWith("KGAT_")) hdrs.put("Authorization", "Bearer " + kKey);
+                else if (!kUser.isEmpty() && !kKey.isEmpty()) hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + kKey).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+            } else if (tok.contains(":") && !tok.startsWith("KGAT_")) {
+                String[] pts = tok.split(":", 2);
+                kUser = pts[0].trim();
+                hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + pts[1].trim()).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+            } else if (!tok.isEmpty()) {
+                hdrs.put("Authorization", "Bearer " + tok);
+            }
+            String tn = toolName == null || toolName.isEmpty() ? "kaggle_list_kernels" : toolName.trim();
+            JSONObject args = arguments == null ? new JSONObject() : arguments;
+            String base = "https://www.kaggle.com/api/v1";
+            String ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20";
+            String httpM = "GET";
+            String body = null;
+            if ("kaggle_list_datasets".equals(tn)) {
+                ep = base + "/datasets/list?page=" + Math.max(1, args.optInt("page", 1))
+                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
+            } else if ("kaggle_list_competitions".equals(tn)) {
+                ep = base + "/competitions/list?page=" + Math.max(1, args.optInt("page", 1))
+                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
+            } else if ("kaggle_list_kernels".equals(tn)) {
+                ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20"
+                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"))
+                        + (args.optBoolean("mine", false) ? "&mine=true" : "");
+            } else if ("kaggle_pull_kernel".equals(tn) || "kaggle_kernel_status".equals(tn) || "kaggle_kernel_output".equals(tn)) {
+                String slug = args.optString("kernel_slug", "").replaceAll("^/+|/+$", "");
+                String[] sp = slug.split("/", 2);
+                String uo = sp.length == 2 ? sp[0] : kUser;
+                String ks = sp.length == 2 ? sp[1] : slug;
+                String path = "kaggle_pull_kernel".equals(tn) ? "/kernels/pull" : ("kaggle_kernel_status".equals(tn) ? "/kernels/status" : "/kernels/output");
+                ep = base + path + "?userName=" + URLEncoder.encode(uo, "UTF-8") + "&kernelSlug=" + URLEncoder.encode(ks, "UTF-8");
+            } else if ("kaggle_push_kernel".equals(tn)) {
+                String slug = args.optString("slug", kUser.isEmpty() ? "jarvis-kernel" : (kUser + "/jarvis-kernel")).trim();
+                httpM = "POST";
+                ep = base + "/kernels/push";
+                body = new JSONObject()
+                        .put("slug", slug)
+                        .put("newTitle", args.optString("title", "JarvisOS GPU Kernel"))
+                        .put("text", args.optString("text", "print('Hello from JarvisOS Kaggle GPU!')"))
+                        .put("language", args.optString("language", "python"))
+                        .put("kernelType", args.optString("kernel_type", "script"))
+                        .put("enableGpu", args.optBoolean("enable_gpu", true))
+                        .put("enableInternet", args.optBoolean("enable_internet", true))
+                        .put("isPrivate", true)
+                        .toString();
+            }
+            HttpResp hr = httpCall(ep, httpM, body, hdrs, 25000);
+            boolean ok = hr.code >= 200 && hr.code < 400;
+            return out.put("ok", ok).put("status", hr.code)
+                    .put("error", ok ? "" : (hr.body != null && !hr.body.isEmpty() ? hr.body : ("HTTP " + hr.code)))
+                    .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", hr.body == null ? "" : hr.body))));
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    private JSONObject callColabMcp(String method, String toolName, JSONObject arguments, String token) {
+        JSONObject out = new JSONObject();
+        try {
+            if ("initialize".equals(method)) {
+                return out.put("ok", true).put("status", 200).put("result", new JSONObject().put("protocolVersion", "2024-11-05").put("serverInfo", new JSONObject().put("name", "colab-bridge-mcp").put("version", BRIDGE_VERSION)));
+            }
+            if ("tools/list".equals(method)) {
+                return out.put("ok", true).put("status", 200).put("tools_count", 2).put("result", new JSONObject().put("tools",
+                        new JSONArray().put(new JSONObject().put("name", "get_colab_cell_script").put("description", "Get 1-Cell Colab MCP GPU script"))));
+            }
+            return out.put("ok", false).put("needs_tunnel_url", true)
+                    .put("error", "Open Google Colab, run the 1-Cell MCP Tunnel script (Copy button in MCP Store), and paste the https://...trycloudflare.com/mcp URL as Colab's Token/URL.");
+        } catch (Exception e) {
+            return out;
         }
     }
 

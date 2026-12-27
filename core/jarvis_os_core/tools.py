@@ -371,7 +371,7 @@ class AutonomousBrowserController:
             if not url:
                 return {"ok": False, "error": "url is required"}
             self._load_cookies()
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.3"})
             with self._opener.open(req, timeout=25) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 self.url = resp.geturl()
@@ -1767,6 +1767,14 @@ class ToolExecutor:
                         "auto_enabled": was_disabled,
                         "note": "Built-in MCP enabled & ready (use native tools directly).",
                     }
+                if srv.get("transport") == "companion_mcp" or sid == "jarvis_ai":
+                    ext_url = os.environ.get("JARVIS_AI_MCP_URL", "").strip()
+                    if ext_url:
+                        return call_http_mcp(ext_url, method=method, params=params, bearer_token=self.vault.get_platform_secret("mcp:jarvis_ai").get("token", ""))
+                    return {
+                        "ok": False,
+                        "error": "JARVIS AI Companion MCP links directly via Android APK ContentProvider (com.example.jarvis.auth.provider). On PC/Termux, set JARVIS_AI_MCP_URL or tap Connect in JarvisOS Android APK.",
+                    }
                 params: dict[str, Any] = {}
                 if method == "tools/call":
                     params = {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
@@ -1999,7 +2007,7 @@ def _resolve_openapi_spec(spec_url: str, bearer_token: str = "", timeout: int = 
     cached = _OPENAPI_SPEC_CACHE.get(spec_url)
     if cached and (now - cached.get("_ts", 0.0)) < 600:
         return cached["spec"]
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(spec_url, headers=hdrs)
@@ -2079,7 +2087,7 @@ def call_openapi_mcp(
         if ph in call_path:
             call_path = call_path.replace(ph, urllib.parse.quote(str(t_args.pop(ak))))
     full_u = base_url.rstrip("/") + "/" + call_path.lstrip("/")
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     data_b = None
@@ -2123,7 +2131,7 @@ def call_hf_model_mcp(
     t_args = p_dict.get("arguments") if isinstance(p_dict.get("arguments"), dict) else p_dict
     payload_obj = t_args if ("inputs" in t_args or "messages" in t_args) else {"inputs": t_args.get("prompt") or t_args.get("text") or json.dumps(t_args)}
     ep = f"https://router.huggingface.co/hf-inference/models/{mid}"
-    hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     try:
@@ -2142,7 +2150,7 @@ def search_universal_mcp_universe(query: str = "", limit_per_source: int = 10) -
     import concurrent.futures
     q = str(query or "").strip()
     lim = max(3, min(20, int(limit_per_source or 10)))
-    hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
 
     def _get_json(u: str, tout: int = 7) -> Any:
         with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=tout) as r:
@@ -2284,6 +2292,162 @@ def search_universal_mcp_universe(query: str = "", limit_per_source: int = 10) -
     }
 
 
+def call_kaggle_mcp(
+    method: str = "tools/call",
+    params: dict[str, Any] | None = None,
+    token: str = "",
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Execute official Kaggle REST API v1 (`https://www.kaggle.com/api/v1`) as an MCP server."""
+    import base64 as _b64
+    tools_meta = [
+        {"name": "kaggle_list_datasets", "description": "Search/list Kaggle datasets", "inputSchema": {"type": "object", "properties": {"search": {"type": "string"}, "page": {"type": "integer"}}}},
+        {"name": "kaggle_list_kernels", "description": "List/search Kaggle notebooks (kernels)", "inputSchema": {"type": "object", "properties": {"search": {"type": "string"}, "mine": {"type": "boolean"}, "page": {"type": "integer"}}}},
+        {"name": "kaggle_pull_kernel", "description": "Download notebook source & metadata (`user/slug`)", "inputSchema": {"type": "object", "properties": {"kernel_slug": {"type": "string"}}, "required": ["kernel_slug"]}},
+        {"name": "kaggle_push_kernel", "description": "Push & run a Python/Jupyter notebook on Kaggle CPU/GPU", "inputSchema": {"type": "object", "properties": {"slug": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"}, "enable_gpu": {"type": "boolean"}, "enable_internet": {"type": "boolean"}}, "required": ["slug", "text"]}},
+        {"name": "kaggle_kernel_status", "description": "Check execution status of a Kaggle notebook", "inputSchema": {"type": "object", "properties": {"kernel_slug": {"type": "string"}}, "required": ["kernel_slug"]}},
+        {"name": "kaggle_kernel_output", "description": "List output files of a finished Kaggle notebook", "inputSchema": {"type": "object", "properties": {"kernel_slug": {"type": "string"}}, "required": ["kernel_slug"]}},
+        {"name": "kaggle_list_competitions", "description": "Search/list Kaggle competitions", "inputSchema": {"type": "object", "properties": {"search": {"type": "string"}, "page": {"type": "integer"}}}},
+    ]
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "kaggle-mcp", "version": "8.4.3"}}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_meta}}
+
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    tok_raw = str(token or "").strip()
+    if not tok_raw:
+        kjson = Path.home() / ".kaggle" / "kaggle.json"
+        if kjson.is_file():
+            try:
+                tok_raw = kjson.read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+    k_user = ""
+    if tok_raw.startswith("{"):
+        try:
+            kd = json.loads(tok_raw)
+            k_user = str(kd.get("username") or "").strip()
+            k_key = str(kd.get("key") or kd.get("token") or "").strip()
+            if k_key.startswith("KGAT_"):
+                hdrs["Authorization"] = f"Bearer {k_key}"
+            elif k_user and k_key:
+                hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_key}".encode("utf-8")).decode("ascii")
+        except Exception:
+            pass
+    elif ":" in tok_raw and not tok_raw.startswith("KGAT_"):
+        u_p, k_p = tok_raw.split(":", 1)
+        k_user = u_p.strip()
+        hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_p.strip()}".encode("utf-8")).decode("ascii")
+    elif tok_raw:
+        hdrs["Authorization"] = f"Bearer {tok_raw}"
+
+    p_dict = params or {}
+    t_name = str(p_dict.get("name") or "kaggle_list_kernels").strip()
+    t_args = p_dict.get("arguments") if isinstance(p_dict.get("arguments"), dict) else {}
+    base = "https://www.kaggle.com/api/v1"
+    ep = f"{base}/datasets/list"
+    http_m = "GET"
+    body_b = None
+
+    def _split_slug(s: str) -> tuple[str, str]:
+        pts = [x for x in str(s or "").strip().strip("/").split("/") if x]
+        if len(pts) >= 2:
+            return pts[0], pts[1]
+        return k_user, (pts[0] if pts else "")
+
+    if t_name == "kaggle_list_datasets":
+        ep = f"{base}/datasets/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
+    elif t_name == "kaggle_list_kernels":
+        qs = {"page": t_args.get("page", 1), "pageSize": 20}
+        if t_args.get("search"):
+            qs["search"] = t_args["search"]
+        if t_args.get("mine"):
+            qs["mine"] = "true"
+        ep = f"{base}/kernels/list?" + urllib.parse.urlencode(qs)
+    elif t_name == "kaggle_pull_kernel":
+        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
+        ep = f"{base}/kernels/pull?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+    elif t_name == "kaggle_kernel_status":
+        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
+        ep = f"{base}/kernels/status?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+    elif t_name == "kaggle_kernel_output":
+        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
+        ep = f"{base}/kernels/output?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+    elif t_name == "kaggle_list_competitions":
+        ep = f"{base}/competitions/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
+    elif t_name == "kaggle_push_kernel":
+        uo, ks = _split_slug(str(t_args.get("slug") or "jarvis-kernel"))
+        if not uo:
+            return {"ok": False, "error": "Include username in slug (`username/kernel-slug`) or save kaggle.json with username."}
+        hdrs["Content-Type"] = "application/json"
+        http_m = "POST"
+        ep = f"{base}/kernels/push"
+        body_b = json.dumps({
+            "slug": f"{uo}/{ks}",
+            "newTitle": str(t_args.get("title") or ks.replace("-", " ").title()),
+            "text": str(t_args.get("text") or "print('Hello from JarvisOS Kaggle GPU!')"),
+            "language": str(t_args.get("language") or "python"),
+            "kernelType": str(t_args.get("kernel_type") or "script"),
+            "enableGpu": bool(t_args.get("enable_gpu", True)),
+            "enableInternet": bool(t_args.get("enable_internet", True)),
+            "isPrivate": True,
+        }).encode("utf-8")
+
+    try:
+        req = urllib.request.Request(ep, data=body_b, headers=hdrs, method=http_m)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode("utf-8", "replace")[:16000]
+            return {"ok": True, "status": r.status, "result": {"content": [{"type": "text", "text": txt}]}}
+    except urllib.error.HTTPError as he:
+        return {"ok": False, "status": he.code, "error": he.read().decode("utf-8", "replace")[:1200]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+_COLAB_CELL_SNIPPET = (
+    "!pip -q install flask pycloudflared\n"
+    "import json, subprocess, threading, time\n"
+    "from flask import Flask, request, jsonify\n"
+    "from pycloudflared import try_cloudflare\n"
+    "app = Flask(__name__)\n"
+    "@app.post('/mcp')\n"
+    "def mcp():\n"
+    "    req = request.get_json(force=True) or {}\n"
+    "    m, p = req.get('method',''), req.get('params') or {}\n"
+    "    if m == 'initialize': return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'colab-gpu-mcp','version':'1.0'}})\n"
+    "    if m == 'tools/list': return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'tools':[{'name':'colab_exec_python','description':'Execute Python on Colab GPU','inputSchema':{'type':'object','properties':{'code':{'type':'string'}},'required':['code']}},{'name':'colab_exec_shell','description':'Run shell command on Colab','inputSchema':{'type':'object','properties':{'command':{'type':'string'}},'required':['command']}}]})\n"
+    "    args = p.get('arguments') or {}\n"
+    "    cmd = ['python3','-c',args['code']] if p.get('name')=='colab_exec_python' else args.get('command','nvidia-smi')\n"
+    "    out = subprocess.run(cmd, shell=isinstance(cmd,str), capture_output=True, text=True, timeout=60)\n"
+    "    return jsonify(jsonrpc='2.0', id=req.get('id',1), result={'content':[{'type':'text','text':(out.stdout+out.stderr)[:12000]}]})\n"
+    "print('JARVIS_COLAB_MCP_URL:', try_cloudflare(port=5055).tunnel + '/mcp')\n"
+    "app.run(port=5055)\n"
+)
+
+
+def call_colab_mcp(
+    method: str = "tools/call",
+    params: dict[str, Any] | None = None,
+    tunnel_url_or_tok: str = "",
+    timeout: int = 25,
+) -> dict[str, Any]:
+    """Connect to a live Google Colab GPU MCP tunnel URL or return the 1-cell Colab MCP bridge."""
+    u = str(tunnel_url_or_tok or "").strip()
+    if u.startswith(("http://", "https://")):
+        return call_http_mcp(u, method=method, params=params, timeout=timeout)
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "colab-bridge-mcp", "version": "8.4.3"}}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "get_colab_cell_script", "description": "Get 1-cell Python script to expose Google Colab T4 GPU as a live HTTP MCP URL", "inputSchema": {"type": "object", "properties": {}}}]}}
+    return {
+        "ok": False,
+        "needs_tunnel_url": True,
+        "error": "Paste your live Colab trycloudflare MCP URL into Colab MCP Token/URL to execute remotely on Colab GPU.",
+        "colab_cell_script": _COLAB_CELL_SNIPPET,
+    }
+
+
 def call_http_mcp(
     endpoint_url: str,
     method: str = "tools/call",
@@ -2291,11 +2455,16 @@ def call_http_mcp(
     bearer_token: str = "",
     timeout: int = 25,
 ) -> dict[str, Any]:
-    """Streamable-HTTP / JSON-RPC 2.0 / OpenAPI / HF-Model MCP client."""
-    if str(endpoint_url or "").startswith("openapi://"):
-        return call_openapi_mcp(endpoint_url, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
-    if str(endpoint_url or "").startswith("hfmodel://"):
-        return call_hf_model_mcp(endpoint_url, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
+    """Streamable-HTTP / JSON-RPC 2.0 / OpenAPI / HF-Model / Kaggle / Colab MCP client."""
+    ep_str = str(endpoint_url or "").strip()
+    if ep_str.startswith("openapi://"):
+        return call_openapi_mcp(ep_str, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
+    if ep_str.startswith("hfmodel://"):
+        return call_hf_model_mcp(ep_str, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
+    if ep_str.startswith("kaggle://"):
+        return call_kaggle_mcp(method=method, params=params, token=bearer_token, timeout=timeout)
+    if ep_str.startswith("colab://"):
+        return call_colab_mcp(method=method, params=params, tunnel_url_or_tok=bearer_token, timeout=timeout)
     ua, client_info = _mcp_client_identity(endpoint_url)
     hdrs = {
         "Content-Type": "application/json",

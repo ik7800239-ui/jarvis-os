@@ -838,7 +838,14 @@ class JarvisDesktopBridge:
             elif srv.get("transport") == "builtin":
                 res = {"ok": True, "status": 200, "tools": srv.get("tools_count", 0)}
                 has_tok = True
-            elif srv.get("transport") == "stdio":
+            elif srv.get("transport") == "companion_mcp" or sid == "jarvis_ai":
+                ext_url = os.environ.get("JARVIS_AI_MCP_URL", "").strip()
+                if ext_url:
+                    tok = self.vault.get_platform_secret("mcp:jarvis_ai").get("token", "")
+                    has_tok = bool(tok)
+                    res = call_http_mcp(ext_url, "tools/list", {}, bearer_token=tok)
+                else:
+                    res = {"ok": False, "error": "Companion JARVIS AI MCP links inside the Android APK (`com.example.jarvis`)."}
                 tok_s = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
                 if not tok_s and (sid == "hfspace_video" or sid.startswith("hf_") or "mcp-hfspace" in str(srv.get("command_or_url") or "")):
                     tok_s = (
@@ -903,6 +910,48 @@ class JarvisDesktopBridge:
             if srv.get("transport") == "builtin":
                 self.db.toggle_mcp_server(msid, True)
                 self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "tools_count": srv.get("tools_count", 0), "message": f"{srv.get('name', msid)} ready!"})
+                return
+            if srv.get("transport") == "companion_mcp" or msid == "jarvis_ai":
+                ext_url = os.environ.get("JARVIS_AI_MCP_URL", "").strip()
+                if ext_url:
+                    self.db.toggle_mcp_server(msid, True)
+                    res_c = call_http_mcp(ext_url, "tools/list", {}, bearer_token=self.vault.get_platform_secret("mcp:jarvis_ai").get("token", ""))
+                    t_c = res_c.get("result", {}).get("tools", []) if isinstance(res_c.get("result"), dict) else []
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": bool(t_c), "mode": "direct_open", "tools_count": len(t_c), "message": f"Connected JARVIS AI Companion MCP ({len(t_c)} tools)!"})
+                else:
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "token_required", "auth_url": "", "message": "Companion JARVIS AI MCP connects directly inside Android APK. On Linux, set JARVIS_AI_MCP_URL or paste a local HTTP MCP URL."})
+                return
+            if cmd_url.startswith("kaggle://"):
+                tok_k = self.vault.get_platform_secret("mcp:kaggle").get("token", "")
+                if not tok_k:
+                    open_url_in_external_browser("https://www.kaggle.com/settings/account")
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "auth_url": "https://www.kaggle.com/settings/account", "message": "Opened Kaggle Settings — create/copy API Token (`KGAT_...` or `kaggle.json`) and paste below!"})
+                    return
+                pr_k = call_http_mcp(cmd_url, "tools/call", {"name": "kaggle_list_kernels", "arguments": {"page": 1}}, bearer_token=tok_k)
+                ok_k = bool(pr_k.get("ok") and int(pr_k.get("status") or 200) < 400)
+                if ok_k:
+                    self.db.toggle_mcp_server(msid, True)
+                    self.db.set_setting(f"mcp_probed:{msid}", "7")
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "signed_in": True, "tools_count": 7, "message": "Kaggle MCP connected & verified (7 tools)!"})
+                else:
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "token_required", "error": pr_k.get("error") or "Kaggle auth failed — paste valid KGAT_ token or kaggle.json."})
+                return
+            if cmd_url.startswith("colab://"):
+                tok_c = self.vault.get_platform_secret("mcp:colab").get("token", "")
+                if not tok_c.startswith("http"):
+                    open_url_in_external_browser("https://colab.research.google.com/")
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "auth_url": "https://colab.research.google.com/", "message": "Copy the 1-Cell Colab MCP script in JarvisOS, run it on Colab, and paste the live https://...trycloudflare.com/mcp URL below!"})
+                    return
+                pr_c = call_http_mcp(tok_c, "tools/list", {})
+                t_c = pr_c.get("result", {}).get("tools", []) if isinstance(pr_c.get("result"), dict) else []
+                if pr_c.get("ok", True) and not pr_c.get("error"):
+                    cnt_c = len(t_c) or 2
+                    self.db.update_mcp_tools_count(msid, cnt_c)
+                    self.db.toggle_mcp_server(msid, True)
+                    self.db.set_setting(f"mcp_probed:{msid}", str(cnt_c))
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "direct_open", "signed_in": True, "tools_count": cnt_c, "message": f"Colab GPU MCP connected ({cnt_c} tools)!"})
+                else:
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": False, "mode": "token_required", "error": pr_c.get("error") or "Colab tunnel unreachable"})
                 return
             if srv.get("transport") == "stdio":
                 tok_s = self.vault.get_platform_secret(f"mcp:{msid}").get("token", "")
