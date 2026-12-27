@@ -524,14 +524,26 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             seen_h: set[str] = set()
             for item in _load_cached_bridge_mcps():
                 mid = str(item.get("id") or "")
-                hay = f"{mid} {item.get('name', '')} {item.get('command_or_url', '')}".lower()
+                hay = f"{mid} {item.get('name', '')} {item.get('command_or_url', '')} {item.get('description', '')}".lower()
                 if not q or q == "search" or q in hay:
                     if mid and mid not in seen_h:
                         seen_h.add(mid)
                         hits.append({"server_id": mid, "name": item.get("name", mid), "transport": item.get("transport", "http"), "command_or_url": item.get("command_or_url", "")})
                 if len(hits) >= 25:
                     break
-            return {"ok": True, "query": q, "count": len(hits), "matches": hits}
+            live_matches: list[dict[str, Any]] = []
+            if q and q != "search" and (m_args.get("live") or len(hits) < 6):
+                try:
+                    sys_core = Path.home() / "projects" / "jarvis-os" / "core"
+                    if not sys_core.is_dir():
+                        sys_core = Path("/usr/lib/jarvis-os")
+                    if sys_core.is_dir() and str(sys_core) not in sys.path:
+                        sys.path.insert(0, str(sys_core))
+                    from jarvis_os_core.tools import search_universal_mcp_universe  # type: ignore
+                    live_matches = list(search_universal_mcp_universe(q, limit_per_source=4).get("items") or [])[:12]
+                except Exception:
+                    live_matches = []
+            return {"ok": True, "query": q, "count": len(hits), "matches": hits, "live_matches": live_matches}
         b = collect_local_device_bundle_standalone()
         tr = ""
         if not cmd_u:
@@ -552,16 +564,22 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                     tr = str(m.get("transport") or "")
                     break
         if not tok:
-            tok = str((b.get("mcp_tokens") or {}).get(sid) or "")
+            toks_m = b.get("mcp_tokens") or {}
+            tok = str(toks_m.get(sid) or "")
+            if not tok and ("hf" in sid or "hfspace" in cmd_u or "huggingface" in cmd_u):
+                tok = str(toks_m.get("huggingface") or "")
         if not cmd_u:
             return {"ok": False, "error": f"Unknown MCP server/command in bridge: {sid}"}
         params = {"name": tool_name, "arguments": m_args} if method == "tools/call" else m_args
-        if tr == "http" or cmd_u.startswith(("http://", "https://")):
+        if tr == "http" or cmd_u.startswith(("http://", "https://", "openapi://", "hfmodel://")):
             return _call_bridge_http_mcp(cmd_u, method=method, params=params, bearer_token=tok)
         env = os.environ.copy()
         if tok:
             env["MCP_TOKEN"] = tok
             env["API_KEY"] = tok
+            env["ACCESS_TOKEN"] = tok
+            env["HF_TOKEN"] = tok
+            env["PIXVERSE_OPENAPI_KEY"] = tok
             env["GITHUB_PERSONAL_ACCESS_TOKEN"] = tok
         _power_acquire(f"mcp:{sid}")
         proc = subprocess.Popen(cmd_u, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -694,12 +712,19 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
             servers = data.get("mcpServers")
             if not isinstance(servers, dict):
                 servers = {}
+            hf_shared_tok = ""
+            for ent in merged_mcps:
+                if str(ent.get("id") or "").strip() == "huggingface" and str(ent.get("token") or "").strip():
+                    hf_shared_tok = str(ent.get("token") or "").strip()
+                    break
             servers["jarvis_os"] = {"serverUrl": mcp_ep, "disabled": False}
             for ent in merged_mcps[:60]:
                 sid = str(ent.get("id") or "").strip()
                 tr = str(ent.get("transport") or "http").strip().lower()
                 cu = str(ent.get("command_or_url") or "").strip()
                 tok = str(ent.get("token") or "").strip()
+                if not tok and hf_shared_tok and ("hf" in sid or "mcp-hfspace" in cu or "huggingface" in cu):
+                    tok = hf_shared_tok
                 if not sid or not cu or tr == "builtin":
                     continue
                 if tr == "http" and cu.startswith(("http://", "https://")):
@@ -765,12 +790,21 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
 
 
 def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str, Any] | None = None, bearer_token: str = "") -> dict[str, Any]:
+    if str(url or "").startswith(("openapi://", "hfmodel://")):
+        for core_cand in (str(Path.home() / "projects" / "jarvis-os" / "core"), "/usr/lib/jarvis-os"):
+            if os.path.isdir(core_cand) and core_cand not in sys.path:
+                sys.path.insert(0, core_cand)
+        try:
+            from jarvis_os_core.tools import call_http_mcp as _core_http_mcp  # type: ignore
+            return _core_http_mcp(url, method=method, params=params, bearer_token=bearer_token)
+        except Exception as exc:
+            return {"ok": False, "error": f"OpenAPI/HF adapter unavailable: {exc}"}
     low_u = (url or "").lower()
     is_strict = any(h in low_u for h in ("heygen.com", "invideo.io", "varg.ai", "ghostviralai.com", "pictory.ai"))
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.1",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.2",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -783,7 +817,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.1"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.2"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2092,8 +2126,8 @@ def prepare_mcp_oauth_standalone(
     www_auth = ""
     init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.1"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.1"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.2"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.2"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 init_ok = True
@@ -2214,7 +2248,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.1", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.2", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2501,7 +2535,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.4.1"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.2"},
                     },
                 })
                 return

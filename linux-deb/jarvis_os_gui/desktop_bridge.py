@@ -385,6 +385,12 @@ class JarvisDesktopBridge:
         oauths = vdata.get("oauth") or {}
         gh_tok = str((platforms.get("github") or {}).get("token") or (oauths.get("github_oauth") or {}).get("access_token") or "")
         google_tok = str((oauths.get("google_oauth") or {}).get("access_token") or "")
+        hf_tok = str(
+            (platforms.get("mcp:huggingface") or {}).get("token")
+            or (oauths.get("huggingface") or {}).get("access_token")
+            or (platforms.get("huggingface") or {}).get("token")
+            or ""
+        )
         settings = self.db.get_all_settings()
         out = []
         for m in self.db.list_mcp_servers():
@@ -394,13 +400,17 @@ class JarvisDesktopBridge:
             except Exception:
                 meta = {}
             sid = m["id"]
+            cu = str(m.get("command_or_url") or "")
             auth_type = meta.get("auth_type", "none")
             transport = m.get("transport", "http")
-            tok = str((platforms.get(f"mcp:{sid}") or {}).get("token") or "")
+            ov = oauths.get(sid) or {}
+            tok = str((platforms.get(f"mcp:{sid}") or {}).get("token") or ov.get("access_token") or "")
             if not tok and sid == "github":
                 tok = gh_tok
             if not tok and (sid.startswith("google_") or sid == "stitch"):
                 tok = google_tok
+            if not tok and (sid == "hfspace_video" or sid.startswith("hf_") or sid == "huggingface" or "mcp-hfspace" in cu or cu.startswith("hfmodel://")):
+                tok = hf_tok
             has_tok = bool(tok)
             raw_probed = bool(settings.get(f"mcp_probed:{sid}", ""))
             probed_live = (transport == "builtin") or (raw_probed and (auth_type == "none" or has_tok))
@@ -830,12 +840,27 @@ class JarvisDesktopBridge:
                 has_tok = True
             elif srv.get("transport") == "stdio":
                 tok_s = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+                if not tok_s and (sid == "hfspace_video" or sid.startswith("hf_") or "mcp-hfspace" in str(srv.get("command_or_url") or "")):
+                    tok_s = (
+                        self.vault.get_platform_secret("mcp:huggingface").get("token")
+                        or (self.vault.get_oauth_token("huggingface") or {}).get("access_token")
+                        or self.vault.get_platform_secret("huggingface").get("token")
+                        or ""
+                    )
                 res = call_stdio_mcp(srv.get("command_or_url", ""), "tools/list", {}, token=tok_s)
                 has_tok = bool(tok_s)
             else:
-                tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "")
+                ov = self.vault.get_oauth_token(sid) or {}
+                tok = self.vault.get_platform_secret(f"mcp:{sid}").get("token", "") or ov.get("access_token", "")
                 if not tok and srv.get("auth_type") == "google_oauth":
                     tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
+                if not tok and (sid == "huggingface" or str(srv.get("command_or_url") or "").startswith("hfmodel://")):
+                    tok = (
+                        self.vault.get_platform_secret("mcp:huggingface").get("token")
+                        or (self.vault.get_oauth_token("huggingface") or {}).get("access_token")
+                        or self.vault.get_platform_secret("huggingface").get("token")
+                        or ""
+                    )
                 has_tok = bool(tok)
                 res = call_http_mcp(srv.get("command_or_url", ""), "tools/list", {}, bearer_token=tok)
             tools_arr = res.get("result", {}).get("tools", []) if isinstance(res.get("result"), dict) else []
@@ -973,80 +998,14 @@ class JarvisDesktopBridge:
         self._run_bg(_worker)
 
     def search_live_mcp_registry_async(self, query: str = "") -> None:
-        """Query live global Official MCP Registry + npm Registry on demand."""
+        """Query 7 real global universes (Official MCP, Docker, HF Spaces/Models, GitHub, npm, PyPI)."""
         def _worker() -> None:
-            import urllib.request
-            q = str(query or "").strip()
-            items: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.3"}
-            reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers?limit=30" + (
-                f"&search={urllib.parse.quote(q)}" if q else ""
-            )
             try:
-                with urllib.request.urlopen(urllib.request.Request(reg_u, headers=hdr), timeout=12) as r:
-                    data = json.loads(r.read().decode("utf-8", "replace"))
-                for raw in data.get("servers") or []:
-                    srv = raw.get("server") if isinstance(raw, dict) and isinstance(raw.get("server"), dict) else raw
-                    if not isinstance(srv, dict):
-                        continue
-                    title = str(srv.get("title") or "").strip() or str(srv.get("name") or "")
-                    desc = str(srv.get("description") or title)
-                    cmd_url = ""
-                    tr = "http"
-                    for rm in srv.get("remotes") or []:
-                        if isinstance(rm, dict) and str(rm.get("url") or "").startswith("http"):
-                            cmd_url = str(rm["url"])
-                            break
-                    if not cmd_url:
-                        for pk in srv.get("packages") or []:
-                            if not isinstance(pk, dict):
-                                continue
-                            rt = str(pk.get("registryType") or "").lower()
-                            ident = str(pk.get("identifier") or "")
-                            if ident:
-                                tr = "stdio"
-                                cmd_url = f"uvx {ident}" if rt == "pypi" else (f"docker run -i --rm {ident}" if rt == "oci" else (f"npx -y {ident}" if rt == "npm" else ident))
-                                break
-                    if not cmd_url or cmd_url.lower() in seen:
-                        continue
-                    seen.add(cmd_url.lower())
-                    items.append({
-                        "name": title,
-                        "transport": tr,
-                        "command_or_url": cmd_url,
-                        "auth_type": "none",
-                        "oauth_url": str(srv.get("websiteUrl") or ((srv.get("repository") or {}).get("url") or "")),
-                        "description": desc,
-                        "source": "Official MCP Registry",
-                    })
-            except Exception:
-                pass
-            if q:
-                try:
-                    npm_u = f"https://registry.npmjs.org/-/v1/search?text={urllib.parse.quote(q + ' mcp')}&size=15"
-                    with urllib.request.urlopen(urllib.request.Request(npm_u, headers=hdr), timeout=10) as r:
-                        nj = json.loads(r.read().decode("utf-8", "replace"))
-                    for obj in nj.get("objects") or []:
-                        pk = (obj or {}).get("package") or {}
-                        pname = str(pk.get("name") or "")
-                        cmd_url = f"npx -y {pname}" if pname else ""
-                        if not cmd_url or cmd_url.lower() in seen:
-                            continue
-                        seen.add(cmd_url.lower())
-                        lks = pk.get("links") or {}
-                        items.append({
-                            "name": pname,
-                            "transport": "stdio",
-                            "command_or_url": cmd_url,
-                            "auth_type": "oauth_or_token",
-                            "oauth_url": str(lks.get("repository") or lks.get("npm") or ""),
-                            "description": str(pk.get("description") or pname),
-                            "source": "npm Registry",
-                        })
-                except Exception:
-                    pass
-            self.emit_callback("onLiveMcpSearch", {"ok": True, "query": q, "items": items})
+                from jarvis_os_core.tools import search_universal_mcp_universe
+                res = search_universal_mcp_universe(str(query or ""), limit_per_source=12)
+            except Exception as exc:
+                res = {"ok": False, "query": str(query or ""), "items": [], "error": str(exc)}
+            self.emit_callback("onLiveMcpSearch", res)
         self._run_bg(_worker)
 
     def sync_antigem_mcp_async(self) -> None:
@@ -2088,13 +2047,8 @@ class JarvisDesktopBridge:
 
     def run_due_social_posts_async(self) -> None:
         def _run() -> None:
-            now = time.localtime()
-            due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", now), time.strftime("%H:%M", now))
-            results = [
-                self.agent.tools.execute("social_campaign", {"op": "post_now", "post_id": it["id"]}, "manual", "manual", [])
-                for it in due
-            ]
-            self.emit_callback("onSocialUploadDone", {"ok": True, "processed": len(results), "results": results})
+            res = self.agent.tools.execute("social_campaign", {"op": "run_due_today", "grace_minutes": 2}, "manual", "manual", [])
+            self.emit_callback("onSocialUploadDone", res)
             self.emit_callback("onSocialStateUpdated")
         threading.Thread(target=_run, daemon=True).start()
 
@@ -2115,15 +2069,12 @@ class JarvisDesktopBridge:
         self.emit_callback("onSocialStateUpdated")
 
     def _social_scheduler_loop(self) -> None:
-        while not self._social_stop.wait(60):
+        while not self._social_stop.wait(45):
             try:
                 if self.db.get_setting("social_schedule_enabled", "0") != "1":
                     continue
-                now = time.localtime()
-                due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", now), time.strftime("%H:%M", now))
-                for it in due:
-                    self.agent.tools.execute("social_campaign", {"op": "post_now", "post_id": it["id"]}, "sched", "sched", [])
-                if due:
+                res = self.agent.tools.execute("social_campaign", {"op": "run_due_today", "grace_minutes": 2}, "sched", "sched", [])
+                if (res or {}).get("processed", 0) > 0:
                     self.emit_callback("onSocialStateUpdated")
             except Exception:
                 pass

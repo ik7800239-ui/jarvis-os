@@ -84,7 +84,7 @@ public class JarvisFloatingService extends Service {
             startForegroundNotification("JarvisOS Social Auto", "Running scheduled Instagram & YouTube uploads...");
             new Thread(() -> {
                 try {
-                    JarvisSocialEngine.runDueTodayPosts(JarvisFloatingService.this, db, engine);
+                    JarvisSocialEngine.runDueTodayPosts(JarvisFloatingService.this, db, engine, 2);
                     MainActivity.dispatchSocialUpdatedToUi();
                 } catch (Exception ignored) {
                 } finally {

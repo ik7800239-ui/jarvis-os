@@ -232,48 +232,58 @@ class JarvisDatabase:
                 """,
                 prov_rows,
             )
-            mcp_rows = []
-            for m in load_full_mcp_catalog():
-                tr = m.get("transport", "builtin")
-                cmd_u = m.get("command_or_url") or f"builtin://{m['id']}"
-                meta = json.dumps({
-                    "auth_type": m.get("auth_type", "none"),
-                    "oauth_url": m.get("oauth_url", ""),
-                    "category": m.get("category", "ai"),
-                    "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
-                    "description": m.get("description", m.get("name", "")),
-                    "icon_url": m.get("icon_url", ""),
-                    "curated": bool(m.get("curated", False)),
-                })
-                mcp_rows.append((m["id"], m["name"], tr, cmd_u, meta, 1 if m.get("enabled", True) else 0, int(m.get("tools_count", 0))))
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                mcp_rows,
-            )
-            curated_updates = [
-                (
-                    m["name"],
-                    m.get("command_or_url") or f"builtin://{m['id']}",
-                    json.dumps({
+            mcp_cat = load_full_mcp_catalog()
+            curated_cnt = sum(1 for m in mcp_cat if m.get("curated"))
+            target_sig = f"{len(mcp_cat)}:{curated_cnt}"
+            sig_row = conn.execute("SELECT value FROM settings WHERE key = 'mcp_catalog_seed_sig'").fetchone()
+            cur_mcp_cnt_row = conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()
+            if not sig_row or sig_row[0] != target_sig or int((cur_mcp_cnt_row or [0])[0]) < len(mcp_cat):
+                mcp_rows = []
+                for m in mcp_cat:
+                    tr = m.get("transport", "builtin")
+                    cmd_u = m.get("command_or_url") or f"builtin://{m['id']}"
+                    meta = json.dumps({
                         "auth_type": m.get("auth_type", "none"),
                         "oauth_url": m.get("oauth_url", ""),
                         "category": m.get("category", "ai"),
                         "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
                         "description": m.get("description", m.get("name", "")),
                         "icon_url": m.get("icon_url", ""),
-                        "curated": True,
-                    }),
-                    m["id"],
-                )
-                for m in load_full_mcp_catalog() if m.get("curated")
-            ]
-            if curated_updates:
+                        "curated": bool(m.get("curated", False)),
+                    })
+                    mcp_rows.append((m["id"], m["name"], tr, cmd_u, meta, 1 if m.get("enabled", True) else 0, int(m.get("tools_count", 0))))
                 conn.executemany(
-                    "UPDATE mcp_servers SET name = ?, command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
-                    curated_updates,
+                    """
+                    INSERT OR IGNORE INTO mcp_servers (id, name, transport, command_or_url, env_json, enabled, tools_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    mcp_rows,
+                )
+                curated_updates = [
+                    (
+                        m["name"],
+                        m.get("command_or_url") or f"builtin://{m['id']}",
+                        json.dumps({
+                            "auth_type": m.get("auth_type", "none"),
+                            "oauth_url": m.get("oauth_url", ""),
+                            "category": m.get("category", "ai"),
+                            "pricing_tier": m.get("pricing_tier", "free" if m.get("auth_type", "none") == "none" else "freemium"),
+                            "description": m.get("description", m.get("name", "")),
+                            "icon_url": m.get("icon_url", ""),
+                            "curated": True,
+                        }),
+                        m["id"],
+                    )
+                    for m in mcp_cat if m.get("curated")
+                ]
+                if curated_updates:
+                    conn.executemany(
+                        "UPDATE mcp_servers SET name = ?, command_or_url = ?, env_json = ? WHERE id = ? AND command_or_url NOT LIKE 'http://127.0.0.1%'",
+                        curated_updates,
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('mcp_catalog_seed_sig', ?)",
+                    (target_sig,),
                 )
             defaults = {
                 "theme_id": "starry_night",
@@ -1294,6 +1304,33 @@ class JarvisDatabase:
         with self._connect() as conn:
             conn.execute(f"UPDATE social_queue SET {cols} WHERE id = ?", vals)
 
+    def claim_social_post(self, post_id: str, allow_retry_failed: bool = False) -> dict[str, Any] | None:
+        """Atomically claim a queued social post (PENDING/RENDERED -> UPLOADING) to prevent duplicate uploads."""
+        if not post_id:
+            return None
+        now = time.time()
+        stale_cutoff = now - 900.0
+        allowed = ("PENDING", "RENDERED", "FAILED") if allow_retry_failed else ("PENDING", "RENDERED")
+        placeholders = ",".join("?" for _ in allowed)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE social_queue
+                SET status = CASE WHEN TRIM(COALESCE(video_path, '')) != '' THEN 'RENDERED' ELSE 'PENDING' END,
+                    updated_at = ?
+                WHERE status = 'UPLOADING' AND updated_at < ?
+                """,
+                (now, stale_cutoff),
+            )
+            cur = conn.execute(
+                f"UPDATE social_queue SET status = 'UPLOADING', updated_at = ? WHERE id = ? AND status IN ({placeholders})",
+                [now, post_id, *allowed],
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM social_queue WHERE id = ?", (post_id,)).fetchone()
+        return dict(row) if row else None
+
     def delete_social_post(self, post_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM social_queue WHERE id = ?", (post_id,))
@@ -1319,7 +1356,7 @@ class JarvisDatabase:
         return [dict(r) for r in rows]
 
     def get_social_stats(self) -> dict[str, Any]:
-        counts = {"PENDING": 0, "RENDERED": 0, "UPLOADED": 0, "FAILED": 0}
+        counts = {"PENDING": 0, "RENDERED": 0, "UPLOADING": 0, "UPLOADED": 0, "FAILED": 0}
         next_run = ""
         next_title = ""
         with self._connect() as conn:
@@ -1336,6 +1373,7 @@ class JarvisDatabase:
             "total": sum(counts.values()),
             "pending": counts["PENDING"],
             "rendered": counts["RENDERED"],
+            "uploading": counts["UPLOADING"],
             "uploaded": counts["UPLOADED"],
             "failed": counts["FAILED"],
             "next_run": next_run,

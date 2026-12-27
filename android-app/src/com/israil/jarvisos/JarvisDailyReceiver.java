@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.PersistableBundle;
+import android.os.PowerManager;
 
 import java.text.SimpleDateFormat;
 import java.util.Calendar;
@@ -27,11 +28,21 @@ public class JarvisDailyReceiver extends BroadcastReceiver {
         String action = intent != null ? intent.getAction() : "";
         JarvisRuntimeHost host = JarvisRuntimeHost.get(context);
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
-                || "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
+                || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
+                || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                || "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED".equals(action)) {
             rescheduleDailyAlarm(context, host.db);
             return;
         }
         if (ACTION_DAILY_SOCIAL_RUN.equals(action)) {
+            PowerManager.WakeLock wl = null;
+            try {
+                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvisos:daily_social");
+                    wl.acquire(90_000L);
+                }
+            } catch (Exception ignored) {}
             try {
                 Intent svc = new Intent(context, JarvisFloatingService.class);
                 svc.setAction(JarvisFloatingService.ACTION_RUN_DAILY_SOCIAL);
@@ -47,10 +58,15 @@ public class JarvisDailyReceiver extends BroadcastReceiver {
                                 JarvisDailyJobService.JOB_ID + 1,
                                 new ComponentName(context, JarvisDailyJobService.class))
                                 .setOverrideDeadline(15000L)
+                                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                                 .setExtras(ex)
                                 .build());
                     }
                 } catch (Exception ignored) {}
+            } finally {
+                if (wl != null && wl.isHeld()) {
+                    try { wl.release(); } catch (Exception ignored) {}
+                }
             }
             rescheduleDailyAlarm(context, host.db);
         }
@@ -87,7 +103,7 @@ public class JarvisDailyReceiver extends BroadcastReceiver {
         cal.set(Calendar.SECOND, 0);
         cal.set(Calendar.MILLISECOND, 0);
         long now = System.currentTimeMillis();
-        if (cal.getTimeInMillis() <= now + 5000L) {
+        if (cal.getTimeInMillis() <= now + 120_000L) {
             cal.add(Calendar.DAY_OF_YEAR, 1);
         }
         long triggerAt = cal.getTimeInMillis();

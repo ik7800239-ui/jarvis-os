@@ -88,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.4.1";
+    public static final String BRIDGE_VERSION = "8.4.2";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -1013,12 +1013,12 @@ public class AgentNativeEngine {
                 "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
                 (customRules.isEmpty() ? "" : ("\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n" + customRules + "\n")) +
                 autoCapSb.toString() +
-                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, create_video, social_campaign, hot_gate, spawn_subagent (plus dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents incl. OpenMontage & Monetag SDK, & 11,038+ MCP servers).\n" +
+                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, create_video, social_campaign, remove_video_watermark, hot_gate, spawn_subagent (plus dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents incl. OpenMontage & Monetag SDK, & 26,888+ Offline / 1M+ Live MCP servers).\n" +
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) Autonomous Zero-Toggle Capabilities & CLI: NEVER ask the user to manually enable any Skill, Plugin, Agent, or MCP server in Settings! Jarvis auto-activates relevant Skills/Plugins/MCPs each turn, and calling `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(...)` automatically enables any disabled Skill/Plugin/MCP on demand! Use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 11,038+ MCPs (including `monetag` / `platform_action(platform='monetag', ...)`). " +
-                "(5) Chat Deliverables, Inline Video & Watermark Clean: whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
+                "(4) Autonomous Zero-Toggle Capabilities & CLI: NEVER ask the user to manually enable any Skill, Plugin, Agent, or MCP server in Settings! Jarvis auto-activates relevant Skills/Plugins/MCPs each turn, and calling `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(...)` automatically enables any disabled Skill/Plugin/MCP on demand! Use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 26,888+ offline & 1M+ live MCPs (`openapi://`, `hfmodel://`, `monetag`, `pixverse`, `hfspace_video`). " +
+                "(5) Chat Deliverables, Interactive Design Choices, Inline Video & Watermark Clean: when the user asks for UI, website, poster, logo, thumbnail, theme, or visual style options, include `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"Why it fits\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff'>...</div>\",\"prompt_patch\":\"Use Design Name style\"}]]` with 2-3 visual cards so the user can pick cleanly in chat. Whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/PixVerse/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
                 "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
@@ -3599,7 +3599,19 @@ public class AgentNativeEngine {
                         if (matches.length() >= 25) break;
                     }
                 }
-                return new JSONObject().put("ok", true).put("query", q).put("count", matches.length()).put("matches", matches);
+                JSONArray liveMatches = new JSONArray();
+                boolean wantLive = (arguments != null && arguments.optBoolean("live", false))
+                        || (!q.isEmpty() && !"search".equals(q) && matches.length() < 6);
+                if (wantLive) {
+                    try {
+                        JSONArray lItems = searchLiveMcpRegistry(q).optJSONArray("items");
+                        if (lItems != null) {
+                            for (int i = 0; i < Math.min(12, lItems.length()); i++) liveMatches.put(lItems.get(i));
+                        }
+                    } catch (Exception ignored) {}
+                }
+                return new JSONObject().put("ok", true).put("query", q).put("count", matches.length())
+                        .put("matches", matches).put("live_matches", liveMatches);
             }
 
             JSONObject srv = db.findMcpServerByIdOrQuery(sid);
@@ -3651,6 +3663,27 @@ public class AgentNativeEngine {
                 return new JSONObject().put("ok", false).put("error", "Start Termux Bridge to run CLI/stdio MCP: " + srv.optString("command_or_url"));
             }
             String ep = srv.optString("command_or_url", "");
+            if (ep.startsWith("openapi://")) {
+                JSONObject oRes = callOpenApiMcp(ep, method, toolName, arguments, tok);
+                boolean okO = oRes.optBoolean("ok", false);
+                int tcO = oRes.optInt("tools_count", 0);
+                if ("tools/list".equals(method)) {
+                    if (okO && tcO > 0) db.updateMcpToolsCount(sid, tcO);
+                    boolean siO = okO && ("none".equals(srv.optString("auth_type", "none")) || !tok.isEmpty());
+                    db.setSetting("mcp_probed:" + sid, siO ? String.valueOf(tcO > 0 ? tcO : 12) : "");
+                    oRes.put("signed_in", siO);
+                }
+                return oRes;
+            }
+            if (ep.startsWith("hfmodel://")) {
+                JSONObject hfRes = callHfModelMcp(ep, method, toolName, arguments, tok);
+                boolean okH = hfRes.optBoolean("ok", false);
+                if ("tools/list".equals(method)) {
+                    db.setSetting("mcp_probed:" + sid, (okH && !tok.isEmpty()) ? "1" : "");
+                    hfRes.put("signed_in", okH && !tok.isEmpty());
+                }
+                return hfRes;
+            }
             boolean isStrict = ep.contains("heygen.com") || ep.contains("invideo.io") || ep.contains("varg.ai")
                     || ep.contains("ghostviralai.com") || ep.contains("pictory.ai");
             JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
@@ -4750,6 +4783,8 @@ public class AgentNativeEngine {
                         }
                     }
                     JSONArray allMcps = db.listMcpServers();
+                    List<JSONObject> prioHigh = new ArrayList<>();
+                    List<JSONObject> prioRest = new ArrayList<>();
                     for (int i = 0; i < allMcps.length(); i++) {
                         JSONObject m = allMcps.optJSONObject(i);
                         if (m == null || !m.optBoolean("enabled", false) || "builtin".equals(m.optString("transport", ""))) continue;
@@ -4758,15 +4793,18 @@ public class AgentNativeEngine {
                         String mtok = db.getMcpAuthToken(msid);
                         if (autoSyncIds.contains(msid) || m.optBoolean("curated", false) || !mtok.isEmpty() || msid.startsWith("mcp_")) {
                             seenSync.add(msid);
-                            mcpSyncEntries.put(new JSONObject()
+                            JSONObject entry = new JSONObject()
                                     .put("id", msid)
                                     .put("name", m.optString("name", msid))
                                     .put("transport", m.optString("transport", "http"))
                                     .put("command_or_url", m.optString("command_or_url", ""))
-                                    .put("token", mtok));
+                                    .put("token", mtok);
+                            if (autoSyncIds.contains(msid) || !mtok.isEmpty()) prioHigh.add(entry);
+                            else prioRest.add(entry);
                         }
-                        if (mcpSyncEntries.length() >= 48) break;
                     }
+                    for (JSONObject e : prioHigh) { if (mcpSyncEntries.length() < 60) mcpSyncEntries.put(e); }
+                    for (JSONObject e : prioRest) { if (mcpSyncEntries.length() < 60) mcpSyncEntries.put(e); }
                     if (!savedConvId.isEmpty() || mcpSyncEntries.length() > 0) {
                         promptSb.append("\n[JarvisOS MCP Bridge Live: `jarvis_os` MCP synced in ~/.gemini/config/mcp_config.json with `jarvis_mcp_search`, `jarvis_mcp_call`, `jarvis_use_skill_plugin`, `jarvis_create_video`, `jarvis_social_campaign`, `jarvis_platform_action` + enabled external MCPs]");
                     }
@@ -5044,103 +5082,377 @@ public class AgentNativeEngine {
         }
     }
 
+    private final Map<String, JSONObject> openApiSpecCache = new HashMap<>();
+
+    private JSONObject callOpenApiMcp(String ep, String method, String toolName, JSONObject arguments, String tok) {
+        JSONObject out = new JSONObject();
+        try {
+            String specUrl = ep.substring("openapi://".length()).trim();
+            JSONObject spec = openApiSpecCache.get(specUrl);
+            if (spec == null) {
+                Map<String, String> h = new HashMap<>();
+                h.put("Accept", "application/json");
+                h.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+                if (tok != null && !tok.isEmpty()) h.put("Authorization", "Bearer " + tok);
+                HttpResp sr = httpCall(specUrl, "GET", null, h, 18000);
+                if (sr == null || sr.code >= 400 || sr.body == null || !sr.body.trim().startsWith("{")) {
+                    return out.put("ok", false).put("error", "OpenAPI spec fetch failed: HTTP " + (sr != null ? sr.code : 0));
+                }
+                spec = new JSONObject(sr.body.trim());
+                openApiSpecCache.put(specUrl, spec);
+            }
+            String baseUrl = "";
+            JSONArray srvs = spec.optJSONArray("servers");
+            if (srvs != null && srvs.length() > 0 && srvs.optJSONObject(0) != null) {
+                baseUrl = srvs.optJSONObject(0).optString("url", "");
+            }
+            if (baseUrl.isEmpty() && !spec.optString("host", "").isEmpty()) {
+                JSONArray sch = spec.optJSONArray("schemes");
+                String sc = (sch != null && sch.length() > 0) ? sch.optString(0, "https") : "https";
+                baseUrl = sc + "://" + spec.optString("host") + spec.optString("basePath", "");
+            }
+            if (!baseUrl.startsWith("http")) {
+                URL su = new URL(specUrl);
+                String origin = su.getProtocol() + "://" + su.getAuthority();
+                baseUrl = baseUrl.isEmpty() ? origin : (baseUrl.startsWith("/") ? origin + baseUrl : origin + "/" + baseUrl);
+            }
+            JSONObject paths = spec.optJSONObject("paths");
+            JSONArray toolsArr = new JSONArray();
+            List<JSONObject> opSpecs = new ArrayList<>();
+            if (paths != null) {
+                Iterator<String> pk = paths.keys();
+                while (pk.hasNext() && opSpecs.size() < 48) {
+                    String pth = pk.next();
+                    JSONObject pObj = paths.optJSONObject(pth);
+                    if (pObj == null) continue;
+                    for (String hm : new String[]{"get", "post", "put", "patch", "delete"}) {
+                        JSONObject op = pObj.optJSONObject(hm);
+                        if (op == null) continue;
+                        String slugP = pth.replaceAll("[^a-zA-Z0-9]+", "_").replaceAll("^_+|_+$", "");
+                        if (slugP.length() > 36) slugP = slugP.substring(0, 36);
+                        if (slugP.isEmpty()) slugP = "root";
+                        String tn = op.optString("operationId", hm.toUpperCase(Locale.US) + "__" + slugP);
+                        if (tn.length() > 64) tn = tn.substring(0, 64);
+                        String desc = op.optString("summary", op.optString("description", hm.toUpperCase(Locale.US) + " " + pth));
+                        if (desc.length() > 220) desc = desc.substring(0, 220);
+                        toolsArr.put(new JSONObject().put("name", tn).put("description", desc)
+                                .put("inputSchema", new JSONObject().put("type", "object").put("additionalProperties", true)));
+                        opSpecs.add(new JSONObject().put("name", tn).put("method", hm.toUpperCase(Locale.US)).put("path", pth));
+                        if (opSpecs.size() >= 48) break;
+                    }
+                }
+            }
+            if ("tools/list".equals(method)) {
+                return new JSONObject().put("ok", true).put("status", 200).put("tools_count", toolsArr.length())
+                        .put("result", new JSONObject().put("tools", toolsArr));
+            }
+            JSONObject chosen = null;
+            for (JSONObject os : opSpecs) {
+                if (toolName != null && toolName.equals(os.optString("name"))) { chosen = os; break; }
+            }
+            if (chosen == null && !opSpecs.isEmpty()) chosen = opSpecs.get(0);
+            if (chosen == null) return out.put("ok", false).put("error", "No operations found in OpenAPI spec");
+            String callPath = chosen.optString("path", "/");
+            JSONObject remArgs = arguments != null ? new JSONObject(arguments.toString()) : new JSONObject();
+            List<String> keysToRm = new ArrayList<>();
+            Iterator<String> ak = remArgs.keys();
+            while (ak.hasNext()) {
+                String k = ak.next();
+                String ph = "{" + k + "}";
+                if (callPath.contains(ph)) {
+                    callPath = callPath.replace(ph, URLEncoder.encode(String.valueOf(remArgs.opt(k)), "UTF-8"));
+                    keysToRm.add(k);
+                }
+            }
+            for (String rm : keysToRm) remArgs.remove(rm);
+            String fullU = (baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl)
+                    + (callPath.startsWith("/") ? callPath : ("/" + callPath));
+            String hm = chosen.optString("method", "GET");
+            String body = null;
+            if (("GET".equals(hm) || "DELETE".equals(hm)) && remArgs.length() > 0) {
+                StringBuilder qs = new StringBuilder();
+                Iterator<String> qk = remArgs.keys();
+                while (qk.hasNext()) {
+                    String k = qk.next();
+                    if (qs.length() > 0) qs.append("&");
+                    qs.append(URLEncoder.encode(k, "UTF-8")).append("=").append(URLEncoder.encode(String.valueOf(remArgs.opt(k)), "UTF-8"));
+                }
+                fullU += (fullU.contains("?") ? "&" : "?") + qs;
+            } else if ("POST".equals(hm) || "PUT".equals(hm) || "PATCH".equals(hm)) {
+                body = remArgs.toString();
+            }
+            Map<String, String> ch = new HashMap<>();
+            ch.put("Accept", "application/json");
+            ch.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+            if (tok != null && !tok.isEmpty()) ch.put("Authorization", "Bearer " + tok);
+            HttpResp hr = httpCall(fullU, hm, body, ch, 20000);
+            boolean ok = hr != null && hr.code < 400;
+            String txt = hr != null && hr.body != null ? hr.body : "";
+            return new JSONObject().put("ok", ok).put("status", hr != null ? hr.code : 0)
+                    .put("url", fullU).put("tool", chosen.optString("name"))
+                    .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", txt.length() > 14000 ? txt.substring(0, 14000) : txt))));
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) { return out; }
+        }
+    }
+
+    private JSONObject callHfModelMcp(String ep, String method, String toolName, JSONObject arguments, String tok) {
+        JSONObject out = new JSONObject();
+        try {
+            String mid = ep.substring("hfmodel://".length()).replaceAll("^/+|/+$", "");
+            if (mid.isEmpty()) return out.put("ok", false).put("error", "Invalid hfmodel:// ID");
+            if ("tools/list".equals(method)) {
+                JSONArray t = new JSONArray().put(new JSONObject().put("name", "run_inference")
+                        .put("description", "Run HuggingFace Inference Router for " + mid)
+                        .put("inputSchema", new JSONObject().put("type", "object").put("properties", new JSONObject().put("inputs", new JSONObject().put("type", "string")))));
+                return new JSONObject().put("ok", true).put("status", 200).put("tools_count", 1).put("result", new JSONObject().put("tools", t));
+            }
+            JSONObject payload = arguments != null && (arguments.has("inputs") || arguments.has("messages"))
+                    ? arguments
+                    : new JSONObject().put("inputs", arguments != null ? arguments.optString("prompt", arguments.optString("text", arguments.toString())) : "");
+            Map<String, String> ch = new HashMap<>();
+            ch.put("Accept", "application/json");
+            ch.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+            if (tok != null && !tok.isEmpty()) ch.put("Authorization", "Bearer " + tok);
+            HttpResp hr = httpCall("https://router.huggingface.co/hf-inference/models/" + mid, "POST", payload.toString(), ch, 30000);
+            boolean ok = hr != null && hr.code < 400;
+            String txt = hr != null && hr.body != null ? hr.body : "";
+            return new JSONObject().put("ok", ok).put("status", hr != null ? hr.code : 0)
+                    .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", txt.length() > 14000 ? txt.substring(0, 14000) : txt))));
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) { return out; }
+        }
+    }
+
     public JSONObject searchLiveMcpRegistry(String rawQuery) {
         JSONObject out = new JSONObject();
         JSONArray items = new JSONArray();
         try {
-            String q = rawQuery == null ? "" : rawQuery.trim();
-            Set<String> seen = new HashSet<>();
-            Map<String, String> hdr = new HashMap<>();
+            final String q = rawQuery == null ? "" : rawQuery.trim();
+            final Map<String, String> hdr = new HashMap<>();
             hdr.put("Accept", "application/json");
-            hdr.put("User-Agent", "JarvisOS/8.3");
-            String regUrl = "https://registry.modelcontextprotocol.io/v0.1/servers?limit=30"
-                    + (q.isEmpty() ? "" : ("&search=" + URLEncoder.encode(q, "UTF-8")));
-            try {
-                HttpResp r1 = httpCall(regUrl, "GET", null, hdr, 12000);
-                if (r1.code == 200 && r1.body != null && r1.body.trim().startsWith("{")) {
-                    JSONArray srvs = new JSONObject(r1.body).optJSONArray("servers");
-                    if (srvs != null) {
-                        for (int i = 0; i < srvs.length(); i++) {
-                            JSONObject raw = srvs.optJSONObject(i);
-                            JSONObject srv = raw != null && raw.has("server") ? raw.optJSONObject("server") : raw;
-                            if (srv == null) continue;
-                            String rName = srv.optString("name", "");
-                            String title = srv.optString("title", "").trim();
-                            if (title.isEmpty()) title = rName;
-                            String desc = srv.optString("description", title);
-                            String cmdUrl = "";
-                            String tr = "http";
-                            String auth = "none";
-                            JSONArray rems = srv.optJSONArray("remotes");
-                            if (rems != null) {
-                                for (int ri = 0; ri < rems.length(); ri++) {
-                                    JSONObject rm = rems.optJSONObject(ri);
-                                    String ru = rm != null ? rm.optString("url", "") : "";
-                                    if (ru.startsWith("http")) { cmdUrl = ru; break; }
-                                }
-                            }
-                            if (cmdUrl.isEmpty()) {
-                                JSONArray pkgs = srv.optJSONArray("packages");
-                                if (pkgs != null && pkgs.length() > 0) {
-                                    JSONObject pk = pkgs.optJSONObject(0);
-                                    String rt = pk.optString("registryType", "").toLowerCase(Locale.US);
-                                    String ident = pk.optString("identifier", "");
-                                    if (!ident.isEmpty()) {
-                                        tr = "stdio";
-                                        if ("pypi".equals(rt)) cmdUrl = "uvx " + ident;
-                                        else if ("oci".equals(rt)) cmdUrl = "docker run -i --rm " + ident;
-                                        else if ("npm".equals(rt)) cmdUrl = "npx -y " + ident;
-                                        else cmdUrl = ident;
+            hdr.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+            final List<JSONObject> officialL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> dockerL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> hfSpaceL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> hfModelL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> ghL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> npmL = Collections.synchronizedList(new ArrayList<>());
+            final List<JSONObject> pypiL = Collections.synchronizedList(new ArrayList<>());
+            List<Thread> workers = new ArrayList<>();
+
+            workers.add(new Thread(() -> {
+                try {
+                    String regUrl = "https://registry.modelcontextprotocol.io/v0.1/servers?limit=15"
+                            + (q.isEmpty() ? "" : ("&search=" + URLEncoder.encode(q, "UTF-8")));
+                    HttpResp r1 = httpCall(regUrl, "GET", null, hdr, 8000);
+                    if (r1.code == 200 && r1.body != null && r1.body.trim().startsWith("{")) {
+                        JSONArray srvs = new JSONObject(r1.body).optJSONArray("servers");
+                        if (srvs != null) {
+                            for (int i = 0; i < srvs.length(); i++) {
+                                JSONObject raw = srvs.optJSONObject(i);
+                                JSONObject srv = raw != null && raw.has("server") ? raw.optJSONObject("server") : raw;
+                                if (srv == null) continue;
+                                String rName = srv.optString("name", "");
+                                String title = srv.optString("title", "").trim();
+                                if (title.isEmpty()) title = rName;
+                                String desc = srv.optString("description", title);
+                                String cmdUrl = "";
+                                String tr = "http";
+                                JSONArray rems = srv.optJSONArray("remotes");
+                                if (rems != null) {
+                                    for (int ri = 0; ri < rems.length(); ri++) {
+                                        JSONObject rm = rems.optJSONObject(ri);
+                                        String ru = rm != null ? rm.optString("url", "") : "";
+                                        if (ru.startsWith("http")) { cmdUrl = ru; break; }
                                     }
                                 }
+                                if (cmdUrl.isEmpty()) {
+                                    JSONArray pkgs = srv.optJSONArray("packages");
+                                    if (pkgs != null && pkgs.length() > 0) {
+                                        JSONObject pk = pkgs.optJSONObject(0);
+                                        String rt = pk.optString("registryType", "").toLowerCase(Locale.US);
+                                        String ident = pk.optString("identifier", "");
+                                        if (!ident.isEmpty()) {
+                                            tr = "stdio";
+                                            if ("pypi".equals(rt)) cmdUrl = "uvx " + ident;
+                                            else if ("oci".equals(rt)) cmdUrl = "docker run -i --rm " + ident;
+                                            else if ("npm".equals(rt)) cmdUrl = "npx -y " + ident;
+                                            else cmdUrl = ident;
+                                        }
+                                    }
+                                }
+                                if (cmdUrl.isEmpty()) continue;
+                                String repoU = srv.optJSONObject("repository") != null ? srv.optJSONObject("repository").optString("url", "") : "";
+                                officialL.add(new JSONObject().put("name", title).put("transport", tr).put("command_or_url", cmdUrl)
+                                        .put("auth_type", "http".equals(tr) ? "oauth_or_token" : "none")
+                                        .put("oauth_url", !srv.optString("websiteUrl", "").isEmpty() ? srv.optString("websiteUrl") : repoU)
+                                        .put("description", desc).put("source", "Official MCP Registry"));
                             }
-                            if (cmdUrl.isEmpty() || seen.contains(cmdUrl.toLowerCase(Locale.US))) continue;
-                            seen.add(cmdUrl.toLowerCase(Locale.US));
-                            String repoU = srv.optJSONObject("repository") != null ? srv.optJSONObject("repository").optString("url", "") : "";
-                            items.put(new JSONObject()
-                                    .put("name", title)
-                                    .put("transport", tr)
-                                    .put("command_or_url", cmdUrl)
-                                    .put("auth_type", auth)
-                                    .put("oauth_url", !srv.optString("websiteUrl", "").isEmpty() ? srv.optString("websiteUrl") : repoU)
-                                    .put("description", desc)
-                                    .put("source", "Official MCP Registry"));
                         }
                     }
-                }
-            } catch (Exception ignored) {}
+                } catch (Exception ignored) {}
+            }));
 
-            if (!q.isEmpty()) {
-                String npmUrl = "https://registry.npmjs.org/-/v1/search?text=" + URLEncoder.encode(q + " mcp", "UTF-8") + "&size=15";
+            workers.add(new Thread(() -> {
                 try {
-                    HttpResp r2 = httpCall(npmUrl, "GET", null, hdr, 10000);
-                    if (r2.code == 200 && r2.body != null && r2.body.trim().startsWith("{")) {
-                        JSONArray objs = new JSONObject(r2.body).optJSONArray("objects");
+                    String du = q.isEmpty()
+                            ? "https://hub.docker.com/v2/repositories/mcp/?page_size=12"
+                            : ("https://hub.docker.com/v2/search/repositories/?query=" + URLEncoder.encode(q + " mcp", "UTF-8") + "&page_size=12");
+                    HttpResp r = httpCall(du, "GET", null, hdr, 7000);
+                    if (r.code == 200 && r.body != null && r.body.trim().startsWith("{")) {
+                        JSONArray arr = new JSONObject(r.body).optJSONArray("results");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject it = arr.optJSONObject(i);
+                                if (it == null) continue;
+                                String nm = it.optString("repo_name", it.optString("name", "")).trim();
+                                if (!nm.isEmpty() && !nm.contains("/")) nm = "mcp/" + nm;
+                                if (nm.isEmpty()) continue;
+                                dockerL.add(new JSONObject().put("name", nm + " (Docker MCP)").put("transport", "stdio")
+                                        .put("command_or_url", "docker run -i --rm " + nm).put("auth_type", "oauth_or_token")
+                                        .put("oauth_url", "https://hub.docker.com/r/" + nm)
+                                        .put("description", it.optString("short_description", it.optString("description", "Docker MCP container " + nm)))
+                                        .put("source", "Docker Hub MCP"));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }));
+
+            workers.add(new Thread(() -> {
+                try {
+                    String su = "https://huggingface.co/api/spaces?limit=12&sort=likes&direction=-1"
+                            + (q.isEmpty() ? "" : ("&search=" + URLEncoder.encode(q, "UTF-8")));
+                    HttpResp r = httpCall(su, "GET", null, hdr, 7000);
+                    if (r.code == 200 && r.body != null && r.body.trim().startsWith("[")) {
+                        JSONArray arr = new JSONArray(r.body);
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject sp = arr.optJSONObject(i);
+                            if (sp == null) continue;
+                            String spId = sp.optString("id", "").trim();
+                            if (!spId.contains("/")) continue;
+                            hfSpaceL.add(new JSONObject().put("name", spId + " (HF Space MCP)").put("transport", "stdio")
+                                    .put("command_or_url", "npx -y @llmindset/mcp-hfspace " + spId).put("auth_type", "none")
+                                    .put("oauth_url", "https://huggingface.co/spaces/" + spId)
+                                    .put("description", "[" + sp.optInt("likes", 0) + "★ HF Space] Wrapped via @llmindset/mcp-hfspace")
+                                    .put("source", "HF Spaces (500k+)"));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }));
+
+            workers.add(new Thread(() -> {
+                try {
+                    String mu = "https://huggingface.co/api/models?limit=12&sort=downloads&direction=-1"
+                            + (q.isEmpty() ? "" : ("&search=" + URLEncoder.encode(q, "UTF-8")));
+                    HttpResp r = httpCall(mu, "GET", null, hdr, 7000);
+                    if (r.code == 200 && r.body != null && r.body.trim().startsWith("[")) {
+                        JSONArray arr = new JSONArray(r.body);
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject md = arr.optJSONObject(i);
+                            if (md == null) continue;
+                            String mid = md.optString("id", "").trim();
+                            if (!mid.contains("/")) continue;
+                            hfModelL.add(new JSONObject().put("name", mid + " (HF Model Router)").put("transport", "http")
+                                    .put("command_or_url", "hfmodel://" + mid).put("auth_type", "oauth_or_token")
+                                    .put("oauth_url", "https://huggingface.co/" + mid)
+                                    .put("description", "[" + md.optLong("downloads", 0) + " dl · " + md.optString("pipeline_tag", "ai") + "] HF Inference Router")
+                                    .put("source", "HF Models (1M+)"));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }));
+
+            workers.add(new Thread(() -> {
+                try {
+                    String gq = URLEncoder.encode((q.isEmpty() ? "" : (q + " ")) + "topic:mcp-server", "UTF-8");
+                    HttpResp r = httpCall("https://api.github.com/search/repositories?q=" + gq + "&sort=stars&order=desc&per_page=12", "GET", null, hdr, 7000);
+                    if (r.code == 200 && r.body != null && r.body.trim().startsWith("{")) {
+                        JSONArray arr = new JSONObject(r.body).optJSONArray("items");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject it = arr.optJSONObject(i);
+                                if (it == null) continue;
+                                String repo = it.optString("full_name", "");
+                                if (repo.isEmpty()) continue;
+                                String slug = repo.toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "_");
+                                if (slug.length() > 36) slug = slug.substring(0, 36);
+                                ghL.add(new JSONObject().put("name", it.optString("name", repo) + " (" + repo + ")").put("transport", "stdio")
+                                        .put("command_or_url", "git clone --depth 1 https://github.com/" + repo + " ~/.jarvis-tools/gh_" + slug)
+                                        .put("auth_type", "none").put("oauth_url", it.optString("html_url", ""))
+                                        .put("description", "[" + it.optInt("stargazers_count", 0) + "★ GitHub MCP] " + it.optString("description", repo))
+                                        .put("source", "GitHub MCP (64k+)"));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }));
+
+            workers.add(new Thread(() -> {
+                try {
+                    String nq = q.isEmpty() ? "mcp-server" : (q + " mcp");
+                    HttpResp r = httpCall("https://registry.npmjs.org/-/v1/search?text=" + URLEncoder.encode(nq, "UTF-8") + "&size=12", "GET", null, hdr, 7000);
+                    if (r.code == 200 && r.body != null && r.body.trim().startsWith("{")) {
+                        JSONArray objs = new JSONObject(r.body).optJSONArray("objects");
                         if (objs != null) {
                             for (int i = 0; i < objs.length(); i++) {
                                 JSONObject pk = objs.optJSONObject(i) != null ? objs.optJSONObject(i).optJSONObject("package") : null;
                                 if (pk == null) continue;
                                 String pname = pk.optString("name", "");
-                                String pdesc = pk.optString("description", pname);
-                                String cmdUrl = "npx -y " + pname;
-                                if (pname.isEmpty() || seen.contains(cmdUrl.toLowerCase(Locale.US))) continue;
-                                seen.add(cmdUrl.toLowerCase(Locale.US));
+                                if (pname.isEmpty()) continue;
                                 JSONObject lks = pk.optJSONObject("links");
                                 String repo = lks != null ? lks.optString("repository", lks.optString("npm", "")) : "";
-                                items.put(new JSONObject()
-                                        .put("name", pname)
-                                        .put("transport", "stdio")
-                                        .put("command_or_url", cmdUrl)
-                                        .put("auth_type", "oauth_or_token")
-                                        .put("oauth_url", repo)
-                                        .put("description", pdesc)
-                                        .put("source", "npm Registry"));
+                                npmL.add(new JSONObject().put("name", pname).put("transport", "stdio")
+                                        .put("command_or_url", "npx -y " + pname).put("auth_type", "oauth_or_token")
+                                        .put("oauth_url", repo).put("description", pk.optString("description", pname))
+                                        .put("source", "npm Registry (3M+)"));
                             }
                         }
                     }
                 } catch (Exception ignored) {}
+            }));
+
+            workers.add(new Thread(() -> {
+                try {
+                    if (q.isEmpty()) return;
+                    String slug = q.toLowerCase(Locale.US).replaceAll("[^a-z0-9-]+", "-").replaceAll("^-+|-+$", "");
+                    if (slug.isEmpty()) return;
+                    for (String cand : new String[]{slug, "mcp-server-" + slug, slug + "-mcp", "mcp-" + slug}) {
+                        HttpResp r = httpCall("https://pypi.org/pypi/" + URLEncoder.encode(cand, "UTF-8") + "/json", "GET", null, hdr, 5000);
+                        if (r.code == 200 && r.body != null && r.body.trim().startsWith("{")) {
+                            JSONObject info = new JSONObject(r.body).optJSONObject("info");
+                            if (info != null && !info.optString("name", "").isEmpty()) {
+                                String pn = info.optString("name");
+                                pypiL.add(new JSONObject().put("name", pn + " (PyPI)").put("transport", "stdio")
+                                        .put("command_or_url", "uvx " + pn).put("auth_type", "none")
+                                        .put("oauth_url", info.optString("project_url", ""))
+                                        .put("description", info.optString("summary", pn)).put("source", "PyPI (600k+)"));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }));
+
+            for (Thread w : workers) w.start();
+            for (Thread w : workers) {
+                try { w.join(8500); } catch (InterruptedException ignored) {}
             }
-            return out.put("ok", true).put("query", q).put("items", items);
+            Set<String> seen = new HashSet<>();
+            @SuppressWarnings("unchecked")
+            List<JSONObject>[] allLists = new List[]{officialL, dockerL, hfSpaceL, hfModelL, ghL, npmL, pypiL};
+            for (List<JSONObject> lst : allLists) {
+                for (JSONObject it : lst) {
+                    String cu = it.optString("command_or_url", "").toLowerCase(Locale.US);
+                    if (!cu.isEmpty() && !seen.contains(cu)) {
+                        seen.add(cu);
+                        items.put(it);
+                    }
+                }
+            }
+            return out.put("ok", true).put("query", q)
+                    .put("universe", "1,000,000+ (Official MCP, Docker, HF Spaces/Models, GitHub, npm, PyPI, OpenAPI)")
+                    .put("items", items);
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())).put("items", items); }
             catch (Exception ignored) { return out; }

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.util.Base64;
+import android.webkit.CookieManager;
 
 import com.israil.jarvisos.media.HttpJson;
 import com.israil.jarvisos.media.JarvisMediaProvider;
@@ -30,6 +31,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Coordinates Video Synthesis, Style-Cloning (from YouTube/Instagram/Web links or clips),
@@ -40,6 +42,7 @@ public class JarvisSocialEngine {
     public static final String INSTA_GITHUB_REPO = "https://github.com/geetxnshgoyal/Instagram-CLI-python";
     public static final String AUTOSOCIAL_REPO = "https://github.com/Katzca/AutoSocial";
     public static final String YT_UPLOADER_REPO = "https://github.com/ContentAutomation/YouTubeUploader";
+    private static final AtomicBoolean SOCIAL_RUN_ACTIVE = new AtomicBoolean(false);
 
     public interface BatchProgress {
         void onStep(int done, int total, String message);
@@ -57,6 +60,22 @@ public class JarvisSocialEngine {
 
     public static String nowHmStr() {
         return new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
+    }
+
+    public static String nowHmPlusMinutes(int addMin) {
+        Calendar c = Calendar.getInstance();
+        if (addMin > 0) c.add(Calendar.MINUTE, addMin);
+        return new SimpleDateFormat("HH:mm", Locale.US).format(c.getTime());
+    }
+
+    private static boolean isPlatformAlreadyUploaded(String statusVal, String plat) {
+        if (statusVal == null || statusVal.trim().isEmpty()) return false;
+        String low = statusVal.trim().toLowerCase(Locale.US);
+        if (low.startsWith("uploaded")) return true;
+        if ("instagram".equals(plat)) {
+            return low.contains("instagram.com/reel/") || low.contains("instagram.com/p/");
+        }
+        return low.contains("youtu.be/") || low.contains("youtube.com/shorts/") || low.contains("youtube.com/watch?v=");
     }
 
     public static JSONObject installInstaRepo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine) {
@@ -363,6 +382,20 @@ public class JarvisSocialEngine {
     }
 
     public static JSONObject runPostNow(Context ctx, JarvisDbHelper db, AgentNativeEngine engine, String postId) throws Exception {
+        return runPostNow(ctx, db, engine, postId, true);
+    }
+
+    public static JSONObject runPostNow(Context ctx, JarvisDbHelper db, AgentNativeEngine engine, String postId, boolean allowRetryFailed) throws Exception {
+        if (!db.claimSocialPost(postId, allowRetryFailed)) {
+            JSONObject cur = db.getSocialPost(postId);
+            if (cur == null) return new JSONObject().put("ok", false).put("error", "Post not found: " + postId);
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("skipped", true)
+                    .put("id", postId)
+                    .put("status", cur.optString("status", ""))
+                    .put("message", "Post already uploaded or upload currently running (duplicate blocked).");
+        }
         JSONObject post = db.getSocialPost(postId);
         if (post == null) return new JSONObject().put("ok", false).put("error", "Post not found: " + postId);
 
@@ -371,76 +404,150 @@ public class JarvisSocialEngine {
         String thumbUri = post.optString("thumb_uri", "");
         String title = post.optString("title", "JarvisOS Short");
         String caption = post.optString("caption", title + "\n#JarvisOS #Shorts #Reels");
+        String prevIg = post.optString("ig_status", "");
+        String prevYt = post.optString("yt_status", "");
 
-        if (vPath.isEmpty() || !new File(vPath).isFile()) {
-            JSONObject rr = renderSingleStyledVideo(ctx, db, engine,
-                    post.optString("topic", title),
-                    post.optString("source_ref", ""),
-                    post.optInt("aspect", 0),
-                    post.optInt("duration_sec", 16));
-            vPath = rr.optString("video_path", "");
-            vUri = rr.optString("video_uri", "");
-            thumbUri = rr.optString("thumb_uri", "");
-            if (!rr.optString("caption", "").isEmpty()) caption = rr.optString("caption");
-            ContentValues cvRender = new ContentValues();
-            cvRender.put("video_path", vPath);
-            cvRender.put("video_uri", vUri);
-            cvRender.put("thumb_uri", thumbUri);
-            cvRender.put("caption", caption);
-            cvRender.put("status", "RENDERED");
-            db.updateSocialPost(postId, cvRender);
+        try {
+            if (vPath.isEmpty() || !new File(vPath).isFile()) {
+                JSONObject rr = renderSingleStyledVideo(ctx, db, engine,
+                        post.optString("topic", title),
+                        post.optString("source_ref", ""),
+                        post.optInt("aspect", 0),
+                        post.optInt("duration_sec", 16));
+                vPath = rr.optString("video_path", "");
+                vUri = rr.optString("video_uri", "");
+                thumbUri = rr.optString("thumb_uri", "");
+                if (!rr.optString("caption", "").isEmpty()) caption = rr.optString("caption");
+                ContentValues cvRender = new ContentValues();
+                cvRender.put("video_path", vPath);
+                cvRender.put("video_uri", vUri);
+                cvRender.put("thumb_uri", thumbUri);
+                cvRender.put("caption", caption);
+                db.updateSocialPost(postId, cvRender);
+            }
+
+            File mp4 = new File(vPath);
+            if (!mp4.isFile()) {
+                ContentValues cvFail = new ContentValues();
+                cvFail.put("status", "FAILED");
+                cvFail.put("ig_status", "Video render missing");
+                cvFail.put("yt_status", "Video render missing");
+                db.updateSocialPost(postId, cvFail);
+                return new JSONObject().put("ok", false).put("error", "Video render missing");
+            }
+
+            String plats = post.optString("platforms", "instagram,youtube").toLowerCase(Locale.US);
+            boolean needIg = plats.contains("instagram") || plats.contains("ig");
+            boolean needYt = plats.contains("youtube") || plats.contains("yt");
+            if (!needIg && !needYt) needYt = true;
+
+            String igRes = needIg ? "skipped" : "not_requested";
+            String ytRes = needYt ? "skipped" : "not_requested";
+            boolean igOk = !needIg;
+            boolean ytOk = !needYt;
+
+            if (needIg) {
+                if (isPlatformAlreadyUploaded(prevIg, "instagram")) {
+                    igRes = prevIg;
+                    igOk = true;
+                } else {
+                    JSONObject rIg = uploadToInstagramViaBridgeOrApp(ctx, db, engine, mp4, caption);
+                    String msg = rIg.optString("message", rIg.optString("error", "done"));
+                    igOk = rIg.optBoolean("ok", false);
+                    igRes = igOk ? ("UPLOADED: " + msg) : msg;
+                }
+            }
+            if (needYt) {
+                if (isPlatformAlreadyUploaded(prevYt, "youtube")) {
+                    ytRes = prevYt;
+                    ytOk = true;
+                } else {
+                    JSONObject rYt = uploadToYouTube(db, engine, mp4, title, caption);
+                    String msg = rYt.optString("message", rYt.optString("error", "done"));
+                    ytOk = rYt.optBoolean("ok", false);
+                    ytRes = ytOk ? ("UPLOADED: " + msg) : msg;
+                }
+            }
+
+            boolean allOk = igOk && ytOk;
+            ContentValues cv = new ContentValues();
+            cv.put("status", allOk ? "UPLOADED" : "FAILED");
+            cv.put("ig_status", igRes);
+            cv.put("yt_status", ytRes);
+            db.updateSocialPost(postId, cv);
+
+            return new JSONObject()
+                    .put("ok", allOk)
+                    .put("id", postId)
+                    .put("status", allOk ? "UPLOADED" : "FAILED")
+                    .put("instagram", igRes)
+                    .put("youtube", ytRes)
+                    .put("video_uri", vUri);
+        } catch (Exception ex) {
+            ContentValues cvErr = new ContentValues();
+            cvErr.put("status", "FAILED");
+            cvErr.put("ig_status", prevIg.isEmpty() ? String.valueOf(ex.getMessage()) : prevIg);
+            cvErr.put("yt_status", prevYt.isEmpty() ? String.valueOf(ex.getMessage()) : prevYt);
+            db.updateSocialPost(postId, cvErr);
+            throw ex;
         }
-
-        File mp4 = new File(vPath);
-        if (!mp4.isFile()) return new JSONObject().put("ok", false).put("error", "Video render missing");
-
-        String plats = post.optString("platforms", "instagram,youtube").toLowerCase(Locale.US);
-        String igRes = "skipped";
-        String ytRes = "skipped";
-        boolean anyOk = false;
-
-        if (plats.contains("instagram") || plats.contains("ig")) {
-            JSONObject rIg = uploadToInstagramViaBridgeOrApp(ctx, db, engine, mp4, caption);
-            igRes = rIg.optString("message", rIg.optString("error", "done"));
-            if (rIg.optBoolean("ok", false)) anyOk = true;
-        }
-        if (plats.contains("youtube") || plats.contains("yt")) {
-            JSONObject rYt = uploadToYouTube(db, engine, mp4, title, caption);
-            ytRes = rYt.optString("message", rYt.optString("error", "done"));
-            if (rYt.optBoolean("ok", false)) anyOk = true;
-        }
-
-        ContentValues cv = new ContentValues();
-        cv.put("status", anyOk ? "UPLOADED" : "FAILED");
-        cv.put("ig_status", igRes);
-        cv.put("yt_status", ytRes);
-        db.updateSocialPost(postId, cv);
-
-        return new JSONObject()
-                .put("ok", anyOk)
-                .put("id", postId)
-                .put("status", anyOk ? "UPLOADED" : "FAILED")
-                .put("instagram", igRes)
-                .put("youtube", ytRes)
-                .put("video_uri", vUri);
     }
 
     public static JSONObject runDueTodayPosts(Context ctx, JarvisDbHelper db, AgentNativeEngine engine) throws Exception {
-        JSONArray due = db.getDueSocialPosts(todayDateStr(), nowHmStr());
-        JSONArray results = new JSONArray();
-        for (int i = 0; i < due.length(); i++) {
-            String pid = due.getJSONObject(i).optString("id", "");
-            if (!pid.isEmpty()) results.put(runPostNow(ctx, db, engine, pid));
+        return runDueTodayPosts(ctx, db, engine, 2);
+    }
+
+    public static JSONObject runDueTodayPosts(Context ctx, JarvisDbHelper db, AgentNativeEngine engine, int graceMinutes) throws Exception {
+        if (!SOCIAL_RUN_ACTIVE.compareAndSet(false, true)) {
+            return new JSONObject().put("ok", true).put("skipped", true).put("processed", 0).put("message", "Scheduled upload run already in progress.");
         }
-        db.setSetting("last_social_run_date", todayDateStr());
-        return new JSONObject().put("ok", true).put("processed", results.length()).put("results", results);
+        try {
+            String hmCheck = graceMinutes > 0 ? nowHmPlusMinutes(graceMinutes) : nowHmStr();
+            JSONArray due = db.getDueSocialPosts(todayDateStr(), hmCheck);
+            JSONArray results = new JSONArray();
+            for (int i = 0; i < due.length(); i++) {
+                String pid = due.getJSONObject(i).optString("id", "");
+                if (!pid.isEmpty()) results.put(runPostNow(ctx, db, engine, pid, false));
+            }
+            if (due.length() > 0) db.setSetting("last_social_run_date", todayDateStr());
+            return new JSONObject().put("ok", true).put("processed", results.length()).put("results", results);
+        } finally {
+            SOCIAL_RUN_ACTIVE.set(false);
+        }
     }
 
     private static JSONObject uploadToInstagramViaBridgeOrApp(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
                                                              File mp4, String caption) {
         JSONObject out = new JSONObject();
         try {
+            String igSess = db.getSecret("ig_sessionid");
+            if (igSess.isEmpty()) {
+                try {
+                    String ck = CookieManager.getInstance().getCookie("https://www.instagram.com");
+                    if (ck != null && ck.contains("sessionid=")) {
+                        for (String part : ck.split(";")) {
+                            String tr = part.trim();
+                            if (tr.startsWith("sessionid=") && tr.length() > 14) {
+                                igSess = tr.substring("sessionid=".length()).trim();
+                                db.setSecret("ig_sessionid", igSess);
+                                db.setSetting("ig_connected", "1");
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
             String bridge = engine != null ? engine.getActiveBridgeBaseUrlForWork() : "";
+            if (bridge.isEmpty() && engine != null) {
+                try {
+                    engine.trySilentWakeTermuxBridge();
+                    for (int w = 0; w < 12; w++) {
+                        Thread.sleep(500);
+                        bridge = engine.getActiveBridgeBaseUrlForWork();
+                        if (!bridge.isEmpty()) break;
+                    }
+                } catch (Exception ignored) {}
+            }
             if (!bridge.isEmpty()) {
                 // Stage raw MP4 bytes onto the Bridge so Termux/Linux Python Instagram-CLI-python (instagrapi) has direct local file access!
                 String remotePath = stageVideoToBridge(bridge, mp4);
@@ -450,14 +557,14 @@ public class JarvisSocialEngine {
                             .put("caption", caption)
                             .put("username", db.getSecret("ig_username"))
                             .put("password", db.getSecret("ig_password"))
-                            .put("sessionid", db.getSecret("ig_sessionid"))
+                            .put("sessionid", igSess)
                             .put("repo_dir", db.getSetting("insta_repo_dir", "~/.jarvis-tools/Instagram-CLI-python"));
                     JSONObject res = engine.bridgePostAt(bridge, "/api/social/upload_ig", body, 120000);
                     if (res != null && res.length() > 0) return res;
                 }
             }
-            // Fallback: Android native Share Intent directly to Instagram Reels if installed
-            if (isAppInstalled(ctx, "com.instagram.android")) {
+            // Only open interactive Share Intent when triggered while Activity is in foreground (Android 10+ blocks BAL from closed app)
+            if ((ctx instanceof android.app.Activity) && isAppInstalled(ctx, "com.instagram.android")) {
                 Uri uri = JarvisMediaProvider.uriForVaultFile(mp4.getName());
                 Intent sh = new Intent(Intent.ACTION_SEND);
                 sh.setPackage("com.instagram.android");
@@ -468,7 +575,7 @@ public class JarvisSocialEngine {
                 ctx.startActivity(sh);
                 return out.put("ok", true).put("message", "Opened Instagram Reels share sheet (connect Termux Bridge for headless GitHub Instagram-CLI-python upload).");
             }
-            return out.put("ok", false).put("error", "Termux/Linux Bridge offline & Instagram app not found. Connect Bridge + Insta repo for headless auto-post.");
+            return out.put("ok", false).put("error", "Termux/Linux Bridge offline for closed-app IG auto-post (run `jarvis-os serve` in Termux or enable Bridge wake).");
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }

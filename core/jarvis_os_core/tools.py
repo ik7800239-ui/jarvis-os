@@ -371,7 +371,7 @@ class AutonomousBrowserController:
             if not url:
                 return {"ok": False, "error": "url is required"}
             self._load_cookies()
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.2"})
             with self._opener.open(req, timeout=25) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 self.url = resp.geturl()
@@ -1599,17 +1599,20 @@ class ToolExecutor:
                     self.db.set_setting("social_schedule_enabled", "1")
                     return {"ok": True, "scheduled_count": len(saved), "stats": self.db.get_social_stats()}
                 if op == "post_now":
-                    post = self.db.get_social_post(str(args.get("post_id") or ""))
-                    if not post:
-                        return {"ok": False, "error": "Post not found"}
-                    vp = post.get("video_path") or ""
-                    ig_sec = self.vault.get_platform_secret("instagram")
-                    yt_tok = (self.vault.get_oauth_token("google_oauth") or {}).get("access_token", "")
-                    ig_r = upload_instagram_reel(vp, post.get("caption") or "", ig_sec.get("username", ""), ig_sec.get("password", ""), ig_sec.get("sessionid", ""))
-                    yt_r = upload_youtube_video(vp, post.get("title") or "", post.get("caption") or "", yt_tok)
-                    ok = bool(ig_r.get("ok") or yt_r.get("ok"))
-                    self.db.update_social_post(post["id"], {"status": "UPLOADED" if ok else "FAILED", "ig_status": ig_r.get("message") or ig_r.get("error", ""), "yt_status": yt_r.get("message") or yt_r.get("error", "")})
-                    return {"ok": ok, "instagram": ig_r, "youtube": yt_r}
+                    return execute_social_post_safe(
+                        self.db,
+                        self.vault,
+                        str(args.get("post_id") or ""),
+                        allow_retry_failed=not bool(args.get("auto_sched", False)),
+                    )
+                if op == "run_due_today":
+                    grace_min = int(args.get("grace_minutes") or 2)
+                    t_due = time.localtime(time.time() + max(0, min(15, grace_min)) * 60)
+                    due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", t_due), time.strftime("%H:%M", t_due))
+                    results = [execute_social_post_safe(self.db, self.vault, str(it["id"]), allow_retry_failed=False) for it in due if it.get("id")]
+                    if due:
+                        self.db.set_setting("last_social_run_date", time.strftime("%Y-%m-%d", t_due))
+                    return {"ok": True, "processed": len(results), "results": results, "stats": self.db.get_social_stats()}
                 return {"ok": True, "stats": self.db.get_social_stats(), "queue": self.db.list_social_queue("all", 60)}
 
             if name == "manage_task":
@@ -1702,7 +1705,22 @@ class ToolExecutor:
                             })
                             if len(matches) >= 25:
                                 break
-                    return {"ok": True, "query": q, "count": len(matches), "matches": matches}
+                    want_live = bool((args.get("arguments") or {}).get("live")) or (q and q != "search" and len(matches) < 6)
+                    live_items: list[dict[str, Any]] = []
+                    if want_live:
+                        try:
+                            ures = search_universal_mcp_universe(q, limit_per_source=4)
+                            live_items = list(ures.get("items") or [])[:12]
+                        except Exception:
+                            live_items = []
+                    return {
+                        "ok": True,
+                        "query": q,
+                        "count": len(matches),
+                        "matches": matches,
+                        "live_matches": live_items,
+                        "universe_note": "26,888 offline MCPs + 1,000,000+ live HF Spaces/Models, GitHub, npm, PyPI, Docker & OpenAPI",
+                    }
 
                 mcps_list = self.db.list_mcp_servers()
                 mcps = {m["id"]: m for m in mcps_list}
@@ -1770,16 +1788,32 @@ class ToolExecutor:
                             res_wm["thumb_uri"] = f"/api/media/vault/{Path(str(res_wm['thumb_path'])).name}"
                     return res_wm
 
+                cu_str = str(srv.get("command_or_url") or "")
+                oauth_val = self.vault.get_oauth_token(sid)
                 tok = (
                     self.vault.get_platform_secret(f"mcp:{sid}").get("token")
-                    or self.vault.get_oauth_token(sid)
+                    or (oauth_val.get("access_token") if isinstance(oauth_val, dict) else oauth_val)
                     or self.vault.get_platform_secret(sid).get("token")
                     or ""
                 )
+                if not tok and (sid == "hfspace_video" or sid.startswith("hf_") or sid == "huggingface" or "mcp-hfspace" in cu_str or "huggingface.co" in cu_str or cu_str.startswith("hfmodel://")):
+                    hf_ov = self.vault.get_oauth_token("huggingface")
+                    tok = (
+                        self.vault.get_platform_secret("mcp:huggingface").get("token")
+                        or (hf_ov.get("access_token") if isinstance(hf_ov, dict) else hf_ov)
+                        or self.vault.get_platform_secret("huggingface").get("token")
+                        or ""
+                    )
+                if not tok and sid == "github":
+                    gh_ov = self.vault.get_oauth_token("github_oauth")
+                    tok = (gh_ov.get("access_token") if isinstance(gh_ov, dict) else gh_ov) or ""
+                if not tok and (sid.startswith("google_") or sid == "stitch"):
+                    g_ov = self.vault.get_oauth_token("google_oauth")
+                    tok = (g_ov.get("access_token") if isinstance(g_ov, dict) else g_ov) or ""
                 if srv.get("transport") == "stdio":
-                    res_mcp = call_stdio_mcp(srv["command_or_url"], method, params, token=tok)
+                    res_mcp = call_stdio_mcp(cu_str, method, params, token=tok)
                 else:
-                    res_mcp = call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
+                    res_mcp = call_http_mcp(cu_str, method=method, params=params, bearer_token=tok)
                 if isinstance(res_mcp, dict) and was_disabled:
                     res_mcp["auto_enabled"] = True
                 # Automatically download & remove watermarks from returned MCP videos so chat plays clean inline video
@@ -1957,6 +1991,299 @@ def _mcp_client_identity(endpoint_url: str) -> tuple[str, dict[str, str]]:
     return "JarvisOS-MCP/1.1", {"name": "jarvis-os", "version": "8.3.8"}
 
 
+_OPENAPI_SPEC_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _resolve_openapi_spec(spec_url: str, bearer_token: str = "", timeout: int = 18) -> dict[str, Any]:
+    now = time.time()
+    cached = _OPENAPI_SPEC_CACHE.get(spec_url)
+    if cached and (now - cached.get("_ts", 0.0)) < 600:
+        return cached["spec"]
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(spec_url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        spec = json.loads(r.read().decode("utf-8", errors="replace"))
+    if isinstance(spec, dict):
+        _OPENAPI_SPEC_CACHE[spec_url] = {"_ts": now, "spec": spec}
+        return spec
+    return {}
+
+
+def call_openapi_mcp(
+    spec_ref: str,
+    method: str = "tools/call",
+    params: dict[str, Any] | None = None,
+    bearer_token: str = "",
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """Execute any OpenAPI/Swagger JSON spec (`openapi://https://...`) as a standard MCP server."""
+    spec_url = str(spec_ref or "")[len("openapi://"):].strip()
+    if not spec_url.startswith(("http://", "https://")):
+        return {"ok": False, "error": f"Invalid OpenAPI spec URL: {spec_ref}"}
+    try:
+        spec = _resolve_openapi_spec(spec_url, bearer_token=bearer_token, timeout=timeout)
+    except Exception as exc:
+        return {"ok": False, "error": f"OpenAPI spec fetch failed: {exc}"}
+    paths = spec.get("paths") or {}
+    servers = spec.get("servers") or []
+    base_url = ""
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        base_url = str(servers[0].get("url") or "").rstrip("/")
+    if not base_url and spec.get("host"):
+        schemes = spec.get("schemes") or ["https"]
+        bp = str(spec.get("basePath") or "").rstrip("/")
+        base_url = f"{schemes[0]}://{spec['host']}{bp}"
+    if not base_url or not base_url.startswith("http"):
+        pu = urllib.parse.urlparse(spec_url)
+        base_url = urllib.parse.urljoin(f"{pu.scheme}://{pu.netloc}", base_url or "/")
+
+    ops: list[dict[str, Any]] = []
+    for p_path, p_obj in paths.items():
+        if not isinstance(p_obj, dict):
+            continue
+        for hm in ("get", "post", "put", "patch", "delete"):
+            op = p_obj.get(hm)
+            if not isinstance(op, dict):
+                continue
+            slug_p = re.sub(r"[^a-zA-Z0-9]+", "_", p_path).strip("_")[:36] or "root"
+            tname = str(op.get("operationId") or f"{hm.upper()}__{slug_p}")[:64]
+            ops.append({
+                "name": tname,
+                "http_method": hm.upper(),
+                "path": p_path,
+                "description": str(op.get("summary") or op.get("description") or f"{hm.upper()} {p_path}")[:220],
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+            })
+            if len(ops) >= 48:
+                break
+        if len(ops) >= 48:
+            break
+
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": str((spec.get("info") or {}).get("title") or "openapi-mcp"), "version": "1.0"}}}
+    if method == "tools/list":
+        tools_clean = [{"name": o["name"], "description": o["description"], "inputSchema": o["inputSchema"]} for o in ops]
+        return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_clean}}
+
+    p_dict = params or {}
+    t_target = str(p_dict.get("name") or "")
+    t_args = dict(p_dict.get("arguments") or {}) if isinstance(p_dict.get("arguments"), dict) else {}
+    picked = next((o for o in ops if o["name"] == t_target), ops[0] if ops else None)
+    if not picked:
+        return {"ok": False, "error": "No executable OpenAPI operations found in spec"}
+    call_path = picked["path"]
+    for ak in list(t_args.keys()):
+        ph = "{" + str(ak) + "}"
+        if ph in call_path:
+            call_path = call_path.replace(ph, urllib.parse.quote(str(t_args.pop(ak))))
+    full_u = base_url.rstrip("/") + "/" + call_path.lstrip("/")
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    data_b = None
+    if picked["http_method"] in ("GET", "DELETE") and t_args:
+        sep = "&" if "?" in full_u else "?"
+        full_u = f"{full_u}{sep}{urllib.parse.urlencode({k: str(v) for k, v in t_args.items()})}"
+    elif picked["http_method"] in ("POST", "PUT", "PATCH"):
+        hdrs["Content-Type"] = "application/json"
+        data_b = json.dumps(t_args).encode("utf-8")
+    try:
+        req = urllib.request.Request(full_u, data=data_b, headers=hdrs, method=picked["http_method"])
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode("utf-8", errors="replace")[:16000]
+            try:
+                parsed = json.loads(txt)
+            except Exception:
+                parsed = txt
+            return {"ok": True, "status": r.status, "tool": picked["name"], "url": full_u, "result": {"content": [{"type": "text", "text": json.dumps(parsed, ensure_ascii=False) if not isinstance(parsed, str) else parsed}]}}
+    except urllib.error.HTTPError as he:
+        return {"ok": False, "status": he.code, "url": full_u, "error": he.read().decode("utf-8", errors="replace")[:1200]}
+    except Exception as exc:
+        return {"ok": False, "url": full_u, "error": str(exc)}
+
+
+def call_hf_model_mcp(
+    model_ref: str,
+    method: str = "tools/call",
+    params: dict[str, Any] | None = None,
+    bearer_token: str = "",
+    timeout: int = 35,
+) -> dict[str, Any]:
+    """Run any HuggingFace Hub Model (`hfmodel://<owner/model>`) via HF Inference Router."""
+    mid = str(model_ref or "")[len("hfmodel://"):].strip().strip("/")
+    if not mid:
+        return {"ok": False, "error": "Invalid hfmodel:// reference"}
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": mid, "version": "hfmodel"}}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "run_inference", "description": f"Run inference on HuggingFace model {mid}", "inputSchema": {"type": "object", "properties": {"inputs": {"type": "string"}}, "required": ["inputs"]}}]}}
+    p_dict = params or {}
+    t_args = p_dict.get("arguments") if isinstance(p_dict.get("arguments"), dict) else p_dict
+    payload_obj = t_args if ("inputs" in t_args or "messages" in t_args) else {"inputs": t_args.get("prompt") or t_args.get("text") or json.dumps(t_args)}
+    ep = f"https://router.huggingface.co/hf-inference/models/{mid}"
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    try:
+        req = urllib.request.Request(ep, data=json.dumps(payload_obj).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode("utf-8", errors="replace")[:16000]
+            return {"ok": True, "status": r.status, "result": {"content": [{"type": "text", "text": txt}]}}
+    except urllib.error.HTTPError as he:
+        return {"ok": False, "status": he.code, "error": he.read().decode("utf-8", errors="replace")[:1000]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def search_universal_mcp_universe(query: str = "", limit_per_source: int = 10) -> dict[str, Any]:
+    """Search 7 real global universes in parallel -> Official MCP, Docker, HF Spaces (500k+), HF Models (1M+), GitHub (64k+), npm (3M+) & PyPI."""
+    import concurrent.futures
+    q = str(query or "").strip()
+    lim = max(3, min(20, int(limit_per_source or 10)))
+    hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.2"}
+
+    def _get_json(u: str, tout: int = 7) -> Any:
+        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=tout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+    def _q_official() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        reg_u = f"https://registry.modelcontextprotocol.io/v0.1/servers?limit={lim}" + (f"&search={urllib.parse.quote(q)}" if q else "")
+        try:
+            d = _get_json(reg_u, 8)
+            for raw in d.get("servers") or []:
+                srv = raw.get("server") if isinstance(raw, dict) and isinstance(raw.get("server"), dict) else raw
+                if not isinstance(srv, dict):
+                    continue
+                title = str(srv.get("title") or "").strip() or str(srv.get("name") or "")
+                desc = str(srv.get("description") or title)
+                cmd, tr = "", "http"
+                for rm in srv.get("remotes") or []:
+                    if isinstance(rm, dict) and str(rm.get("url") or "").startswith("http"):
+                        cmd = str(rm["url"])
+                        break
+                if not cmd:
+                    for pk in srv.get("packages") or []:
+                        if not isinstance(pk, dict):
+                            continue
+                        rt = str(pk.get("registryType") or "").lower()
+                        ident = str(pk.get("identifier") or "")
+                        if ident:
+                            tr = "stdio"
+                            cmd = f"uvx {ident}" if rt == "pypi" else (f"docker run -i --rm {ident}" if rt == "oci" else (f"npx -y {ident}" if rt == "npm" else ident))
+                            break
+                if cmd:
+                    out.append({"name": title, "transport": tr, "command_or_url": cmd, "auth_type": "oauth_or_token" if tr == "http" else "none", "oauth_url": str(srv.get("websiteUrl") or ""), "description": desc[:260], "source": "Official MCP Registry"})
+        except Exception:
+            pass
+        return out
+
+    def _q_docker() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        du = f"https://hub.docker.com/v2/search/repositories/?query={urllib.parse.quote((q + ' mcp').strip())}&page_size={lim}" if q else f"https://hub.docker.com/v2/repositories/mcp/?page_size={lim}"
+        try:
+            d = _get_json(du, 7)
+            for r in d.get("results") or []:
+                nm = str(r.get("repo_name") or (f"mcp/{r.get('name')}" if r.get("name") else "")).strip()
+                if nm:
+                    out.append({"name": f"{nm} (Docker MCP)", "transport": "stdio", "command_or_url": f"docker run -i --rm {nm}", "auth_type": "oauth_or_token", "oauth_url": f"https://hub.docker.com/r/{nm}", "description": str(r.get("short_description") or r.get("description") or f"Docker MCP image {nm}")[:240], "source": "Docker Hub MCP"})
+        except Exception:
+            pass
+        return out
+
+    def _q_hf_spaces() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        su = f"https://huggingface.co/api/spaces?limit={lim}&sort=likes&direction=-1" + (f"&search={urllib.parse.quote(q)}" if q else "")
+        try:
+            arr = _get_json(su, 7)
+            if isinstance(arr, list):
+                for sp in arr[:lim]:
+                    sid = str(sp.get("id") or "").strip()
+                    if "/" in sid:
+                        out.append({"name": f"{sid} (HF Space MCP)", "transport": "stdio", "command_or_url": f"npx -y @llmindset/mcp-hfspace {sid}", "auth_type": "none", "oauth_url": f"https://huggingface.co/spaces/{sid}", "description": f"[{sp.get('likes',0)}★ HF Space] Auto-wrapped via @llmindset/mcp-hfspace", "source": "HF Spaces (500k+)"})
+        except Exception:
+            pass
+        return out
+
+    def _q_hf_models() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        mu = f"https://huggingface.co/api/models?limit={lim}&sort=downloads&direction=-1" + (f"&search={urllib.parse.quote(q)}" if q else "")
+        try:
+            arr = _get_json(mu, 7)
+            if isinstance(arr, list):
+                for md in arr[:lim]:
+                    mid = str(md.get("id") or "").strip()
+                    if "/" in mid:
+                        out.append({"name": f"{mid} (HF Model Router)", "transport": "http", "command_or_url": f"hfmodel://{mid}", "auth_type": "oauth_or_token", "oauth_url": f"https://huggingface.co/{mid}", "description": f"[{md.get('downloads',0)} dl · {md.get('pipeline_tag','ai')}] Direct HuggingFace Inference Model", "source": "HF Models (1M+)"})
+        except Exception:
+            pass
+        return out
+
+    def _q_github() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        gq = urllib.parse.quote(f"{q} topic:mcp-server" if q else "topic:mcp-server")
+        try:
+            d = _get_json(f"https://api.github.com/search/repositories?q={gq}&sort=stars&order=desc&per_page={lim}", 7)
+            for r in (d.get("items") or [])[:lim]:
+                repo = str(r.get("full_name") or "")
+                if repo:
+                    slug = re.sub(r"[^a-z0-9]+", "_", repo.lower()).strip("_")[:40]
+                    out.append({"name": f"{r.get('name', repo)} ({repo})", "transport": "stdio", "command_or_url": f"git clone --depth 1 https://github.com/{repo} ~/.jarvis-tools/gh_{slug}", "auth_type": "none", "oauth_url": str(r.get("html_url") or ""), "description": f"[{r.get('stargazers_count',0)}★ GitHub MCP] {str(r.get('description') or repo)[:220]}", "source": "GitHub MCP (64k+)"})
+        except Exception:
+            pass
+        return out
+
+    def _q_npm() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        nq = f"{q} mcp" if q else "mcp-server"
+        try:
+            d = _get_json(f"https://registry.npmjs.org/-/v1/search?text={urllib.parse.quote(nq)}&size={lim}", 7)
+            for obj in d.get("objects") or []:
+                pk = (obj or {}).get("package") or {}
+                nm = str(pk.get("name") or "")
+                if nm:
+                    lks = pk.get("links") or {}
+                    out.append({"name": nm, "transport": "stdio", "command_or_url": f"npx -y {nm}", "auth_type": "oauth_or_token", "oauth_url": str(lks.get("repository") or lks.get("npm") or ""), "description": str(pk.get("description") or nm)[:240], "source": "npm Registry (3M+)"})
+        except Exception:
+            pass
+        return out
+
+    def _q_pypi() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not q:
+            return out
+        slug = re.sub(r"[^a-z0-9-]+", "-", q.lower()).strip("-")
+        if not slug:
+            return out
+        for cand in (slug, f"mcp-server-{slug}", f"{slug}-mcp", f"mcp-{slug}"):
+            try:
+                pj = _get_json(f"https://pypi.org/pypi/{urllib.parse.quote(cand)}/json", 5)
+                info = pj.get("info") or {}
+                if info.get("name"):
+                    out.append({"name": f"{info['name']} (PyPI)", "transport": "stdio", "command_or_url": f"uvx {info['name']}", "auth_type": "none", "oauth_url": str(info.get("project_url") or ""), "description": str(info.get("summary") or info["name"])[:240], "source": "PyPI (600k+)"})
+            except Exception:
+                pass
+        return out
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
+        for res_list in ex.map(lambda fn: fn(), (_q_official, _q_docker, _q_hf_spaces, _q_hf_models, _q_github, _q_npm, _q_pypi)):
+            for it in res_list:
+                cu = str(it.get("command_or_url") or "").lower()
+                if cu and cu not in seen:
+                    seen.add(cu)
+                    items.append(it)
+    return {
+        "ok": True,
+        "query": q,
+        "universe": "1,000,000+ (Official MCP, Docker, HF Spaces/Models, GitHub, npm, PyPI, OpenAPI)",
+        "items": items,
+    }
+
+
 def call_http_mcp(
     endpoint_url: str,
     method: str = "tools/call",
@@ -1964,7 +2291,11 @@ def call_http_mcp(
     bearer_token: str = "",
     timeout: int = 25,
 ) -> dict[str, Any]:
-    """Streamable-HTTP / JSON-RPC 2.0 MCP client supporting Bearer/OAuth auth, session init & SSE."""
+    """Streamable-HTTP / JSON-RPC 2.0 / OpenAPI / HF-Model MCP client."""
+    if str(endpoint_url or "").startswith("openapi://"):
+        return call_openapi_mcp(endpoint_url, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
+    if str(endpoint_url or "").startswith("hfmodel://"):
+        return call_hf_model_mcp(endpoint_url, method=method, params=params, bearer_token=bearer_token, timeout=timeout)
     ua, client_info = _mcp_client_identity(endpoint_url)
     hdrs = {
         "Content-Type": "application/json",
@@ -2037,6 +2368,10 @@ def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None
     if token:
         env["MCP_TOKEN"] = token
         env["API_KEY"] = token
+        env["ACCESS_TOKEN"] = token
+        env["HF_TOKEN"] = token
+        env["PIXVERSE_OPENAPI_KEY"] = token
+        env["GITHUB_PERSONAL_ACCESS_TOKEN"] = token
     proc = subprocess.Popen(
         command_line,
         shell=True,
@@ -2062,3 +2397,158 @@ def call_stdio_mcp(command_line: str, method: str, params: dict[str, Any] | None
         return json.loads(line) if line.strip() else {"error": "No JSON-RPC response"}
     finally:
         proc.terminate()
+
+
+_SOCIAL_UPLOAD_LOCK = threading.Lock()
+
+
+def _is_platform_already_uploaded(status_val: str, platform: str) -> bool:
+    low = str(status_val or "").strip().lower()
+    if not low:
+        return False
+    if low.startswith("uploaded"):
+        return True
+    if platform == "instagram":
+        return "instagram.com/reel/" in low or "instagram.com/p/" in low
+    return "youtu.be/" in low or "youtube.com/shorts/" in low or "youtube.com/watch?v=" in low
+
+
+def _refresh_google_token_if_possible(db: JarvisDatabase, vault: SecretVault) -> str:
+    tok_obj = vault.get_oauth_token("google_oauth") or {}
+    rt = str(tok_obj.get("refresh_token") or "").strip()
+    cid = str(db.get_setting("google_oauth_client_id", "") or tok_obj.get("client_id") or "").strip()
+    csec = str(vault.get_platform_secret("google_oauth_client").get("token") or tok_obj.get("client_secret") or "").strip()
+    if not rt or not cid:
+        return ""
+    form: dict[str, str] = {"client_id": cid, "refresh_token": rt, "grant_type": "refresh_token"}
+    if csec:
+        form["client_secret"] = csec
+    try:
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=urllib.parse.urlencode(form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tj = json.loads(resp.read().decode("utf-8") or "{}")
+        new_acc = str(tj.get("access_token") or "").strip()
+        if new_acc:
+            vault.set_oauth_token("google_oauth", {**tok_obj, **tj, "refresh_token": rt, "obtained_at": time.time()})
+            return new_acc
+    except Exception:
+        pass
+    return ""
+
+
+def execute_social_post_safe(
+    db: JarvisDatabase,
+    vault: SecretVault,
+    post_id: str,
+    allow_retry_failed: bool = True,
+) -> dict[str, Any]:
+    """Thread-safe, DB-atomic social uploader that never double-posts to Instagram or YouTube."""
+    from .social_automation import upload_instagram_reel, upload_youtube_video
+    from .video_engine import render_studio_video
+
+    pid = str(post_id or "").strip()
+    if not pid:
+        return {"ok": False, "error": "Missing post_id"}
+
+    with _SOCIAL_UPLOAD_LOCK:
+        claimed = db.claim_social_post(pid, allow_retry_failed=allow_retry_failed)
+        if not claimed:
+            cur = db.get_social_post(pid)
+            if not cur:
+                return {"ok": False, "error": f"Post not found: {pid}"}
+            return {
+                "ok": False,
+                "skipped": True,
+                "already_handled": True,
+                "id": pid,
+                "status": cur.get("status", ""),
+                "message": "Already uploaded or upload currently in progress (duplicate prevented).",
+            }
+
+        prev_ig = str(claimed.get("ig_status") or "")
+        prev_yt = str(claimed.get("yt_status") or "")
+        vp = str(claimed.get("video_path") or "").strip()
+        title = str(claimed.get("title") or "JarvisOS Short")
+        caption = str(claimed.get("caption") or f"{title}\n#JarvisOS #Shorts #Reels")
+
+        try:
+            if not vp or not Path(os.path.expanduser(vp)).is_file():
+                out_dir = Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault"
+                vres = render_studio_video(
+                    prompt=str(claimed.get("topic") or title),
+                    out_dir=out_dir,
+                    vault=vault,
+                    db=db,
+                    aspect=int(claimed.get("aspect") or 0),
+                    dur=max(6, min(30, int(claimed.get("duration_sec") or 16))),
+                )
+                vp = str(vres.get("video_path") or "")
+                if vp:
+                    db.update_social_post(pid, {"video_path": vp, "video_uri": f"/api/media/vault/{Path(vp).name}"})
+
+            if not vp or not Path(os.path.expanduser(vp)).is_file():
+                db.update_social_post(pid, {"status": "FAILED", "ig_status": "Video render missing", "yt_status": "Video render missing"})
+                return {"ok": False, "id": pid, "status": "FAILED", "error": "Video render missing"}
+
+            plats = str(claimed.get("platforms") or "instagram,youtube").lower()
+            need_ig = ("instagram" in plats) or ("ig" in plats)
+            need_yt = ("youtube" in plats) or ("yt" in plats)
+            if not need_ig and not need_yt:
+                need_yt = True
+
+            ig_r: dict[str, Any] = {"ok": True, "skipped": True, "message": "not_requested"}
+            yt_r: dict[str, Any] = {"ok": True, "skipped": True, "message": "not_requested"}
+            ig_ok = not need_ig
+            yt_ok = not need_yt
+            ig_msg = "not_requested"
+            yt_msg = "not_requested"
+
+            if need_ig:
+                if _is_platform_already_uploaded(prev_ig, "instagram"):
+                    ig_ok = True
+                    ig_msg = prev_ig
+                    ig_r = {"ok": True, "skipped": True, "message": prev_ig}
+                else:
+                    ig_sec = vault.get_platform_secret("instagram")
+                    ig_r = upload_instagram_reel(vp, caption, ig_sec.get("username", ""), ig_sec.get("password", ""), ig_sec.get("sessionid", ""))
+                    ig_ok = bool(ig_r.get("ok"))
+                    raw_m = str(ig_r.get("message") or ig_r.get("error") or "done")
+                    ig_msg = f"UPLOADED: {raw_m}" if ig_ok else raw_m
+
+            if need_yt:
+                if _is_platform_already_uploaded(prev_yt, "youtube"):
+                    yt_ok = True
+                    yt_msg = prev_yt
+                    yt_r = {"ok": True, "skipped": True, "message": prev_yt}
+                else:
+                    yt_tok = str((vault.get_oauth_token("google_oauth") or {}).get("access_token") or "")
+                    if not yt_tok:
+                        yt_tok = _refresh_google_token_if_possible(db, vault)
+                    yt_r = upload_youtube_video(vp, title, caption, yt_tok, privacy=db.get_setting("yt_privacy", "public"))
+                    if not yt_r.get("ok") and "401" in str(yt_r.get("error") or ""):
+                        fresh = _refresh_google_token_if_possible(db, vault)
+                        if fresh:
+                            yt_r = upload_youtube_video(vp, title, caption, fresh, privacy=db.get_setting("yt_privacy", "public"))
+                    yt_ok = bool(yt_r.get("ok"))
+                    raw_ym = str(yt_r.get("message") or yt_r.get("error") or "done")
+                    yt_msg = f"UPLOADED: {raw_ym}" if yt_ok else raw_ym
+
+            all_ok = ig_ok and yt_ok
+            db.update_social_post(pid, {
+                "status": "UPLOADED" if all_ok else "FAILED",
+                "ig_status": ig_msg,
+                "yt_status": yt_msg,
+            })
+            return {"ok": all_ok, "id": pid, "status": "UPLOADED" if all_ok else "FAILED", "instagram": ig_r, "youtube": yt_r}
+        except Exception as exc:
+            db.update_social_post(pid, {
+                "status": "FAILED",
+                "ig_status": prev_ig or str(exc),
+                "yt_status": prev_yt or str(exc),
+            })
+            return {"ok": False, "id": pid, "status": "FAILED", "error": str(exc)}

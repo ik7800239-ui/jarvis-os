@@ -19,9 +19,28 @@ public class JarvisDailyJobService extends JobService {
             svc.setAction(JarvisFloatingService.ACTION_RUN_DAILY_SOCIAL);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
             else startService(svc);
-        } catch (Exception ignored) {}
-        jobFinished(params, false);
-        return false;
+            jobFinished(params, false);
+            return false;
+        } catch (Exception fgsBlocked) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = null;
+                try {
+                    host = JarvisRuntimeHost.get(JarvisDailyJobService.this);
+                    host.beginBackgroundJob("JarvisOS Social Auto", "Running scheduled IG & YouTube uploads...");
+                    JarvisSocialEngine.runDueTodayPosts(JarvisDailyJobService.this, host.db, host.engine, 2);
+                    MainActivity.dispatchSocialUpdatedToUi();
+                } catch (Exception ignored) {
+                } finally {
+                    if (host != null) {
+                        JarvisDailyReceiver.rescheduleDailyAlarm(JarvisDailyJobService.this, host.db);
+                        try { host.engine.releaseBridgeWakeLockIfIdle(); } catch (Throwable ignored) {}
+                        host.endBackgroundJob("Daily upload finished");
+                    }
+                    jobFinished(params, false);
+                }
+            }, "jarvis-job-social").start();
+            return true;
+        }
     }
 
     @Override

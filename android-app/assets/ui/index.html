@@ -197,6 +197,29 @@
     border: 1px solid var(--border); color: var(--txt); font-size: 12.5px; font-weight: 700; cursor: pointer;
   }
   .social-count-pill.active { background: rgba(99,102,241,0.28); border-color: #6366F1; color: #C7D2FE; }
+  .design-picker-wrap {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+    gap: 10px; margin: 10px 0 6px;
+  }
+  .design-opt-card {
+    background: rgba(13, 20, 42, 0.94); border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 14px; padding: 10px; display: flex; flex-direction: column; gap: 7px;
+    transition: border-color .16s ease, box-shadow .16s ease;
+  }
+  .design-opt-card.selected {
+    border-color: #10B981; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.45), 0 8px 24px rgba(16, 185, 129, 0.16);
+  }
+  .design-opt-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .design-opt-title { font-size: 13px; font-weight: 800; color: #F8FAFC; }
+  .design-opt-tag {
+    font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 999px;
+    background: rgba(99, 102, 241, 0.22); border: 1px solid rgba(129, 140, 248, 0.35); color: #C7D2FE;
+  }
+  .design-palette-row { display: flex; align-items: center; gap: 5px; }
+  .swatch-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.28); display: inline-block; }
+  .design-opt-frame { width: 100%; height: 146px; border: 1px solid rgba(148,163,184,0.2); border-radius: 10px; background: #020617; }
+  .design-opt-desc { font-size: 11.5px; color: #94A3B8; line-height: 1.4; }
+  .design-opt-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; }
   .edited-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .edited-chip {
     display: inline-flex; align-items: center; gap: 5px; background: rgba(16, 185, 129, 0.14);
@@ -1827,6 +1850,8 @@ function appendMessageDom(m) {
       try { mediaCards.push(JSON.parse(jStr)); } catch(e) {}
       return "";
     }).trim();
+    const designOpts = [];
+    rawAsstTxt = extractDesignChoiceTags(rawAsstTxt, designOpts);
     const _txtUrls = (rawAsstTxt.match(/https?:\/\/[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)(?:\?[^\s"'<>)\]]*)?/gi) || []);
     const _txtPaths = (rawAsstTxt.match(/\/(?:sdcard|storage|data|home|tmp)[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)/gi) || []);
     _txtUrls.forEach(u => {
@@ -1873,6 +1898,9 @@ function appendMessageDom(m) {
         (m.id ? `<button class="btn-ghost" style="padding:2px 9px;font-size:11px" onclick="restoreMsgCheckpoint('${esc(m.id)}')">Restore Checkpoint</button>` : "") + `</div>`;
     }
     mediaCards.forEach(mc => { html += renderMediaCardHtml(mc); });
+    if (designOpts.length) {
+      html += renderChatDesignPicker(designOpts, "dp_" + String(m.id || Date.now()) + "_" + Math.floor(Math.random() * 10000));
+    }
     html += `<div class="asst-md">${renderMarkdown(rawAsstTxt)}</div>`;
 
     const tin = m.tokens_in || 0;
@@ -1899,6 +1927,100 @@ function appendMessageDom(m) {
     feed.appendChild(w);
   }
   feed.scrollTop = feed.scrollHeight;
+}
+
+function extractDesignChoiceTags(txt, outArr) {
+  let s = String(txt || "");
+  const marker = "[JARVIS_DESIGN:";
+  let idx = s.indexOf(marker);
+  while (idx !== -1) {
+    let start = idx + marker.length;
+    while (start < s.length && /\s/.test(s[start])) start++;
+    const ch0 = s[start];
+    if (ch0 !== "[" && ch0 !== "{") break;
+    let depth = 0, inStr = false, escCh = false, end = -1;
+    for (let i = start; i < s.length; i++) {
+      const c = s[i];
+      if (escCh) { escCh = false; continue; }
+      if (c === "\\") { escCh = true; continue; }
+      if (c === "\"") { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+    if (end === -1) break;
+    const rawJson = s.slice(start, end);
+    let closeBracket = end;
+    while (closeBracket < s.length && /\s/.test(s[closeBracket])) closeBracket++;
+    if (s[closeBracket] === "]") closeBracket++;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) parsed.forEach(x => x && typeof x === "object" && outArr.push(x));
+      else if (parsed && typeof parsed === "object") outArr.push(parsed);
+    } catch (_) {}
+    s = (s.slice(0, idx) + s.slice(closeBracket)).trim();
+    idx = s.indexOf(marker);
+  }
+  return s;
+}
+
+window._jarvisDesignStore = window._jarvisDesignStore || {};
+function renderChatDesignPicker(opts, key) {
+  window._jarvisDesignStore[key] = opts;
+  return `<div class="design-picker-wrap" id="${esc(key)}">` + opts.map((opt, i) => {
+    const title = String(opt.title || ("Design Option #" + (i + 1)));
+    const tag = String(opt.tag || ("Option " + (i + 1)));
+    const summary = String(opt.summary || opt.description || "");
+    const pal = Array.isArray(opt.palette) ? opt.palette : [];
+    const previewHtml = String(opt.preview_html || "");
+    const dots = pal.slice(0, 6).map(col => `<span class="swatch-dot" style="background:${esc(col)}" title="${esc(col)}"></span>`).join("");
+    return `<div class="design-opt-card" data-dp-card="${esc(key)}_${i}">
+      <div class="design-opt-head">
+        <span class="design-opt-title">${esc(title)}</span>
+        <span class="design-opt-tag">${esc(tag)}</span>
+      </div>
+      ${dots ? `<div class="design-palette-row">${dots}</div>` : ""}
+      ${previewHtml ? `<iframe class="design-opt-frame" sandbox="" srcdoc="${esc(previewHtml)}"></iframe>` : ""}
+      ${summary ? `<div class="design-opt-desc">${esc(summary)}</div>` : ""}
+      <div class="design-opt-actions">
+        ${previewHtml ? `<button type="button" class="btn-ghost" style="font-size:11px;padding:4px 9px" onclick="previewChatDesignOption('${esc(key)}',${i})">Preview Full</button>` : ""}
+        <button type="button" class="btn-ind" id="btnDp_${esc(key)}_${i}" style="font-size:11px;padding:5px 10px" onclick="selectChatDesignOption('${esc(key)}',${i})">✓ Choose This Design</button>
+      </div>
+    </div>`;
+  }).join("") + `</div>`;
+}
+
+function previewChatDesignOption(key, idx) {
+  const opt = (window._jarvisDesignStore[key] || [])[idx];
+  if (opt && opt.preview_html) previewHtmlCode(opt.preview_html);
+}
+
+function selectChatDesignOption(key, idx) {
+  const opts = window._jarvisDesignStore[key] || [];
+  const opt = opts[idx];
+  if (!opt) return;
+  const wrap = document.getElementById(key);
+  if (wrap) {
+    wrap.querySelectorAll(".design-opt-card").forEach((el, k) => el.classList.toggle("selected", k === idx));
+    opts.forEach((_, k) => {
+      const b = document.getElementById("btnDp_" + key + "_" + k);
+      if (b) b.textContent = (k === idx) ? "Selected ✓" : "✓ Choose This Design";
+    });
+  }
+  const msg = "Selected Design Option #" + (idx + 1) + ": " + (opt.title || "Custom") + " — " + (opt.prompt_patch || opt.summary || "Apply this exact visual style now.");
+  const inp = document.getElementById("promptInput");
+  if (inp) {
+    const cur = inp.value.trim();
+    inp.value = cur ? (cur + "\n" + msg) : msg;
+    if (!cur && typeof handleSendOrStop === "function") {
+      handleSendOrStop();
+    } else {
+      inp.focus();
+    }
+  }
 }
 
 function updateComposerHeader() {
@@ -3334,6 +3456,8 @@ function openDetail(id, title) {
     const totalMcpCnt = mcps.length;
     const connectedMcpCnt = mcps.filter(m => m.signed_in).length;
     const dailyFreeCnt = mcps.filter(m => (m.pricing_tier || "") === "daily_free").length;
+    const openapiCnt = mcps.filter(m => String(m.id || "").startsWith("openapi_") || String(m.command_or_url || "").startsWith("openapi://")).length;
+    const hfCnt = mcps.filter(m => String(m.id || "").startsWith("hf_") || String(m.command_or_url || "").includes("mcp-hfspace")).length;
     const freeMcpCnt = mcps.filter(m => (m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid")) === "free").length;
     const paidMcpCnt = mcps.filter(m => {
       const t = m.pricing_tier || "";
@@ -3343,17 +3467,19 @@ function openDetail(id, title) {
     const idleMode = (state.settings.background_mode || "smart_on_demand") !== "always_alive";
     html += `<div class="sub-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <b>JarvisOS ${totalMcpCnt.toLocaleString()}+ Global MCP Store</b>
+        <b>JarvisOS ${totalMcpCnt.toLocaleString()}+ Offline + 1,000,000+ Live Universe</b>
         <span class="badge-ok">${idleMode ? "Zero-Idle · 0% Drain" : "Always Alive"}</span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${dailyFreeCnt} Daily Free • ${freeMcpCnt} Free • ${paidMcpCnt} Paid/OAuth • ${stdioCnt} CLI/Stdio. Multi-MCP parallel OAuth, Reconnect &amp; <code>+ Add Account</code> included.</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px">${connectedMcpCnt} ready • ${dailyFreeCnt} Daily Free • ${freeMcpCnt.toLocaleString()} Free • ${openapiCnt.toLocaleString()} OpenAPI • ${hfCnt.toLocaleString()} HF Spaces. Live Search searches <b>1M+</b> (HF, GitHub, Docker, npm, PyPI &amp; Official MCP).</div>
       <div id="mcpFilterPills" style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
         <button class="btn-ind" onclick="callBridge('syncAntigemMcpAsync');showToast('Syncing AntiGem &amp; Device APIs...')">Sync APIs</button>
-        <button class="btn-ind" style="background:linear-gradient(135deg,#0EA5E9,#6366F1)" onclick="searchLiveMcpNow()">🌐 Live Registry</button>
-        <button id="mcpf-all" class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt})</button>
-        <button id="mcpf-daily_free" class="btn-ghost" onclick="renderMcpCards('daily_free',true)">⚡ Daily Free (${dailyFreeCnt})</button>
-        <button id="mcpf-free" class="btn-ghost" onclick="renderMcpCards('free',true)">Free (${freeMcpCnt})</button>
-        <button id="mcpf-paid" class="btn-ghost" onclick="renderMcpCards('paid',true)">Paid / OAuth (${paidMcpCnt})</button>
+        <button class="btn-ind" style="background:linear-gradient(135deg,#0EA5E9,#6366F1)" onclick="searchLiveMcpNow()">🌐 Live 1M+ Search</button>
+        <button id="mcpf-all" class="btn-ghost" onclick="renderMcpCards('all',true)">All (${totalMcpCnt.toLocaleString()})</button>
+        <button id="mcpf-daily_free" class="btn-ghost" onclick="renderMcpCards('daily_free',true)">⚡ Daily Free (${dailyFreeCnt.toLocaleString()})</button>
+        <button id="mcpf-openapi" class="btn-ghost" onclick="renderMcpCards('openapi',true)">OpenAPI (${openapiCnt.toLocaleString()})</button>
+        <button id="mcpf-hf" class="btn-ghost" onclick="renderMcpCards('hf',true)">HF Spaces (${hfCnt.toLocaleString()})</button>
+        <button id="mcpf-free" class="btn-ghost" onclick="renderMcpCards('free',true)">Free (${freeMcpCnt.toLocaleString()})</button>
+        <button id="mcpf-paid" class="btn-ghost" onclick="renderMcpCards('paid',true)">Paid / OAuth (${paidMcpCnt.toLocaleString()})</button>
         <button id="mcpf-video" class="btn-ghost" onclick="renderMcpCards('video',true)">Video &amp; Image</button>
         <button id="mcpf-social" class="btn-ghost" onclick="renderMcpCards('social',true)">Social / IG / FB</button>
         <button id="mcpf-dev" class="btn-ghost" onclick="renderMcpCards('dev',true)">Dev &amp; Code</button>
@@ -3361,7 +3487,7 @@ function openDetail(id, title) {
         <button id="mcpf-stdio" class="btn-ghost" onclick="renderMcpCards('stdio',true)">CLI / Stdio</button>
         <button id="mcpf-builtin" class="btn-ghost" onclick="renderMcpCards('builtin',true)">Built-in</button>
       </div>
-      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt}+ MCPs (pixverse, pollinations, openvideogen, huggingface, hfspace, heygen, invideo, varg...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
+      <input id="mcpSearchIn" class="field" style="margin-top:8px;margin-bottom:0" placeholder="Search ${totalMcpCnt.toLocaleString()}+ offline or tap 🌐 Live 1M+ Search (pixverse, pollinations, video, github, stripe, hf...)" oninput="renderMcpCards(window._mcpFilterMode||'all',true)" />
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">
         <button id="btnMcpBatchConnect" class="btn-ind" style="font-size:12px;padding:6px 11px" onclick="connectSelectedMcpsUi()">⚡ Connect Selected (${window._mcpSelectedIds.size})</button>
         <button class="btn-ghost" style="font-size:12px;padding:6px 11px" onclick="selectDailyFreeMcpsUi()">Select Daily-Free Video Pack</button>
@@ -3987,6 +4113,8 @@ function renderMcpCards(filterMode, resetPage) {
     if (q && !hay.includes(q)) return false;
     const tier = m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid");
     if (filterMode === "daily_free") return tier === "daily_free";
+    if (filterMode === "openapi") return String(m.id || "").startsWith("openapi_") || String(m.command_or_url || "").startsWith("openapi://");
+    if (filterMode === "hf") return String(m.id || "").startsWith("hf_") || String(m.command_or_url || "").includes("mcp-hfspace") || String(m.command_or_url || "").startsWith("hfmodel://");
     if (filterMode === "free") return tier === "free";
     if (filterMode === "paid") return tier === "paid" || tier === "freemium" || (m.auth_type && m.auth_type !== "none");
     if (filterMode === "video") return /video|image|fal|runway|higgsfield|pixverse|openvideogen|heygen|invideo|varg|ghostviral|pictory|pollinations|remotion|hfspace|zerogpu|apipod|replicate|luma|kling|veo|minimax|eachlabs|51studio|clipflare|elevenlabs|audio|canva|figma|design/.test(hay);
@@ -4072,15 +4200,15 @@ function renderMcpCards(filterMode, resetPage) {
     outHtml += `<button class="btn-ghost" style="width:100%;margin-top:6px" onclick="window._mcpShowLimit+=60;renderMcpCards(window._mcpFilterMode,false)">Load More (${list.length - slice.length} remaining of ${list.length})</button>`;
   }
   if (q && list.length < 10) {
-    outHtml += `<button class="btn-ind" style="width:100%;margin-top:8px" onclick="searchLiveMcpNow()">🌐 Search Live Official MCP Registry &amp; npm for &quot;${esc(q)}&quot;</button>`;
+    outHtml += `<button class="btn-ind" style="width:100%;margin-top:8px" onclick="searchLiveMcpNow()">🌐 Search 1M+ Live Universe (HF Spaces/Models, GitHub, Docker, npm, PyPI &amp; Official MCP) for &quot;${esc(q)}&quot;</button>`;
   }
-  root.innerHTML = outHtml || `<div class="sub-card">No local MCP matched &quot;${esc(q)}&quot;.<div style="margin-top:8px"><button class="btn-ind" onclick="searchLiveMcpNow()">🌐 Search Live World Registries</button></div></div>`;
+  root.innerHTML = outHtml || `<div class="sub-card">No local MCP matched &quot;${esc(q)}&quot;.<div style="margin-top:8px"><button class="btn-ind" onclick="searchLiveMcpNow()">🌐 Search 1M+ Live World Registries</button></div></div>`;
 }
 
 function searchLiveMcpNow() {
   const q = (document.getElementById("mcpSearchIn") ? document.getElementById("mcpSearchIn").value : "").trim();
   const box = document.getElementById("mcpLiveRoot");
-  if (box) box.innerHTML = `<div class="sub-card" style="color:#60A5FA">🌐 Querying Official MCP Registry &amp; npm${q ? (' for &quot;' + esc(q) + '&quot;') : ''}...</div>`;
+  if (box) box.innerHTML = `<div class="sub-card" style="color:#60A5FA">🌐 Searching 1,000,000+ Live Universe (Official MCP, Docker, HF Spaces/Models, GitHub 64k+, npm 3M+, PyPI 600k+)${q ? (' for &quot;' + esc(q) + '&quot;') : ''}...</div>`;
   callBridge("searchLiveMcpRegistryAsync", q);
 }
 
@@ -4090,12 +4218,12 @@ window.onLiveMcpSearch = function(res) {
   const items = (res && Array.isArray(res.items)) ? res.items : [];
   window._liveMcpItems = items;
   if (!items.length) {
-    box.innerHTML = `<div class="sub-card" style="color:var(--muted)">No live online matches found. Check internet or add via + Add Custom MCP below.</div>`;
+    box.innerHTML = `<div class="sub-card" style="color:var(--muted)">No live online matches found. Check internet or add via + Add Custom MCP / openapi:// / hfmodel:// below.</div>`;
     return;
   }
   box.innerHTML = `<div class="sub-card" style="border-color:rgba(56,189,248,0.4)">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-      <b>🌐 Live Global Registry (${items.length} results)</b>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap">
+      <div><b>🌐 Live 1M+ Global Universe (${items.length} results)</b>${res.universe ? `<div style="font-size:11px;color:var(--muted)">${esc(res.universe)}</div>` : ""}</div>
       <button class="btn-ghost" onclick="document.getElementById('mcpLiveRoot').innerHTML=''">Close</button>
     </div>` + items.map((it, idx) => `
     <div style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.14)">
@@ -4126,9 +4254,10 @@ function connectMcpAuthUi(sid) {
 }
 
 window.onMcpAuthDone = function(sid, res) {
-  const raw = callBridge("bootstrap");
-  if (raw) {
-    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  const srv = (state.mcp_servers || []).find(x => x.id === sid);
+  if (srv && res) {
+    if (res.token_saved) { srv.has_token = true; srv.signed_in = true; }
+    else if (res.mode === "direct_open") { srv.probed_ready = true; srv.signed_in = true; }
   }
   if (res && (res.mode === "direct_open" || res.token_saved)) {
     renderMcpCards(window._mcpFilterMode || "all", false);
@@ -4159,14 +4288,10 @@ function saveMcpTok(sid) {
   const v = (inp ? inp.value : "").trim();
   if (!v) return;
   callBridge("saveMcpToken", sid, v);
-  const raw = callBridge("bootstrap");
-  if (raw) {
-    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
-  }
+  const srv = (state.mcp_servers || []).find(x => x.id === sid);
+  if (srv) { srv.has_token = true; srv.signed_in = true; srv.enabled = true; }
   renderSettingsHome();
-  const keepMode = window._mcpFilterMode || "all";
-  openDetail("plugins", "MCP Servers & OAuth");
-  if (keepMode !== "all") renderMcpCards(keepMode, false);
+  renderMcpCards(window._mcpFilterMode || "all", false);
   probeMcpNow(sid);
 }
 
@@ -4262,17 +4387,20 @@ function cloneMcpAccountUi(sid, nm) {
 }
 
 window.onMcpProbed = function(sid, res) {
-  const raw = callBridge("bootstrap");
-  if (raw) {
-    try { state.mcp_servers = JSON.parse(raw).mcp_servers || state.mcp_servers; } catch (e) {}
+  const srv = (state.mcp_servers || []).find(x => x.id === sid);
+  const isAuth = srv && srv.auth_type && srv.auth_type !== "none";
+  if (srv && res) {
+    const hasTok = !!(res.signed_in && isAuth) || !!srv.has_token;
+    srv.has_token = hasTok;
+    srv.probed_ready = !!res.ok && (!isAuth || hasTok);
+    srv.signed_in = !!res.signed_in || (!!res.ok && !isAuth);
+    if (res.tools_count) srv.tools_count = res.tools_count;
   }
   if (window._lastDetail && window._lastDetail.id === "plugins") {
     renderMcpCards(window._mcpFilterMode || "all", false);
   }
   const el = document.getElementById("mcpst-" + sid);
   if (el && res) {
-    const srv = (state.mcp_servers || []).find(x => x.id === sid);
-    const isAuth = srv && srv.auth_type && srv.auth_type !== "none";
     const hasTok = !!(srv && srv.has_token) || !!(res && res.signed_in);
     const tCnt = res.tools_count || 0;
     if (res.ok && isAuth && !hasTok) {

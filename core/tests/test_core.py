@@ -2175,6 +2175,176 @@ class JarvisCoreTests(unittest.TestCase):
             self.assertTrue(cleared["ok"])
             self.assertFalse(any("pixverse.ai" in s["domain"] for s in br2.list_saved_sites()))
 
+    def test_v842_mega_catalog_25k_openapi_hfmodel_and_live_universe(self):
+        from unittest.mock import patch
+        from jarvis_os_core.config import load_full_mcp_catalog
+        from jarvis_os_core.tools import call_hf_model_mcp, call_http_mcp, call_openapi_mcp, search_universal_mcp_universe
+
+        cat = load_full_mcp_catalog()
+        self.assertGreaterEqual(len(cat), 25000)
+        ids = {m["id"] for m in cat}
+        self.assertEqual(len(ids), len(cat))
+        self.assertTrue(any(str(m.get("command_or_url") or "").startswith("openapi://") for m in cat))
+        self.assertTrue(any(str(m.get("id") or "").startswith("hf_") for m in cat))
+        self.assertTrue(any(str(m.get("id") or "").startswith("dk_") for m in cat))
+        # Seed signature persisted -> subsequent DB init skips re-seeding cleanly
+        sig = self.db.get_setting("mcp_catalog_seed_sig", "")
+        self.assertTrue(sig.startswith(f"{len(cat)}:"), sig)
+        db2 = JarvisDatabase(db_path=self.db.db_path)
+        self.assertGreaterEqual(len(db2.list_mcp_servers()), 25000)
+
+        # OpenAPI-to-MCP adapter test
+        fake_spec = {
+            "openapi": "3.0.0",
+            "info": {"title": "Demo Pets API"},
+            "servers": [{"url": "https://api.example.com/v1"}],
+            "paths": {
+                "/pets/{petId}": {
+                    "get": {"operationId": "getPet", "summary": "Fetch pet by ID"}
+                }
+            },
+        }
+        calls_seen = []
+
+        class _FakeHttpResp:
+            def __init__(self, obj, status=200):
+                self.obj = obj
+                self.status = status
+            def read(self): return json.dumps(self.obj).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        def _fake_urlopen(req, timeout=20):
+            u = getattr(req, "full_url", str(req))
+            calls_seen.append((u, dict(req.header_items())))
+            if u.endswith("/openapi.json"):
+                return _FakeHttpResp(fake_spec)
+            if u.startswith("https://api.example.com/v1/pets/42"):
+                return _FakeHttpResp({"id": 42, "name": "Rex"})
+            if u.startswith("https://router.huggingface.co/hf-inference/models/Qwen/Qwen2.5-7B-Instruct"):
+                return _FakeHttpResp([{"generated_text": "Namaste from HF Router!"}])
+            if "registry.modelcontextprotocol.io" in u:
+                return _FakeHttpResp({"servers": [{"server": {"name": "demo/srv", "title": "Demo", "remotes": [{"url": "https://demo.mcp/mcp"}]}}]})
+            if "hub.docker.com" in u:
+                return _FakeHttpResp({"results": [{"repo_name": "mcp/sqlite", "short_description": "Docker SQLite MCP"}]})
+            if "huggingface.co/api/spaces" in u:
+                return _FakeHttpResp([{"id": "wan/video-space", "likes": 500}])
+            if "huggingface.co/api/models" in u:
+                return _FakeHttpResp([{"id": "Qwen/Qwen2.5-7B-Instruct", "downloads": 9000, "pipeline_tag": "text-generation"}])
+            if "api.github.com/search/repositories" in u:
+                return _FakeHttpResp({"items": [{"full_name": "demo/awesome-mcp", "name": "awesome-mcp", "stargazers_count": 321, "html_url": "https://github.com/demo/awesome-mcp"}]})
+            if "registry.npmjs.org" in u:
+                return _FakeHttpResp({"objects": [{"package": {"name": "@demo/mcp-cli", "description": "npm CLI", "links": {}}}]})
+            if "pypi.org/pypi/video/json" in u:
+                return _FakeHttpResp({"info": {"name": "video", "summary": "PyPI tool", "project_url": "https://pypi.org/project/video/"}})
+            raise RuntimeError(f"Unmocked URL: {u}")
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            oa_list = call_http_mcp("openapi://https://api.example.com/openapi.json", method="tools/list", bearer_token="tok_oa")
+            self.assertEqual(oa_list["result"]["tools"][0]["name"], "getPet", oa_list)
+            oa_call = call_openapi_mcp("openapi://https://api.example.com/openapi.json", method="tools/call", params={"name": "getPet", "arguments": {"petId": "42", "fmt": "json"}}, bearer_token="tok_oa")
+            self.assertTrue(oa_call["ok"], oa_call)
+            self.assertIn("Rex", oa_call["result"]["content"][0]["text"])
+
+            hf_list = call_hf_model_mcp("hfmodel://Qwen/Qwen2.5-7B-Instruct", method="tools/list")
+            self.assertEqual(hf_list["result"]["tools"][0]["name"], "run_inference")
+            hf_call = call_http_mcp("hfmodel://Qwen/Qwen2.5-7B-Instruct", method="tools/call", params={"arguments": {"inputs": "Hi"}}, bearer_token="hf_tok")
+            self.assertTrue(hf_call["ok"], hf_call)
+            self.assertIn("Namaste", hf_call["result"]["content"][0]["text"])
+
+            uni = search_universal_mcp_universe("video", limit_per_source=4)
+            self.assertTrue(uni["ok"], uni)
+            srcs = {it["source"] for it in uni["items"]}
+            self.assertGreaterEqual(len(srcs), 6, srcs)
+
+    def test_v842_pixverse_oauth_hf_token_and_zero_duplicate_social(self):
+        import concurrent.futures
+        import gzip
+        from pathlib import Path
+        from unittest.mock import patch
+        from jarvis_os_core.agent import JarvisAgent
+        from jarvis_os_core.tools import execute_social_post_safe
+
+        repo_root = Path(__file__).resolve().parents[2]
+        # 1) PixVerse Official OAuth URL in DB & Android gzip catalog
+        pv = next(m for m in self.db.list_mcp_servers() if m["id"] == "pixverse")
+        self.assertEqual(pv["command_or_url"], "https://mcp.pixverse.ai/mcp")
+        self.assertEqual(pv["auth_type"], "mcp_oauth")
+        with gzip.open(repo_root / "android-app" / "assets" / "mcp_catalog.json.gz", "rt", encoding="utf-8") as gf:
+            cat = json.load(gf)
+        pv_cat = next(m for m in cat if m.get("id") == "pixverse")
+        self.assertEqual(pv_cat["command_or_url"], "https://mcp.pixverse.ai/mcp")
+        self.assertEqual(pv_cat["auth_type"], "mcp_oauth")
+
+        # 2) Saving HuggingFace token automatically flows to hfspace_video sync
+        self.vault.set_platform_secret("mcp:huggingface", {"token": "hf_test_sync_token_999"})
+        ag = JarvisAgent(db=self.db, vault=self.vault)
+        synced = ag._collect_agy_sync_mcps()
+        hf_sp = next((m for m in synced if m["id"] == "hfspace_video"), None)
+        self.assertIsNotNone(hf_sp, synced)
+        self.assertEqual(hf_sp["token"], "hf_test_sync_token_999")
+
+        # 3) Atomic claim_social_post concurrency guard + stale recovery + per-platform skip
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "dummy_reel.mp4"
+            vid.write_bytes(b"ftypmp42" + b"\x00" * 1024)
+            self.db.enqueue_social_batch([{
+                "id": "sp_zero_dup_1",
+                "batch_id": "b_zd",
+                "scheduled_date": "2026-12-27",
+                "schedule_time": "19:00",
+                "platforms": "instagram,youtube",
+                "title": "Zero Dup Reel",
+                "caption": "Caption #AI",
+                "topic": "AI",
+                "video_path": str(vid),
+                "status": "RENDERED",
+            }])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [pool.submit(self.db.claim_social_post, "sp_zero_dup_1", False) for _ in range(6)]
+                winners = [f.result() for f in futs if f.result() is not None]
+            self.assertEqual(len(winners), 1, f"Expected exactly 1 atomic claim winner, got {len(winners)}")
+
+            # Reset stale UPLOADING timestamp (>15 min) and test partial failure -> retry skips IG!
+            with self.db._connect() as conn:
+                conn.execute("UPDATE social_queue SET updated_at = ? WHERE id = ?", (time.time() - 1200, "sp_zero_dup_1"))
+
+            ig_calls = []
+            yt_calls = []
+
+            def fake_ig(vp, cap, u, p, s):
+                ig_calls.append(vp)
+                return {"ok": True, "message": "https://www.instagram.com/reel/ABC123/"}
+
+            def fake_yt_fail_first(vp, title, desc, tok, privacy="public"):
+                yt_calls.append(vp)
+                if len(yt_calls) == 1:
+                    return {"ok": False, "error": "Temporary YouTube network blip"}
+                return {"ok": True, "message": "https://youtu.be/XYZ789"}
+
+            with patch("jarvis_os_core.social_automation.upload_instagram_reel", side_effect=fake_ig), \
+                 patch("jarvis_os_core.social_automation.upload_youtube_video", side_effect=fake_yt_fail_first):
+                r1 = execute_social_post_safe(self.db, self.vault, "sp_zero_dup_1", allow_retry_failed=False)
+                self.assertFalse(r1["ok"], r1)
+                self.assertEqual(r1["status"], "FAILED")
+                self.assertEqual(len(ig_calls), 1)
+                self.assertEqual(len(yt_calls), 1)
+
+                # Retry should SKIP Instagram (already uploaded) and complete YouTube cleanly!
+                r2 = execute_social_post_safe(self.db, self.vault, "sp_zero_dup_1", allow_retry_failed=True)
+                self.assertTrue(r2["ok"], r2)
+                self.assertEqual(r2["status"], "UPLOADED")
+                self.assertEqual(len(ig_calls), 1, "Instagram MUST NOT double-upload on retry!")
+                self.assertEqual(len(yt_calls), 2)
+
+                # Third call after UPLOADED must refuse to re-upload
+                r3 = execute_social_post_safe(self.db, self.vault, "sp_zero_dup_1", allow_retry_failed=True)
+                self.assertFalse(r3["ok"])
+                self.assertTrue(r3.get("skipped"))
+                self.assertEqual(len(ig_calls), 1)
+                self.assertEqual(len(yt_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,9 +161,25 @@ class JarvisAgent:
         self._turn_auto_caps = summary
         return summary
 
+    def _resolve_sync_token(self, sid: str, cmd_url: str = "") -> str:
+        tok = (
+            (self.vault.get_platform_secret(f"mcp:{sid}") or {}).get("token")
+            or (self.vault.get_oauth_token(sid) or {}).get("access_token")
+            or (self.vault.get_platform_secret(sid) or {}).get("token")
+            or ""
+        )
+        if not tok and (sid == "hfspace_video" or sid.startswith("hf_") or sid == "huggingface" or "mcp-hfspace" in cmd_url or "huggingface.co" in cmd_url):
+            tok = (
+                (self.vault.get_platform_secret("mcp:huggingface") or {}).get("token")
+                or (self.vault.get_oauth_token("huggingface") or {}).get("access_token")
+                or (self.vault.get_platform_secret("huggingface") or {}).get("token")
+                or ""
+            )
+        return str(tok or "")
+
     def _collect_agy_sync_mcps(self) -> list[dict[str, Any]]:
         """Gather curated/auto-enabled/vaulted MCP entries to sync into ~/.gemini/config/mcp_config.json."""
-        out: list[dict[str, Any]] = []
+        scored: list[tuple[int, dict[str, Any]]] = []
         seen: set[str] = set()
         auto_ids = {str(m.get("id") or "") for m in ((self._turn_auto_caps or {}).get("mcps") or [])}
         try:
@@ -173,25 +189,21 @@ class JarvisAgent:
                 sid = str(m.get("id") or "")
                 if not sid or sid in seen:
                     continue
-                tok = (
-                    (self.vault.get_platform_secret(f"mcp:{sid}") or {}).get("token")
-                    or self.vault.get_oauth_token(sid)
-                    or (self.vault.get_platform_secret(sid) or {}).get("token")
-                    or ""
-                )
+                cu = str(m.get("command_or_url") or "")
+                tok = self._resolve_sync_token(sid, cu)
                 if sid in auto_ids or m.get("curated") or bool(tok) or sid.startswith("mcp_"):
                     seen.add(sid)
-                    out.append({
+                    prio = (0 if sid in auto_ids else 10) + (0 if tok else 20) + (0 if m.get("curated") else 30)
+                    scored.append((prio, {
                         "id": sid,
                         "transport": str(m.get("transport") or "http"),
-                        "command_or_url": str(m.get("command_or_url") or ""),
-                        "token": str(tok or ""),
-                    })
-                if len(out) >= 48:
-                    break
+                        "command_or_url": cu,
+                        "token": tok,
+                    }))
+            scored.sort(key=lambda pair: pair[0])
         except Exception:
             pass
-        return out
+        return [item for _, item in scored[:60]]
 
     def _build_system_prompt(self, thread: dict[str, Any]) -> str:
         reply_lang = self.db.get_setting("ai_reply_language", "hinglish")
@@ -246,12 +258,13 @@ class JarvisAgent:
             f"You are JarvisOS ({active_agent}), an autonomous coding, terminal, and web browser assistant created by Israil.\n"
             f"{agent_rules}\n"
             f"Preferred reply language: {reply_lang}.\n"
-            f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, use_skill_plugin, create_video, social_campaign, remove_video_watermark, hot_gate) across dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents (OpenMontage, Monetag SDK/MCP, OpenClaw, Anthropic Plugins, Superpowers, ECC) & 11,054+ MCP servers.\n"
+            f"You have full CLI & tool access (read_file, write_file, edit_file, search_files, list_files, grep_search, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, install_git_tool, use_skill_plugin, create_video, social_campaign, remove_video_watermark, hot_gate) across dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents (OpenMontage, Monetag SDK/MCP, OpenClaw, Anthropic Plugins, Superpowers, ECC) & 26,888+ Offline / 1M+ Live MCP servers.\n"
             f"AUTONOMOUS ZERO-TOGGLE RULE: NEVER ask the user to manually enable an MCP server, Skill, Plugin, or Agent in Settings! Jarvis automatically matches & turns on needed Skills/Plugins/MCPs for each task. You can call `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(server_id=..., ...)` directly — any disabled Skill/Plugin/MCP is automatically enabled on demand! "
             f"Use hot_gate to register NEW HTTP/Shell runtime tools, build interactive mini-apps, or edit live system rules cleanly without rebuilding! "
-            f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 11,054+ built-in/HTTP/stdio MCP servers (including `monetag` / `platform_action(platform='monetag', ...)`).\n"
+            f"Use mcp_call(server_id='search', method='search', tool_name='<topic>') to discover & call ANY of the 26,888+ offline + 1M+ live MCP servers (`openapi://`, `hfmodel://`, `monetag`, `pixverse`, `hfspace_video`).\n"
             f"Complete arbitrarily large projects end-to-end across as many tool steps as needed without giving up early. "
             f"When the user pastes API keys or tokens in chat, they are automatically saved in the local Vault & ready to use immediately. "
+            "INTERACTIVE CHAT DESIGN CHOOSER: Whenever the user asks for UI, website, landing page, poster, logo, thumbnail, theme, or visual style ideas/choices before or while building, include a `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"What makes it fit\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff;font-family:sans-serif'>...mini visual card...</div>\",\"prompt_patch\":\"Use Design Name palette & layout\"}]]` block with 2–3 distinct options so the user can visually compare and tap `✓ Choose This Design` right inside chat.\n"
             "INLINE CHAT VIDEO & AUTO WATERMARK REMOVER: NEVER tell the user to tap a link and choose an external video player! ALWAYS surface videos so they play INLINE right inside chat using `[JARVIS_MEDIA:{\"video_path\":...,\"video_uri\":...,\"title\":...}]` (and clickable `[Name](/abs/path_or_https_url)` for apps/APKs/docs). Watermarks from HeyGen or ANY company on videos are auto-stripped when `auto_remove_watermark='1'`, and you can call `remove_video_watermark(video_path_or_url, company='auto'|'heygen'|..., regions=...)` anytime to remove any watermark cleanly.\n"
             f"Built-in `create_video` Director (MATCH WHAT THE USER ASKED — NEVER copy-paste templates!): When user describes realistic scenes, stories, characters, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` with per-scene `scenes[].visual` shots. When user asks for motion graphics / HUD / charts / vector animations, write custom animated SVG+HTML5 WAAPI inside `custom_html` (`window.__seekTo(tSec, energy, wordIdx)`) OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). Voice Personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n"
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is ready for automatic use whenever relevant. "

@@ -50,16 +50,30 @@ def _enriched_mcp_list(db_inst: JarvisDatabase, vault_inst: SecretVault) -> list
     settings = db_inst.get_all_settings()
     gh_tok = str(vault_inst.get_platform_secret("github").get("token") or (vault_inst.get_oauth_token("github_oauth") or {}).get("access_token") or "")
     google_tok = str((vault_inst.get_oauth_token("google_oauth") or {}).get("access_token") or "")
+    hf_tok = str(
+        vault_inst.get_platform_secret("mcp:huggingface").get("token")
+        or (vault_inst.get_oauth_token("huggingface") or {}).get("access_token")
+        or vault_inst.get_platform_secret("huggingface").get("token")
+        or ""
+    )
     out = []
     for m in db_inst.list_mcp_servers():
         sid = str(m.get("id") or "")
+        cu = str(m.get("command_or_url") or "")
         auth_type = str(m.get("auth_type") or "none")
         transport = str(m.get("transport") or "http")
-        tok = str(vault_inst.get_platform_secret(f"mcp:{sid}").get("token") or "")
+        ov = vault_inst.get_oauth_token(sid)
+        tok = str(
+            vault_inst.get_platform_secret(f"mcp:{sid}").get("token")
+            or (ov.get("access_token") if isinstance(ov, dict) else ov)
+            or ""
+        )
         if not tok and sid == "github":
             tok = gh_tok
         if not tok and (sid.startswith("google_") or sid == "stitch"):
             tok = google_tok
+        if not tok and (sid == "hfspace_video" or sid.startswith("hf_") or sid == "huggingface" or "mcp-hfspace" in cu or cu.startswith("hfmodel://")):
+            tok = hf_tok
         has_tok = bool(tok)
         raw_probed = bool(settings.get(f"mcp_probed:{sid}", ""))
         probed_live = (transport == "builtin") or (raw_probed and (auth_type == "none" or has_tok))
@@ -193,7 +207,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.4.1",
+                        "bridge_version": "8.4.2",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -857,10 +871,31 @@ def serve_forever(host: str = "127.0.0.1", port: int = 18765) -> None:
     except Exception:
         pass
     print(f"JarvisOS Bridge Server listening on {url}")
+    social_stop = threading.Event()
+
+    def _social_daemon_loop() -> None:
+        from .tools import execute_social_post_safe
+        while not social_stop.wait(45):
+            try:
+                if db_inst.get_setting("social_schedule_enabled", "0") != "1":
+                    continue
+                t_due = time.localtime(time.time() + 120)
+                due = db_inst.get_due_social_posts(time.strftime("%Y-%m-%d", t_due), time.strftime("%H:%M", t_due))
+                for it in due:
+                    pid = str(it.get("id") or "")
+                    if pid:
+                        execute_social_post_safe(db_inst, vault_inst, pid, allow_retry_failed=False)
+                if due:
+                    db_inst.set_setting("last_social_run_date", time.strftime("%Y-%m-%d", t_due))
+            except Exception:
+                pass
+
+    threading.Thread(target=_social_daemon_loop, daemon=True, name="jarvis-server-social").start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        social_stop.set()
         srv.pty_mgr.close_all()
         srv.server_close()

@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 16;
+    private static final int DB_VERSION = 17;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -217,6 +217,13 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             try {
                 seedMcpServers(db);
                 db.execSQL("DELETE FROM settings WHERE key='mcp_probed:huggingface'");
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 17) {
+            try {
+                cachedMcpCatalog = null;
+                cachedMcpMetaById = null;
+                seedMcpServers(db);
             } catch (Exception ignored) {}
         }
     }
@@ -1348,7 +1355,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         Map<String, JSONObject> byId = new HashMap<>();
         try (GZIPInputStream gzis = new GZIPInputStream(appCtx.getAssets().open("mcp_catalog.json.gz"));
              BufferedReader br = new BufferedReader(new InputStreamReader(gzis, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder(1 << 20);
             String ln;
             while ((ln = br.readLine()) != null) sb.append(ln);
             loaded = new JSONArray(sb.toString());
@@ -1453,7 +1460,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 {"runway", "Runway Gen-3/Gen-4 Video MCP (OAuth)", "http", "https://mcp.runwayml.com/mcp", "mcp_oauth", "https://mcp.runwayml.com/mcp", 10},
                 {"higgsfield", "Higgsfield Cinema Video MCP (OAuth)", "http", "https://mcp.higgsfield.ai/mcp", "mcp_oauth", "https://mcp.higgsfield.ai/mcp", 10},
                 {"hfspace_video", "HuggingFace ZeroGPU Video & FLUX MCP (@llmindset/mcp-hfspace — Daily Free)", "stdio", "npx -y @llmindset/mcp-hfspace --work-dir=/sdcard/Download zerogpu-aoti/wan2-2-fp8da-aoti-faster multimodalart/wan2-1-fast Lightricks/ltx-video-distilled zai-org/CogVideoX-2B-Space black-forest-labs/FLUX.1-schnell", "none", "", 10},
-                {"pixverse", "PixVerse V7 Video MCP (Daily Free Credits)", "http", "https://app-api.pixverse.ai/opanapi/mcp", "oauth_or_token", "https://platform.pixverse.ai/", 12},
+                {"pixverse", "PixVerse V7 Video MCP (Daily Free Credits)", "http", "https://mcp.pixverse.ai/mcp", "mcp_oauth", "https://mcp.pixverse.ai/mcp", 12},
                 {"pollinations_hosted", "Pollinations Hosted AI MCP (Daily Free Pollen)", "http", "https://gen.pollinations.ai/mcp/pollinations", "mcp_oauth", "https://enter.pollinations.ai/keys", 26},
                 {"pollinations_ffmpeg", "Pollinations Cloud FFmpeg MCP (Video Trim & Remix)", "http", "https://gen.pollinations.ai/mcp/ffmpeg", "mcp_oauth", "https://enter.pollinations.ai/keys", 8},
                 {"openvideogen", "OpenVideoGenerator MCP (Kling/Hailuo/Luma/Hunyuan — Free Credits)", "http", "https://openvideogenerator.com/api/mcp", "oauth_or_token", "https://openvideogenerator.com/settings/apikeys", 8},
@@ -2141,6 +2148,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             t = secMap.get("oauth_token:github_oauth");
             return t == null ? "" : t;
         }
+        if ("hfspace_video".equals(sid) || sid.startsWith("hf_") || "huggingface".equals(sid)) {
+            for (String k : new String[]{"mcp_token:huggingface", "oauth_token:huggingface", "plat:huggingface"}) {
+                String hf = secMap.get(k);
+                if (hf != null && !hf.isEmpty()) return hf;
+            }
+        }
         if (sid.startsWith("google_") || "stitch".equals(sid)) {
             String g = secMap.get("oauth_token:google_oauth");
             if (g != null && !g.isEmpty()) {
@@ -2225,6 +2238,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         t = getSecret("plat:" + sid);
         if (!t.isEmpty()) return t;
         if ("github".equals(sid)) return getSecret("oauth_token:github_oauth");
+        if (sid != null && ("hfspace_video".equals(sid) || sid.startsWith("hf_") || "huggingface".equals(sid))) {
+            for (String k : new String[]{"mcp_token:huggingface", "oauth_token:huggingface", "plat:huggingface"}) {
+                String hf = getSecret(k);
+                if (!hf.isEmpty()) return hf;
+            }
+        }
         if ((sid != null && sid.startsWith("google_")) || "stitch".equals(sid)) {
             String g = getSecret("oauth_token:google_oauth");
             if (!g.isEmpty()) {
@@ -2417,6 +2436,30 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         getWritableDatabase().update("social_queue", cv, "id=?", new String[]{id});
     }
 
+    /**
+     * Atomically transitions a post into UPLOADING state to prevent duplicate uploads
+     * across overlapping AlarmManager, JobScheduler, and manual triggers.
+     */
+    public synchronized boolean claimSocialPost(String id, boolean allowRetryFailed) {
+        if (id == null || id.isEmpty()) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        double nowSec = System.currentTimeMillis() / 1000.0;
+        double staleCutoff = nowSec - 900.0;
+        try {
+            db.execSQL(
+                    "UPDATE social_queue SET status = CASE WHEN TRIM(COALESCE(video_path,'')) != '' THEN 'RENDERED' ELSE 'PENDING' END, " +
+                            "updated_at = ? WHERE status = 'UPLOADING' AND updated_at < ?",
+                    new Object[]{nowSec, staleCutoff});
+        } catch (Exception ignored) {}
+        ContentValues cv = new ContentValues();
+        cv.put("status", "UPLOADING");
+        cv.put("updated_at", nowSec);
+        String where = allowRetryFailed
+                ? "id=? AND status IN ('PENDING','RENDERED','FAILED')"
+                : "id=? AND status IN ('PENDING','RENDERED')";
+        return db.update("social_queue", cv, where, new String[]{id}) == 1;
+    }
+
     public void deleteSocialPost(String id) {
         getWritableDatabase().delete("social_queue", "id=?", new String[]{id});
     }
@@ -2443,7 +2486,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
 
     public JSONObject getSocialStatsJson() throws JSONException {
         JSONObject out = new JSONObject();
-        int total = 0, pending = 0, rendered = 0, uploaded = 0, failed = 0;
+        int total = 0, pending = 0, rendered = 0, uploading = 0, uploaded = 0, failed = 0;
         String nextDate = "", nextTitle = "";
         try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT status, COUNT(*) AS cnt FROM social_queue GROUP BY status", null)) {
@@ -2453,6 +2496,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 total += cnt;
                 if ("PENDING".equalsIgnoreCase(st)) pending += cnt;
                 else if ("RENDERED".equalsIgnoreCase(st)) rendered += cnt;
+                else if ("UPLOADING".equalsIgnoreCase(st)) uploading += cnt;
                 else if ("UPLOADED".equalsIgnoreCase(st)) uploaded += cnt;
                 else if ("FAILED".equalsIgnoreCase(st)) failed += cnt;
             }
@@ -2466,7 +2510,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             }
         }
         out.put("total", total).put("pending", pending).put("rendered", rendered)
-                .put("uploaded", uploaded).put("failed", failed)
+                .put("uploading", uploading).put("uploaded", uploaded).put("failed", failed)
                 .put("next_run", nextDate).put("next_title", nextTitle);
         return out;
     }
