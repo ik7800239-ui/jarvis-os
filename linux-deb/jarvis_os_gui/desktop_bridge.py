@@ -274,6 +274,7 @@ class JarvisDesktopBridge:
             "openMediaOrFile": self.open_media_or_file,
             "shareMediaOrFile": self.share_media_or_file,
             "exportArtifactToDownloads": self.export_artifact_to_downloads,
+            "removeVideoWatermarkAsync": self.remove_video_watermark_async,
             "getSocialStateJson": self.get_social_state_json,
             "installInstaRepoAsync": self.install_insta_repo_async,
             "saveInstagramAuthAsync": self.save_instagram_auth_async,
@@ -1882,6 +1883,24 @@ class JarvisDesktopBridge:
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)})
 
+    def remove_video_watermark_async(self, path_or_url: str = "", company: str = "auto") -> None:
+        def _run() -> None:
+            try:
+                from jarvis_os_core.watermark import remove_video_watermark
+                res = remove_video_watermark(path_or_url, out_dir=DATA_DIR / "media_vault", company=company or "auto")
+                if res.get("ok") and res.get("video_path"):
+                    res["video_uri"] = self.get_file_content_uri(str(res["video_path"]))
+                    if res.get("thumb_path"):
+                        res["thumb_uri"] = self.get_file_content_uri(str(res["thumb_path"]))
+                    self.emit_callback("_desktopToast", "Watermark removed cleanly!" if res.get("cleaned") else "Video saved (no watermark detected).")
+                else:
+                    self.emit_callback("_desktopToast", "Watermark removal error: " + str(res.get("error") or "failed"))
+                self.emit_callback("onWatermarkRemoved", json.dumps(res, ensure_ascii=False))
+            except Exception as exc:
+                self.emit_callback("_desktopToast", f"Watermark error: {exc}")
+                self.emit_callback("onWatermarkRemoved", json.dumps({"ok": False, "error": str(exc)}))
+        self._run_bg(_run)
+
     # --- Instagram GitHub Repo, YouTube & 100-Day Social Scheduler ---
     def get_social_state_json(self) -> str:
         from jarvis_os_core.social_automation import INSTA_REPO_URL
@@ -2075,6 +2094,66 @@ def start_desktop_bridge_server(
         def _send_json(self, code: int, obj: Any) -> None:
             self._send_bytes(code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
+        def _send_media_range(self, fp: Path, send_body: bool = True) -> None:
+            if not fp.is_file():
+                self._send_json(404, {"ok": False, "error": "Media file not found"})
+                return
+            size = fp.stat().st_size
+            ctype = mimetypes.guess_type(str(fp))[0] or ("video/mp4" if fp.suffix.lower() in (".mp4", ".mov", ".m4v") else "application/octet-stream")
+            rng = str(self.headers.get("Range") or "").strip()
+            start, end, status = 0, max(0, size - 1), 200
+            if rng.lower().startswith("bytes=") and size > 0:
+                spec = rng.split("=", 1)[1].split(",", 1)[0].strip()
+                p_s, _, p_e = spec.partition("-")
+                try:
+                    if p_s and p_e:
+                        start, end = int(p_s), int(p_e)
+                    elif p_s:
+                        start, end = int(p_s), size - 1
+                    elif p_e:
+                        start, end = max(0, size - int(p_e)), size - 1
+                    start = max(0, min(start, size - 1))
+                    end = max(start, min(end, size - 1))
+                    status = 206
+                except Exception:
+                    start, end, status = 0, max(0, size - 1), 200
+            clen = (end - start + 1) if size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(clen))
+            self.end_headers()
+            if not send_body or clen == 0:
+                return
+            with fp.open("rb") as f:
+                f.seek(start)
+                rem = clen
+                while rem > 0:
+                    chunk = f.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path.startswith("/api/media/vault/"):
+                fname = Path(urllib.parse.unquote(path[len("/api/media/vault/"):])).name
+                self._send_media_range(DATA_DIR / "media_vault" / fname, send_body=False)
+                return
+            if path == "/api/media/file":
+                qs = urllib.parse.parse_qs(parsed.query)
+                raw_p = (qs.get("path") or [""])[0]
+                if raw_p:
+                    self._send_media_range(Path(os.path.expanduser(raw_p)), send_body=False)
+                    return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -2089,22 +2168,14 @@ def start_desktop_bridge_server(
                 return
             if path.startswith("/api/media/vault/"):
                 fname = Path(urllib.parse.unquote(path[len("/api/media/vault/"):])).name
-                fp = (DATA_DIR / "media_vault" / fname)
-                if fp.is_file():
-                    ctype = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
-                    self._send_bytes(200, ctype, fp.read_bytes())
-                    return
-                self._send_json(404, {"ok": False, "error": "Media file not found"})
+                self._send_media_range(DATA_DIR / "media_vault" / fname, send_body=True)
                 return
             if path == "/api/media/file":
                 qs = urllib.parse.parse_qs(parsed.query)
                 raw_p = (qs.get("path") or [""])[0]
                 if raw_p:
-                    fp = Path(os.path.expanduser(raw_p))
-                    if fp.is_file():
-                        ctype = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
-                        self._send_bytes(200, ctype, fp.read_bytes())
-                        return
+                    self._send_media_range(Path(os.path.expanduser(raw_p)), send_body=True)
+                    return
                 self._send_json(404, {"ok": False, "error": "File not found"})
                 return
             if path == "/api/desktop/events":

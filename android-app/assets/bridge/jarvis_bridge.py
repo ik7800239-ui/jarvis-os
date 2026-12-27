@@ -590,6 +590,12 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         return _handle_bridge_skill_plugin(args)
 
     core_mod = _try_import_jarvis_core()
+    if tool == "remove_video_watermark" and core_mod is not None:
+        try:
+            _, _, tools_c = core_mod
+            return tools_c.execute("remove_video_watermark", args, thread_id="bridge", turn_msg_id="bridge", edited_files=[], default_cwd=req_cwd)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
     if core_mod is not None and tool in ("create_video", "social_campaign", "platform_action", "hot_gate"):
         try:
             db_c, vault_c, tools_c = core_mod
@@ -762,7 +768,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.3.9",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.0",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -775,7 +781,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.3.9"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.0"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2195,7 +2201,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.3.9", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.0", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2480,7 +2486,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.3.9"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.0"},
                     },
                 })
                 return
@@ -2493,6 +2499,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     {"name": "jarvis_mcp_call", "description": "Invoke ANY MCP server by ID or name (HTTP/OAuth/Stdio).", "inputSchema": {"type": "object", "properties": {"server_id": {"type": "string"}, "method": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["server_id"]}},
                     {"name": "jarvis_use_skill_plugin", "description": "Search, auto-match & load Skills, Plugins & Agents (OpenMontage, Monetag SDK, ECC, OpenClaw).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "query": {"type": "string"}, "item_id": {"type": "string"}, "kind": {"type": "string"}}, "required": ["op"]}},
                     {"name": "jarvis_create_video", "description": "Render motion-graphics, documentary or AI video MP4 and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "duration_sec": {"type": "integer"}}, "required": ["prompt"]}},
+                    {"name": "jarvis_remove_watermark", "description": "Remove company watermarks/logos (HeyGen, InVideo, Runway, Kling, etc.) from video path or URL.", "inputSchema": {"type": "object", "properties": {"video_path_or_url": {"type": "string"}, "company": {"type": "string"}, "regions": {"type": "string"}}, "required": ["video_path_or_url"]}},
                 ]
                 self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
                 return
@@ -2506,6 +2513,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "jarvis_create_video": "create_video",
                     "jarvis_social_campaign": "social_campaign",
                     "jarvis_platform_action": "platform_action",
+                    "jarvis_remove_watermark": "remove_video_watermark",
                 }.get(t_name, t_name)
                 if t_name == "jarvis_mcp_search":
                     t_args = {"server_id": "search", "method": "search", "tool_name": str(t_args.get("query") or "")}

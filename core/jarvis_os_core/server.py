@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -75,14 +76,89 @@ def create_server(
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
 
+        def _send_media_file(self, fp: Path, send_body: bool = True) -> None:
+            if not fp.is_file():
+                self._send_json(404, {"ok": False, "error": "Media file not found"})
+                return
+            size = fp.stat().st_size
+            ctype = mimetypes.guess_type(str(fp))[0] or ("video/mp4" if fp.suffix.lower() in (".mp4", ".mov", ".m4v") else "application/octet-stream")
+            rng = str(self.headers.get("Range") or "").strip()
+            start, end = 0, max(0, size - 1)
+            status = 200
+            if rng.lower().startswith("bytes=") and size > 0:
+                spec = rng.split("=", 1)[1].split(",", 1)[0].strip()
+                p_s, _, p_e = spec.partition("-")
+                try:
+                    if p_s and p_e:
+                        start, end = int(p_s), int(p_e)
+                    elif p_s:
+                        start, end = int(p_s), size - 1
+                    elif p_e:
+                        suf = int(p_e)
+                        start, end = max(0, size - suf), size - 1
+                    start = max(0, min(start, size - 1))
+                    end = max(start, min(end, size - 1))
+                    status = 206
+                except Exception:
+                    start, end, status = 0, max(0, size - 1), 200
+            clen = (end - start + 1) if size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(clen))
+            self.end_headers()
+            if not send_body or clen == 0:
+                return
+            with fp.open("rb") as f:
+                f.seek(start)
+                rem = clen
+                while rem > 0:
+                    chunk = f.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._send_json(200, {"ok": True})
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path.startswith("/api/media/vault/"):
+                fname = Path(urllib.parse.unquote(path[len("/api/media/vault/"):])).name
+                fp = Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault" / fname
+                self._send_media_file(fp, send_body=False)
+                return
+            if path == "/api/media/file":
+                raw_p = (qs.get("path") or [""])[0]
+                if raw_p:
+                    self._send_media_file(Path(os.path.expanduser(raw_p)), send_body=False)
+                    return
+            self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             try:
+                if path.startswith("/api/media/vault/"):
+                    fname = Path(urllib.parse.unquote(path[len("/api/media/vault/"):])).name
+                    fp = Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault" / fname
+                    self._send_media_file(fp, send_body=True)
+                    return
+                if path == "/api/media/file":
+                    raw_p = (qs.get("path") or [""])[0]
+                    if raw_p:
+                        self._send_media_file(Path(os.path.expanduser(raw_p)), send_body=True)
+                        return
+                    self._send_json(404, {"ok": False, "error": "Media file not found"})
+                    return
                 if path == "/api/health":
                     h_str = str(Path.home())
                     env_kind = "termux" if "com.termux" in h_str else ("antigem" if "ai.antigem" in h_str else "linux")
@@ -91,7 +167,7 @@ def create_server(
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.3.9",
+                        "bridge_version": "8.4.0",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -637,6 +713,7 @@ def create_server(
                             {"name": "jarvis_create_video", "description": "Generate crisp motion-graphics, documentary or AI video MP4 in ~/media_vault and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "scenes": {"type": "array", "items": {"type": "object"}}, "custom_html": {"type": "string"}, "duration_sec": {"type": "integer"}, "aspect": {"type": "integer"}, "count": {"type": "integer"}, "schedule_daily": {"type": "boolean"}}, "required": ["prompt"]}},
                             {"name": "jarvis_social_campaign", "description": "Run Instagram (instagrapi) & YouTube daily campaign/uploads.", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "topic": {"type": "string"}, "count": {"type": "integer"}, "platforms": {"type": "string"}}, "required": ["op"]}},
                             {"name": "jarvis_platform_action", "description": "Call GitHub, Vercel, or Monetag SSP Publisher API v5 using Vault credentials.", "inputSchema": {"type": "object", "properties": {"platform": {"type": "string"}, "endpoint": {"type": "string"}, "method": {"type": "string"}}, "required": ["platform", "endpoint"]}},
+                            {"name": "jarvis_remove_watermark", "description": "Detect and remove any watermark/logo (HeyGen, InVideo, Runway, Kling, Luma, etc.) from a video URL or local MP4.", "inputSchema": {"type": "object", "properties": {"video_path_or_url": {"type": "string"}, "company": {"type": "string"}, "regions": {"type": "string"}}, "required": ["video_path_or_url"]}},
                         ]
                         self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
                         return
@@ -650,6 +727,7 @@ def create_server(
                             "jarvis_create_video": "create_video",
                             "jarvis_social_campaign": "social_campaign",
                             "jarvis_platform_action": "platform_action",
+                            "jarvis_remove_watermark": "remove_video_watermark",
                         }.get(t_name, t_name)
                         if t_name == "jarvis_mcp_search":
                             t_args = {"server_id": "search", "method": "search", "tool_name": str(t_args.get("query") or "")}

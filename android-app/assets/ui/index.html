@@ -1396,14 +1396,21 @@ function copyCodeBlock(idx) {
 function previewHtmlBlock(idx) {
   previewHtmlCode(rawCodeBlocks.get(idx) || "");
 }
+function _isVideoTarget(target) {
+  const s = String(target || "").trim();
+  return /\.(?:mp4|webm|mov|m4v)(?:[?#].*)?$/i.test(s) || /^\/api\/media\/(?:vault|file)/i.test(s);
+}
 function _chatLinkHtml(label, target) {
   const safeLbl = esc(label || target || "Open");
   const urlStr = String(target || "").replace(/^file:\/\//i, "").trim();
+  if (_isVideoTarget(urlStr)) {
+    return `<span class="badge-ok" style="margin:2px;font-size:11px">&#9654; ${safeLbl} (Playing Above)</span>`;
+  }
   const isWeb = /^https?:\/\//i.test(target || "");
   if (isWeb) {
     return `<button class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;padding:3px 10px;min-height:28px;font-size:12px;color:#38BDF8;border-color:rgba(56,189,248,0.4);margin:2px 2px" onclick='callBridge("openMediaOrFile", ${JSON.stringify(target)})'>${ico("globe",12,"#38BDF8")} <span>${safeLbl}</span> <span>&#8599;</span></button>`;
   }
-  const isPkgOrMedia = /\.(apk|deb|mp4|mov|webm|zip|pdf|png|jpe?g|webp|gif)$/i.test(urlStr) || urlStr.startsWith("/sdcard/") || urlStr.startsWith("/data/");
+  const isPkgOrMedia = /\.(apk|deb|zip|pdf|png|jpe?g|webp|gif)$/i.test(urlStr) || urlStr.startsWith("/sdcard/") || urlStr.startsWith("/data/");
   if (isPkgOrMedia) {
     const isApk = /\.apk$/i.test(urlStr);
     const chipCol = isApk ? "#34D399" : "#818CF8";
@@ -1705,28 +1712,66 @@ function renderRichStepCard(s) {
   return "";
 }
 
+function removeChatVideoWatermarkUi(target, company) {
+  showToast("Removing video watermark...");
+  callBridge("removeVideoWatermarkAsync", String(target || ""), String(company || "auto"));
+}
+window.onWatermarkRemoved = function(rawRes) {
+  try {
+    const obj = typeof rawRes === "string" ? JSON.parse(rawRes) : rawRes;
+    if (!obj || !obj.ok || (!obj.video_path && !obj.video_uri)) return;
+    const feed = document.getElementById("chatFeed");
+    if (!feed) return;
+    const wrap = document.createElement("div");
+    wrap.className = "asst-wrap";
+    wrap.innerHTML = renderMediaCardHtml({
+      video_path: obj.video_path || "",
+      video_uri: obj.video_uri || "",
+      thumb_path: obj.thumb_path || "",
+      thumb_uri: obj.thumb_uri || "",
+      title: (obj.cleaned ? "Clean Video (Logo Removed ✨)" : "Video Ready") + (obj.company_hint && obj.company_hint !== "auto" ? " · " + obj.company_hint : ""),
+      cleaned_watermark: !!obj.cleaned,
+    });
+    feed.appendChild(wrap);
+    feed.scrollTop = feed.scrollHeight;
+  } catch (e) {}
+};
+function _extractFirstVideoFromAny(val) {
+  if (!val) return "";
+  const s = (typeof val === "string" ? val : JSON.stringify(val)).replace(/\\\//g, "/");
+  const m = s.match(/https?:\/\/[^\s"'\\<>]+\.(?:mp4|webm|mov|m4v)(?:\?[^\s"'\\<>]*)?/i);
+  if (m) return m[0];
+  const mLoc = s.match(/(\/(?:sdcard|storage|data|home|tmp)[^\s"'\\<>]+\.(?:mp4|webm|mov|m4v))/i);
+  return mLoc ? mLoc[1] : "";
+}
 function renderMediaCardHtml(mObj) {
   if (!mObj || typeof mObj !== "object") return "";
-  const vSrc = mObj.video_uri || (mObj.video_path ? (callBridge("getFileContentUri", mObj.video_path) || ("file://" + mObj.video_path)) : "");
-  const imgSrc = mObj.thumb_uri || mObj.image_uri || (mObj.thumb_path ? callBridge("getFileContentUri", mObj.thumb_path) : "");
   const rawPath = mObj.video_path || mObj.path || "";
+  const mappedLocal = rawPath ? (callBridge("getFileContentUri", rawPath) || ("file://" + rawPath)) : "";
+  const remoteVid = (mObj.video_uri && /^https?:\/\//i.test(mObj.video_uri)) ? mObj.video_uri : "";
+  const vSrc = mappedLocal || mObj.video_uri || remoteVid || "";
+  const imgSrc = (mObj.thumb_path ? callBridge("getFileContentUri", mObj.thumb_path) : "") || mObj.thumb_uri || mObj.image_uri || "";
   const openUri = vSrc || imgSrc || mObj.uri || rawPath;
-  const title = mObj.title || (rawPath ? rawPath.split("/").pop() : "Generated Media");
+  const title = mObj.title || (rawPath ? rawPath.split("/").pop() : "Generated Video");
   if (!openUri && !rawPath) return "";
+  const wmTarget = rawPath || remoteVid || openUri;
   let body = `<div class="media-artifact-card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <div style="display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px;min-width:0">${ico(vSrc ? "video" : "file", 16, "#38BDF8")}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(title)}</span></div>
-      ${mObj.duration_sec ? `<span class="badge-ok">${esc(mObj.duration_sec)}s HD</span>` : ""}
+      <div style="display:flex;gap:5px;align-items:center">
+        ${mObj.cleaned_watermark || mObj.cleaned ? `<span class="badge-ok" style="background:rgba(16,185,129,0.2);color:#34D399">Logo Removed &#10024;</span>` : ""}
+        ${mObj.duration_sec ? `<span class="badge-ok">${esc(mObj.duration_sec)}s HD</span>` : ""}
+      </div>
     </div>`;
   if (vSrc) {
-    body += `<video controls playsinline preload="metadata" ${imgSrc ? `poster="${esc(imgSrc)}"` : ""} src="${esc(vSrc)}"></video>`;
+    body += `<video controls playsinline preload="metadata" style="width:100%;max-height:380px;border-radius:12px;background:#020617;margin-top:8px" ${imgSrc ? `poster="${esc(imgSrc)}"` : ""} src="${esc(vSrc)}"></video>`;
   } else if (imgSrc) {
     body += `<img src="${esc(imgSrc)}" />`;
   }
   body += `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
     ${rawPath ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(rawPath)})">${ico("down",12)} Save</button>` : ""}
+    ${vSrc && !mObj.cleaned_watermark && !mObj.cleaned ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#A78BFA;border-color:rgba(167,139,250,0.4)" onclick="removeChatVideoWatermarkUi(${JSON.stringify(wmTarget)}, ${JSON.stringify(mObj.company || 'auto')})">&#10024; Remove Watermark</button>` : ""}
     ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('shareMediaOrFile',${JSON.stringify(rawPath || openUri)})">${ico("share",12)} Share</button>` : ""}
-    ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('openMediaOrFile',${JSON.stringify(rawPath || openUri)})">Open</button>` : ""}
     <button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#F472B6" onclick="switchView('social')">${ico("calendar",12,"#F472B6")} 100x Schedule</button>
   </div></div>`;
   return body;
@@ -1756,10 +1801,20 @@ function appendMessageDom(m) {
     let html = "";
     const mediaCards = [];
     steps.forEach(s => {
-      if ((s.tool === "create_video" || s.tool === "social_campaign") && s.output) {
+      if ((s.tool === "create_video" || s.tool === "social_campaign" || s.tool === "remove_video_watermark" || s.tool === "mcp_call") && s.output) {
         try {
           const po = typeof s.output === "string" ? JSON.parse(s.output) : s.output;
-          if (po && (po.video_uri || po.video_path)) mediaCards.push(po);
+          if (po && (po.video_uri || po.video_path)) {
+            if (!po.company && s.args && s.args.server_id) po.company = s.args.server_id;
+            mediaCards.push(po);
+          } else if (s.tool === "mcp_call" && po) {
+            const vFound = _extractFirstVideoFromAny(po);
+            if (vFound) {
+              mediaCards.push(vFound.startsWith("http")
+                ? { video_uri: vFound, company: (s.args && s.args.server_id) || "auto", title: ((s.args && s.args.server_id) || "MCP") + " Video" }
+                : { video_path: vFound, company: (s.args && s.args.server_id) || "auto", title: vFound.split("/").pop() });
+            }
+          }
           if (po && Array.isArray(po.rendered_samples)) po.rendered_samples.forEach(sm => mediaCards.push(sm));
         } catch(e) {}
       }
@@ -1769,6 +1824,19 @@ function appendMessageDom(m) {
       try { mediaCards.push(JSON.parse(jStr)); } catch(e) {}
       return "";
     }).trim();
+    const _txtUrls = (rawAsstTxt.match(/https?:\/\/[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)(?:\?[^\s"'<>)\]]*)?/gi) || []);
+    const _txtPaths = (rawAsstTxt.match(/\/(?:sdcard|storage|data|home|tmp)[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)/gi) || []);
+    _txtUrls.forEach(u => {
+      const cu = u.replace(/[.,;:!?)]+$/, "");
+      if (!mediaCards.some(x => x.video_uri === cu || x.original_video_url === cu)) {
+        mediaCards.push({ video_uri: cu, title: "Video Preview" });
+      }
+    });
+    _txtPaths.forEach(p => {
+      if (!mediaCards.some(x => x.video_path === p)) {
+        mediaCards.push({ video_path: p, title: p.split("/").pop() });
+      }
+    });
     ef.forEach(fp => {
       if (/\.(mp4|mov|webm|png|jpe?g|webp|gif)$/i.test(fp) && !mediaCards.some(x => x.video_path === fp || x.thumb_path === fp)) {
         const isImg = /\.(png|jpe?g|webp|gif)$/i.test(fp);
@@ -3042,6 +3110,10 @@ function openDetail(id, title) {
           return `<button class="${curVp===vp ? 'btn-ind' : 'btn-ghost'}" style="font-size:12px;padding:7px 10px"
             onclick="state.settings.video_provider='${vp}';callBridge('saveSetting','video_provider','${vp}');showToast('Video Engine: ${vlbl}');openDetail('jarvis_voice','Jarvis Voice')">${vlbl}</button>`;
         }).join("")}
+      </div>
+      <div class="s-row" style="padding:8px 0;margin-bottom:8px;border-bottom:1px solid var(--border)">
+        <div><div class="s-name">Auto-Remove Video Watermarks</div><div style="font-size:11.5px;color:var(--muted)">Automatically erase HeyGen / InVideo / Runway / AI company logos from videos before inline playback.</div></div>
+        <label class="switch"><input type="checkbox" ${state.settings.auto_remove_watermark !== "0" ? "checked" : ""} onchange="toggleSettingFlag('auto_remove_watermark',this.checked)"><span class="slider"></span></label>
       </div>
       <div style="font-weight:700;font-size:13px;margin:10px 0 6px">AI Video, GIF &amp; Stock Keys (Or Login via Video MCPs)</div>
       <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">Paste any API key directly in Chat or below — OR connect <b>HeyGen v1 / InVideo / Varg / GhostViral / Pictory / fal / Runway / Higgsfield</b> in MCP Servers using 1-tap Free-Tier OAuth (or use Zero-Auth Varg Skills &amp; Pollinations)!</div>

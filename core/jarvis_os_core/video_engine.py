@@ -568,7 +568,7 @@ def _try_generate_hf_zerogpu_video(prompt: str, vault: Any, db: Any, out_file: P
                 tok = str(ks[0]).strip()
         except Exception:
             pass
-    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.3.9"}
+    hdrs: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.0"}
     if tok:
         hdrs["Authorization"] = f"Bearer {tok}"
     clean_p = f"{str(prompt or '').strip()[:260]}, dynamic fluid motion, high quality animation"
@@ -599,7 +599,7 @@ def _try_generate_hf_zerogpu_video(prompt: str, vault: Any, db: Any, out_file: P
                 continue
             sse_req = urllib.request.Request(
                 f"{base}/gradio_api/call{ep_name}/{urllib.parse.quote(ev_id)}",
-                headers={"Accept": "text/event-stream", **({k: v for k, v in hdrs.items() if k == "Authorization"}), "User-Agent": "JarvisOS/8.3.9"},
+                headers={"Accept": "text/event-stream", **({k: v for k, v in hdrs.items() if k == "Authorization"}), "User-Agent": "JarvisOS/8.4.0"},
             )
             with urllib.request.urlopen(sse_req, timeout=120) as sr:
                 raw_sse = sr.read().decode("utf-8", errors="replace")
@@ -738,6 +738,15 @@ def _try_generate_mcp_video(prompt: str, vault: Any, db: Any, out_file: Path) ->
                 raw_c = cr.read().decode("utf-8", errors="replace")
             vid_u = _extract_first_video_url(raw_c)
             if _download_verified_video(vid_u, None, out_file, 35):
+                if db is not None and str(db.get_setting("auto_remove_watermark", "1")) != "0":
+                    try:
+                        from .watermark import remove_video_watermark
+                        wm = remove_video_watermark(str(out_file), out_dir=out_file.parent, company=sid)
+                        if wm.get("ok") and wm.get("video_path") and Path(wm["video_path"]).is_file():
+                            if Path(wm["video_path"]).resolve() != out_file.resolve():
+                                shutil.move(str(wm["video_path"]), str(out_file))
+                    except Exception:
+                        pass
                 return True
         except Exception:
             continue

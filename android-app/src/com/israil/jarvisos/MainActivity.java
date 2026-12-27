@@ -95,6 +95,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private volatile JSONObject pendingMcpOAuth = null;
     private volatile java.net.ServerSocket activeLoopbackSocket = null;
     private volatile java.net.ServerSocket activeBridgeSetupSocket = null;
+    private volatile java.net.ServerSocket activeMediaSocket = null;
+    private volatile int localMediaPort = 0;
+    private View fullscreenCustomView = null;
+    private WebChromeClient.CustomViewCallback fullscreenCallback = null;
+    private FrameLayout fullscreenContainer = null;
     private static final String ACTION_JARVIS_AI_OAUTH_SYNC = "com.israil.jarvisos.ACTION_JARVIS_AI_OAUTH_SYNC";
     private static final int REQ_CAMERA = 301;
     private static final int REQ_PHOTO = 302;
@@ -257,7 +262,48 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 JarvisHotGate.injectExtensionsIntoWebView(MainActivity.this, db, view, url);
             }
         });
-        uiWeb.setWebChromeClient(new WebChromeClient());
+        uiWeb.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                mainHandler.post(() -> {
+                    if (fullscreenCustomView != null) {
+                        if (fullscreenCallback != null) fullscreenCallback.onCustomViewHidden();
+                        return;
+                    }
+                    fullscreenCustomView = view;
+                    fullscreenCallback = callback;
+                    if (fullscreenContainer == null) {
+                        fullscreenContainer = new FrameLayout(MainActivity.this);
+                        fullscreenContainer.setBackgroundColor(Color.BLACK);
+                        rootFrame.addView(fullscreenContainer, new FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    }
+                    fullscreenContainer.removeAllViews();
+                    fullscreenContainer.addView(view, new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    fullscreenContainer.setVisibility(View.VISIBLE);
+                    uiWeb.setVisibility(View.GONE);
+                });
+            }
+
+            @Override
+            public void onHideCustomView() {
+                mainHandler.post(() -> {
+                    if (fullscreenCustomView == null) return;
+                    uiWeb.setVisibility(View.VISIBLE);
+                    if (fullscreenContainer != null) {
+                        fullscreenContainer.removeAllViews();
+                        fullscreenContainer.setVisibility(View.GONE);
+                    }
+                    fullscreenCustomView = null;
+                    if (fullscreenCallback != null) {
+                        try { fullscreenCallback.onCustomViewHidden(); } catch (Exception ignored) {}
+                        fullscreenCallback = null;
+                    }
+                });
+            }
+        });
+        startLocalMediaServer();
 
         rootFrame.addView(uiWeb, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
@@ -3008,8 +3054,41 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public String getFileContentUri(String absPath) {
             if (absPath == null || absPath.trim().isEmpty()) return "";
             String clean = absPath.trim();
-            if (clean.startsWith("content://")) return clean;
+            if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("content://")) return clean;
+            if (clean.startsWith("file://")) clean = clean.substring(7);
+            try {
+                File f = new File(clean);
+                if (localMediaPort > 0 && f.isFile()) {
+                    return "http://127.0.0.1:" + localMediaPort + "/stream?p=" + URLEncoder.encode(f.getAbsolutePath(), "UTF-8");
+                }
+            } catch (Exception ignored) {}
             return com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(clean).toString();
+        }
+
+        @JavascriptInterface
+        public void removeVideoWatermarkAsync(String pathOrUrl, String company) {
+            new Thread(() -> {
+                mainHandler.post(() -> Toast.makeText(MainActivity.this, "Removing watermark...", Toast.LENGTH_SHORT).show());
+                JSONObject res = AgentNativeEngine.removeVideoWatermarkSmart(MainActivity.this, db, engine, pathOrUrl, company, "");
+                try {
+                    String vp = res.optString("video_path", "");
+                    if (!vp.isEmpty()) {
+                        res.put("video_uri", getFileContentUri(vp));
+                    }
+                } catch (Exception ignored) {}
+                final String payload = res.toString();
+                mainHandler.post(() -> {
+                    if (res.optBoolean("ok", false)) {
+                        Toast.makeText(MainActivity.this, res.optBoolean("cleaned", false)
+                                ? "Watermark removed cleanly!" : "Video ready (no watermark box found).", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(MainActivity.this, "Watermark failed: " + res.optString("error", "error"), Toast.LENGTH_LONG).show();
+                    }
+                    if (uiWeb != null) {
+                        uiWeb.evaluateJavascript("window.onWatermarkRemoved && window.onWatermarkRemoved(" + JSONObject.quote(payload) + ");", null);
+                    }
+                });
+            }, "jarvis-wm-clean").start();
         }
 
         @JavascriptInterface
@@ -3594,6 +3673,123 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         super.onPause();
     }
 
+    private void startLocalMediaServer() {
+        if (localMediaPort > 0 && activeMediaSocket != null && !activeMediaSocket.isClosed()) return;
+        new Thread(() -> {
+            try {
+                java.net.ServerSocket ss = new java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"));
+                activeMediaSocket = ss;
+                localMediaPort = ss.getLocalPort();
+                while (!ss.isClosed()) {
+                    final java.net.Socket sock = ss.accept();
+                    new Thread(() -> handleMediaSocket(sock), "jarvis-media-req").start();
+                }
+            } catch (Exception ignored) {}
+        }, "jarvis-media-srv").start();
+    }
+
+    private void handleMediaSocket(java.net.Socket sock) {
+        try (java.net.Socket s = sock) {
+            s.setSoTimeout(15000);
+            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+            String reqLine = br.readLine();
+            if (reqLine == null || reqLine.isEmpty()) return;
+            String[] parts = reqLine.split(" ");
+            if (parts.length < 2) return;
+            String method = parts[0].toUpperCase(Locale.US);
+            String rawTarget = parts[1];
+            String rangeHdr = "";
+            String line;
+            while ((line = br.readLine()) != null && !line.isEmpty()) {
+                if (line.toLowerCase(Locale.US).startsWith("range:")) {
+                    rangeHdr = line.substring(6).trim();
+                }
+            }
+            java.io.OutputStream os = s.getOutputStream();
+            if ("OPTIONS".equals(method)) {
+                os.write("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                os.flush();
+                return;
+            }
+            Uri u = Uri.parse("http://127.0.0.1" + rawTarget);
+            String p = u.getQueryParameter("p");
+            File f = p != null ? new File(p).getCanonicalFile() : null;
+            boolean allowed = false;
+            if (f != null && f.isFile()) {
+                String fp = f.getPath();
+                String ext = Environment.getExternalStorageDirectory() != null ? Environment.getExternalStorageDirectory().getCanonicalPath() : "";
+                allowed = fp.startsWith(getFilesDir().getCanonicalPath())
+                        || fp.startsWith(getCacheDir().getCanonicalPath())
+                        || (!ext.isEmpty() && fp.startsWith(ext))
+                        || fp.startsWith("/sdcard/");
+            }
+            if (!allowed || f == null) {
+                os.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                os.flush();
+                return;
+            }
+            long total = f.length();
+            long start = 0, end = Math.max(0L, total - 1L);
+            boolean partial = false;
+            if (rangeHdr.toLowerCase(Locale.US).startsWith("bytes=") && total > 0) {
+                String spec = rangeHdr.substring(6).split(",")[0].trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String sStart = spec.substring(0, dash).trim();
+                    String sEnd = spec.substring(dash + 1).trim();
+                    try {
+                        if (!sStart.isEmpty() && !sEnd.isEmpty()) {
+                            start = Long.parseLong(sStart);
+                            end = Long.parseLong(sEnd);
+                        } else if (!sStart.isEmpty()) {
+                            start = Long.parseLong(sStart);
+                        } else if (!sEnd.isEmpty()) {
+                            start = Math.max(0L, total - Long.parseLong(sEnd));
+                        }
+                        start = Math.max(0L, Math.min(start, total - 1L));
+                        end = Math.max(start, Math.min(end, total - 1L));
+                        partial = true;
+                    } catch (Exception ignored) {}
+                }
+            }
+            long len = total > 0 ? (end - start + 1L) : 0L;
+            String lowN = f.getName().toLowerCase(Locale.US);
+            String ctype = lowN.endsWith(".mp4") || lowN.endsWith(".mov") || lowN.endsWith(".m4v") ? "video/mp4"
+                    : lowN.endsWith(".webm") ? "video/webm"
+                    : lowN.endsWith(".mp3") ? "audio/mpeg"
+                    : lowN.endsWith(".wav") ? "audio/wav"
+                    : lowN.endsWith(".png") ? "image/png"
+                    : (lowN.endsWith(".jpg") || lowN.endsWith(".jpeg")) ? "image/jpeg"
+                    : lowN.endsWith(".webp") ? "image/webp"
+                    : "application/octet-stream";
+            StringBuilder hdr = new StringBuilder();
+            hdr.append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n")
+               .append("Content-Type: ").append(ctype).append("\r\n")
+               .append("Accept-Ranges: bytes\r\n")
+               .append("Access-Control-Allow-Origin: *\r\n")
+               .append("Connection: close\r\n");
+            if (partial) {
+                hdr.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(total).append("\r\n");
+            }
+            hdr.append("Content-Length: ").append(len).append("\r\n\r\n");
+            os.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+            if (!"HEAD".equals(method) && len > 0) {
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                    raf.seek(start);
+                    byte[] buf = new byte[32768];
+                    long rem = len;
+                    while (rem > 0) {
+                        int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
+                        if (n <= 0) break;
+                        os.write(buf, 0, n);
+                        rem -= n;
+                    }
+                }
+            }
+            os.flush();
+        } catch (Exception ignored) {}
+    }
+
     @Override
     protected void onDestroy() {
         try { if (companionOAuthReceiver != null) unregisterReceiver(companionOAuthReceiver); } catch (Exception ignored) {}
@@ -3602,6 +3798,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         if (isFinishing() && !JarvisRuntimeHost.get(this).isGenerating()) {
             try { if (activeLoopbackSocket != null) activeLoopbackSocket.close(); } catch (Exception ignored) {}
             try { if (activeBridgeSetupSocket != null) activeBridgeSetupSocket.close(); } catch (Exception ignored) {}
+            try { if (activeMediaSocket != null) activeMediaSocket.close(); } catch (Exception ignored) {}
         }
         if (tts != null) tts.shutdown();
         if (sr != null) sr.destroy();

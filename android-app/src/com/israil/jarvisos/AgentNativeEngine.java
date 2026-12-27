@@ -12,6 +12,10 @@ import android.os.Environment;
 import android.text.Html;
 import android.util.Base64;
 
+import com.israil.jarvisos.media.HttpJson;
+import com.israil.jarvisos.media.VideoRenderer2D;
+import com.israil.jarvisos.media.WatermarkRemoverEngine;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -84,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.3.9";
+    public static final String BRIDGE_VERSION = "8.4.0";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -1014,7 +1018,7 @@ public class AgentNativeEngine {
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
                 "(4) Autonomous Zero-Toggle Capabilities & CLI: NEVER ask the user to manually enable any Skill, Plugin, Agent, or MCP server in Settings! Jarvis auto-activates relevant Skills/Plugins/MCPs each turn, and calling `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(...)` automatically enables any disabled Skill/Plugin/MCP on demand! Use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 11,038+ MCPs (including `monetag` / `platform_action(platform='monetag', ...)`). " +
-                "(5) Chat Deliverables & Links: whenever generating a video (`create_video`), app/APK/file, or web URL, include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)`. Report ONLY directly observed paths, symbols, and outputs.\n" +
+                "(5) Chat Deliverables, Inline Video & Watermark Clean: whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
                 "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
@@ -1226,6 +1230,7 @@ public class AgentNativeEngine {
                 "{\"name\":\"use_skill_plugin\",\"description\":\"Search, auto-match, load & automatically activate SKILL.md/plugin.json/agent playbooks across 13,990+ Skills, Official Plugins, Agents, OpenMontage & Monetag SDK without manual toggles\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"description\":\"auto_match | search | load | activate | deactivate | stats\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"description\":\"all | skill | plugin | agent\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"create_video\",\"description\":\"Render crisp HTML5/SVG motion-graphics OR free NASA/Wikimedia/Archive documentary HD MP4 videos in chat or batch-schedule 1..100 videos daily. Use video_engine='documentary_free' for documentary/history/space/science footage, or 'html_motion' for modern SVG UI HUD/chart/vector motion; pass 'scenes' with varied recipe types (kinetic_hook_split, phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, documentary_cut, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group). Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
                 "{\"name\":\"social_campaign\",\"description\":\"Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily campaigns: op in setup_insta_repo, save_ig_auth, batch_schedule, list_queue, post_now, run_due_today\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"remove_video_watermark\",\"description\":\"Detect and cleanly remove static company watermarks/logos (HeyGen, InVideo, Runway, Kling, Luma, Sora, CapCut, TikTok, or auto-detected corner/edge badges) from any video path or URL, returning a clean inline-playable MP4.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"video_path_or_url\":{\"type\":\"string\"},\"company\":{\"type\":\"string\",\"description\":\"Optional company hint e.g. heygen, invideo, runway, kling, auto\"},\"regions\":{\"type\":\"string\",\"description\":\"Optional custom x,y,w,h box or corner name (bottom-left, bottom-right, top-left, top-right)\"}},\"required\":[\"video_path_or_url\"]}}," +
                 "{\"name\":\"hot_gate\",\"description\":\"Open No-Rebuild Self-Extensibility Gate: inspect/edit live UI extensions (.js/overrides.css), seed_ui, reset_ui (safe factory), register_tool (create dynamic HTTP or Shell tools at runtime!), remove_tool, list_tools, create_mini_app / run_mini_app, edit_system_rules\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"spawn_subagent\",\"description\":\"Launch an autonomous scoped sub-agent on a focused task (research, coding check, or parallel subtasks) and return its verified summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
                 "]";
@@ -2289,6 +2294,16 @@ public class AgentNativeEngine {
                 String toolName = args.optString("tool_name", "");
                 JSONObject mArgs = args.optJSONObject("arguments");
                 return callMcpServer(sid, method, toolName, mArgs == null ? new JSONObject() : mArgs).toString();
+            }
+            if ("remove_video_watermark".equals(name)) {
+                return removeVideoWatermarkSmart(
+                        ctx,
+                        db,
+                        this,
+                        args.optString("video_path_or_url", args.optString("path", args.optString("url", ""))),
+                        args.optString("company", "auto"),
+                        args.optString("regions", "")
+                ).toString();
             }
             if ("memory_and_notes".equals(name)) {
                 String op = args.optString("op");
@@ -3619,7 +3634,13 @@ public class AgentNativeEngine {
                             .put("tool_name", toolName)
                             .put("arguments", arguments));
                     HttpResp hr = httpCall(bridgeUrl + "/api/tools/run", "POST", body.toString(), null, 30000);
-                    return new JSONObject(hr.body);
+                    JSONObject sr = hr != null && hr.body != null && hr.body.trim().startsWith("{")
+                            ? new JSONObject(hr.body.trim())
+                            : new JSONObject().put("ok", false).put("error", "Empty bridge response");
+                    if (sr.optBoolean("ok", false) && "tools/call".equals(method)) {
+                        maybeAutoCleanMcpVideo(sid, toolName, sr);
+                    }
+                    return sr;
                 }
                 return new JSONObject().put("ok", false).put("error", "Start Termux Bridge to run CLI/stdio MCP: " + srv.optString("command_or_url"));
             }
@@ -3629,7 +3650,7 @@ public class AgentNativeEngine {
             JSONObject rpc = new JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", method).put("params", params);
             Map<String, String> hdrs = new HashMap<>();
             hdrs.put("Accept", "application/json, text/event-stream");
-            hdrs.put("User-Agent", isStrict ? "GeminiCLI/1.0" : "JarvisOS/8.3.8");
+            hdrs.put("User-Agent", isStrict ? "GeminiCLI/1.0" : ("JarvisOS/" + BRIDGE_VERSION));
             if (!tok.isEmpty()) hdrs.put("Authorization", "Bearer " + tok);
             HttpResp hr = httpCall(ep, "POST", rpc.toString(), hdrs, 25000);
             String lowBody = hr.body != null ? hr.body.toLowerCase(Locale.US) : "";
@@ -3670,7 +3691,88 @@ public class AgentNativeEngine {
                 }
             }
             parsed.put("ok", finalOk).put("status", hr.code).put("tools_count", tCnt).put("signed_in", !tok.isEmpty());
+            if (finalOk && "tools/call".equals(method)) {
+                maybeAutoCleanMcpVideo(sid, toolName, parsed);
+            }
             return parsed;
+        } catch (Exception e) {
+            try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return new JSONObject(); }
+        }
+    }
+
+    private void maybeAutoCleanMcpVideo(String serverId, String toolName, JSONObject parsed) {
+        try {
+            if (parsed == null || (parsed.has("error") && !parsed.isNull("error"))) return;
+            if (!"1".equals(db.getSetting("auto_remove_watermark", "1"))) return;
+            String raw = parsed.toString().replace("\\/", "/");
+            String candidate = parsed.optString("video_path", "");
+            if (candidate.isEmpty()) candidate = parsed.optString("video_url", "");
+            if (candidate.isEmpty()) {
+                Matcher m = Pattern.compile("(?:https?://[^\\s\"'<>\\\\]+\\.(?:mp4|mov|webm|m4v)(?:\\?[^\\s\"'<>\\\\]*)?|/(?:data|storage|sdcard|home|tmp)/[^\\s\"'<>\\\\]+\\.(?:mp4|mov|webm|m4v))", Pattern.CASE_INSENSITIVE).matcher(raw);
+                if (m.find()) candidate = m.group(0);
+            }
+            if (candidate == null || candidate.trim().isEmpty()) return;
+            String hint = WatermarkRemoverEngine.detectCompanyHint((serverId == null ? "" : serverId) + " " + (toolName == null ? "" : toolName) + " " + candidate);
+            JSONObject cleaned = removeVideoWatermarkSmart(ctx, db, this, candidate, hint, "");
+            if (cleaned != null && cleaned.optBoolean("ok", false) && !cleaned.optString("video_path", "").isEmpty()) {
+                parsed.put("video_path", cleaned.optString("video_path", ""));
+                if (!cleaned.optString("video_uri", "").isEmpty()) parsed.put("video_uri", cleaned.optString("video_uri", ""));
+                if (!cleaned.optString("thumb_path", "").isEmpty()) parsed.put("thumb_path", cleaned.optString("thumb_path", ""));
+                if (!cleaned.optString("thumb_uri", "").isEmpty()) parsed.put("thumb_uri", cleaned.optString("thumb_uri", ""));
+                parsed.put("cleaned_watermark", cleaned.optBoolean("cleaned", false));
+                parsed.put("watermark_company", cleaned.optString("company", hint));
+                if (cleaned.has("regions")) parsed.put("watermark_regions", cleaned.opt("regions"));
+                parsed.put("inline_video", true);
+            } else {
+                parsed.put("video_url", candidate);
+                parsed.put("inline_video", true);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static JSONObject removeVideoWatermarkSmart(Context ctx, JarvisDbHelper db, AgentNativeEngine eng, String pathOrUrl, String companyHint, String regions) {
+        try {
+            if (pathOrUrl == null || pathOrUrl.trim().isEmpty()) {
+                return new JSONObject().put("ok", false).put("error", "Missing video_path_or_url");
+            }
+            String cleanHint = (companyHint == null || companyHint.trim().isEmpty())
+                    ? WatermarkRemoverEngine.detectCompanyHint(pathOrUrl) : companyHint.trim();
+            if (eng != null) {
+                String bUrl = eng.getActiveBridgeBaseUrlForWork();
+                if (bUrl != null && !bUrl.isEmpty()) {
+                    try {
+                        JSONObject body = new JSONObject().put("tool", "remove_video_watermark")
+                                .put("args", new JSONObject()
+                                        .put("video_path_or_url", pathOrUrl.trim())
+                                        .put("company", cleanHint)
+                                        .put("regions", regions == null ? "" : regions));
+                        HttpResp hr = eng.httpCall(bUrl + "/api/tools/run", "POST", body.toString(), null, 60000);
+                        if (hr != null && hr.code >= 200 && hr.code < 300 && hr.body != null && hr.body.trim().startsWith("{")) {
+                            JSONObject br = new JSONObject(hr.body.trim());
+                            if (br.optBoolean("ok", false) && !br.optString("video_path", "").isEmpty()) {
+                                String bvp = br.optString("video_path", "");
+                                File bvf = new File(bvp);
+                                if (!bvf.isFile() || !bvf.canRead()) {
+                                    File vault = VideoRenderer2D.getVaultDir(ctx);
+                                    File localOut = new File(vault, bvf.getName().endsWith(".mp4") ? bvf.getName() : ("clean_" + System.currentTimeMillis() + ".mp4"));
+                                    String dlU = bUrl + "/api/media/file?path=" + URLEncoder.encode(bvp, "UTF-8");
+                                    if (HttpJson.downloadToFile(dlU, null, localOut, 65000) && localOut.length() > 2048) {
+                                        br.put("video_path", localOut.getAbsolutePath());
+                                    }
+                                }
+                                String finalVp = br.optString("video_path", "");
+                                File fOut = new File(finalVp);
+                                if (!finalVp.isEmpty() && fOut.isFile() && fOut.canRead()) {
+                                    br.put("video_uri", com.israil.jarvisos.media.JarvisMediaProvider.uriForWorkspaceFile(fOut.getAbsolutePath()).toString());
+                                    return br;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            return WatermarkRemoverEngine.removeWatermarkOnDevice(ctx, pathOrUrl, cleanHint, regions);
         } catch (Exception e) {
             try { return new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return new JSONObject(); }

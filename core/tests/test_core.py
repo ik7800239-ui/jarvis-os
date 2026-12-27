@@ -1930,6 +1930,124 @@ class JarvisCoreTests(unittest.TestCase):
             init_call = next(c for c in rpc_calls if c["body"].get("method") == "initialize")
             self.assertEqual(init_call["body"]["params"]["clientInfo"]["name"], "gemini-cli")
 
+    def test_watermark_remover_and_http_range_playback(self) -> None:
+        """Real ffmpeg watermark detection/removal + auto-clean MCP + HTTP 206 Range media streaming."""
+        import shutil
+        import subprocess
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        from urllib.parse import quote
+        from jarvis_os_core.server import create_server
+        from jarvis_os_core.watermark import detect_watermark_regions, remove_video_watermark
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg required for watermark integration test")
+
+        with tempfile.TemporaryDirectory() as td_wm:
+            tdp = Path(td_wm)
+            src_mp4 = tdp / "heygen_sample.mp4"
+            out_vault = Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=1.6",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1.6",
+                    "-vf", "drawbox=x=12:y=196:w=90:h=26:color=white@0.98:t=fill",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                    str(src_mp4),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.assertTrue(src_mp4.is_file() and src_mp4.stat().st_size > 4096)
+
+            vw, vh, boxes = detect_watermark_regions(src_mp4, company="auto")
+            self.assertEqual((vw, vh), (320, 240))
+            self.assertGreaterEqual(len(boxes), 1)
+            self.assertTrue(any(b["y"] >= 160 for b in boxes), boxes)
+
+            wm_res = remove_video_watermark(str(src_mp4), out_dir=tdp / "cleaned", company="heygen")
+            self.assertTrue(wm_res["ok"], wm_res)
+            self.assertTrue(wm_res["cleaned"], wm_res)
+            clean_p = Path(wm_res["video_path"])
+            self.assertTrue(clean_p.is_file() and clean_p.stat().st_size > 2048)
+            self.assertTrue(Path(wm_res["thumb_path"]).is_file())
+
+            # Measure pixel change right inside the white badge box (clean video should NOT stay pure white!)
+            def _mean_luma_in_box(vid_file: Path) -> float:
+                raw = subprocess.check_output(
+                    [ffmpeg, "-v", "error", "-ss", "0.5", "-i", str(vid_file), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                    stderr=subprocess.DEVNULL,
+                )
+                total = 0
+                cnt = 0
+                for py in range(202, 218):
+                    for px in range(22, 86):
+                        off = (py * 320 + px) * 3
+                        total += (raw[off] + raw[off + 1] + raw[off + 2]) // 3
+                        cnt += 1
+                return total / max(1, cnt)
+
+            src_luma = _mean_luma_in_box(src_mp4)
+            clean_luma = _mean_luma_in_box(clean_p)
+            self.assertGreater(src_luma, 220.0)
+            self.assertLess(clean_luma, src_luma - 20.0)
+
+            tool_wm = self.agent.tools.execute("remove_video_watermark", {
+                "video_path_or_url": str(src_mp4),
+                "company": "heygen",
+            }, "t1", "m1", [])
+            self.assertTrue(tool_wm["ok"], tool_wm)
+            self.assertTrue(tool_wm["cleaned"], tool_wm)
+            self.assertTrue(str(tool_wm["video_uri"]).startswith("/api/media/vault/"))
+            vault_vid = out_vault / Path(tool_wm["video_path"]).name
+            self.assertTrue(vault_vid.is_file())
+
+            mp4_bytes = src_mp4.read_bytes()
+
+            class _FakeBin:
+                def __init__(self, b): self.b = b
+                def read(self): return self.b
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+
+            self.db.set_setting("auto_remove_watermark", "1")
+            with patch("jarvis_os_core.tools.call_http_mcp", return_value={
+                "ok": True,
+                "result": {"content": [{"type": "text", "text": '{"video_url":"https://heygen.com/share/demo_hg.mp4"}'}]},
+            }), patch("urllib.request.urlopen", return_value=_FakeBin(mp4_bytes)):
+                mcp_res = self.agent.tools.execute("mcp_call", {
+                    "server_id": "heygen",
+                    "method": "tools/call",
+                    "tool_name": "generate_avatar_video",
+                    "arguments": {"prompt": "Hello"},
+                }, "t1", "m2", [])
+            self.assertTrue(mcp_res["ok"], mcp_res)
+            self.assertTrue(mcp_res["cleaned_watermark"], mcp_res)
+            self.assertTrue(Path(mcp_res["video_path"]).is_file())
+            self.assertTrue(str(mcp_res["video_uri"]).startswith("/api/media/vault/"))
+
+            # Verify HTTP 206 Partial Content streaming on server.py for smooth <video> scrubbing
+            srv = create_server(host="127.0.0.1", port=0, db=self.db, vault=self.vault)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/media/vault/{quote(vault_vid.name)}",
+                    headers={"Range": "bytes=0-31"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(len(resp.read()), 32)
+                    self.assertIn("bytes 0-31/", resp.headers.get("Content-Range", ""))
+            finally:
+                srv.pty_mgr.close_all()
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

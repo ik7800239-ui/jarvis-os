@@ -601,6 +601,19 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "remove_video_watermark",
+        "description": "Detect and remove any company logo/watermark (HeyGen, InVideo, Runway, Kling, Luma, Sora, CapCut, TikTok, or any static corner/edge watermark) from a local MP4 or remote video URL using pixel perimeter interpolation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "video_path_or_url": {"type": "string"},
+                "company": {"type": "string", "description": "Optional hint: auto, heygen, invideo, runway, kling, luma, sora, capcut, tiktok"},
+                "regions": {"type": "string", "description": "Optional custom box 'x,y,w,h;...' or corner preset 'bottom-left', 'bottom-right', 'top-left', 'top-right'"},
+            },
+            "required": ["video_path_or_url"],
+        },
+    },
+    {
         "name": "hot_gate",
         "description": "Open No-Rebuild Self-Extensibility Gate: register/remove/list runtime HTTP or Shell custom tools, create/list mini-apps, or edit live system prompt rules without rebuilding.",
         "parameters": {
@@ -630,7 +643,8 @@ _HOT_RESERVED = {
     "read_file", "write_file", "edit_file", "multi_edit", "find_files", "code_symbols",
     "git_tool", "project_check", "list_files", "grep_search", "run_command", "manage_task",
     "search_web", "fetch_url", "browser_action", "platform_action", "memory_and_notes",
-    "mcp_call", "install_git_tool", "use_skill_plugin", "create_video", "social_campaign", "hot_gate",
+    "mcp_call", "install_git_tool", "use_skill_plugin", "create_video", "social_campaign",
+    "remove_video_watermark", "hot_gate",
 }
 
 
@@ -1624,6 +1638,22 @@ class ToolExecutor:
                     params = {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
                 elif args.get("arguments"):
                     params = args["arguments"]
+                if name == "remove_video_watermark":
+                    from .watermark import remove_video_watermark
+                    res_wm = remove_video_watermark(
+                        str(args.get("video_path_or_url") or args.get("video_path") or args.get("url") or ""),
+                        out_dir=Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault",
+                        company=str(args.get("company") or "auto"),
+                        regions=str(args.get("regions") or ""),
+                    )
+                    if res_wm.get("ok") and res_wm.get("video_path"):
+                        vp = str(res_wm["video_path"])
+                        edited_files.append(vp)
+                        res_wm["video_uri"] = f"/api/media/vault/{Path(vp).name}"
+                        if res_wm.get("thumb_path"):
+                            res_wm["thumb_uri"] = f"/api/media/vault/{Path(str(res_wm['thumb_path'])).name}"
+                    return res_wm
+
                 tok = (
                     self.vault.get_platform_secret(f"mcp:{sid}").get("token")
                     or self.vault.get_oauth_token(sid)
@@ -1636,7 +1666,57 @@ class ToolExecutor:
                     res_mcp = call_http_mcp(srv["command_or_url"], method=method, params=params, bearer_token=tok)
                 if isinstance(res_mcp, dict) and was_disabled:
                     res_mcp["auto_enabled"] = True
+                # Automatically download & remove watermarks from returned MCP videos so chat plays clean inline video
+                if isinstance(res_mcp, dict) and method == "tools/call":
+                    try:
+                        from .video_engine import _extract_first_video_url
+                        from .watermark import remove_video_watermark
+                        vid_cand = _extract_first_video_url(res_mcp)
+                        if not vid_cand:
+                            raw_m = json.dumps(res_mcp, ensure_ascii=False)
+                            m_loc = re.search(r"(/[^\s\"'\\]+\.(?:mp4|mov|webm))", raw_m, re.I)
+                            if m_loc and Path(m_loc.group(1)).is_file():
+                                vid_cand = m_loc.group(1)
+                        if vid_cand:
+                            auto_wm = self.db.get_setting("auto_remove_watermark", "1") != "0"
+                            is_already_clean = "_clean" in Path(urllib.parse.urlparse(vid_cand).path).stem
+                            vault_out = Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault"
+                            if auto_wm and not is_already_clean:
+                                wm_res = remove_video_watermark(vid_cand, out_dir=vault_out, company=sid)
+                                if wm_res.get("ok") and wm_res.get("video_path"):
+                                    c_vp = str(wm_res["video_path"])
+                                    edited_files.append(c_vp)
+                                    res_mcp["video_path"] = c_vp
+                                    res_mcp["video_uri"] = f"/api/media/vault/{Path(c_vp).name}"
+                                    res_mcp["cleaned_watermark"] = bool(wm_res.get("cleaned"))
+                                    res_mcp["watermark_regions"] = wm_res.get("regions") or []
+                                    res_mcp["original_video_url"] = vid_cand
+                                elif vid_cand.startswith("http"):
+                                    res_mcp["video_uri"] = vid_cand
+                            elif vid_cand.startswith("http"):
+                                res_mcp["video_uri"] = vid_cand
+                            elif Path(vid_cand).is_file():
+                                res_mcp["video_path"] = vid_cand
+                                edited_files.append(vid_cand)
+                    except Exception:
+                        pass
                 return res_mcp
+
+            if name == "remove_video_watermark":
+                from .watermark import remove_video_watermark
+                res_wm = remove_video_watermark(
+                    str(args.get("video_path_or_url") or args.get("video_path") or args.get("url") or ""),
+                    out_dir=Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault",
+                    company=str(args.get("company") or "auto"),
+                    regions=str(args.get("regions") or ""),
+                )
+                if res_wm.get("ok") and res_wm.get("video_path"):
+                    vp = str(res_wm["video_path"])
+                    edited_files.append(vp)
+                    res_wm["video_uri"] = f"/api/media/vault/{Path(vp).name}"
+                    if res_wm.get("thumb_path"):
+                        res_wm["thumb_uri"] = f"/api/media/vault/{Path(str(res_wm['thumb_path'])).name}"
+                return res_wm
 
             if name == "hot_gate":
                 return self._handle_hot_gate(args)
