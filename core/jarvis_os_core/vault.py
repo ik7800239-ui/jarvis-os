@@ -64,15 +64,45 @@ class SecretVault:
             pass
 
     # --- Provider Multi-Key Pool ---
+    @staticmethod
+    def parse_api_keys(raw_input: str) -> list[str]:
+        """Parse comma-, semicolon-, whitespace-, or numbered-list API keys cleanly without dropping backups."""
+        import re as _re
+        text = str(raw_input or "").strip()
+        if not text:
+            return []
+        cleaned_lines: list[str] = []
+        for line in text.replace("\r", "\n").splitlines():
+            s = _re.sub(r"^\s*(?:\d+[.)\]\-:]|[-*•])\s+", "", line).strip()
+            if s:
+                cleaned_lines.append(s)
+        joined = ",".join(cleaned_lines)
+        out: list[str] = []
+        for chunk in _re.split(r"[,;\s]+", joined):
+            k = chunk.strip().strip("\"'")
+            if len(k) >= 4 and k not in out:
+                out.append(k)
+        return out
+
     def add_provider_key(self, provider_id: str, api_key: str) -> list[str]:
-        clean = api_key.strip()
-        if not clean:
-            return self.get_provider_keys(provider_id)
+        parsed = self.parse_api_keys(api_key)
+        if not parsed:
+            return [mask_secret(k) for k in self.get_provider_keys(provider_id)]
         data = self._load_data()
         keys: list[str] = data.setdefault("providers", {}).setdefault(provider_id, [])
-        if clean not in keys:
-            keys.append(clean)
+        for clean in parsed:
+            if clean not in keys:
+                keys.append(clean)
         self._save_data(data)
+        return [mask_secret(k) for k in keys]
+
+    def remove_provider_key(self, provider_id: str, key_index: int) -> list[str]:
+        data = self._load_data()
+        keys: list[str] = list(data.get("providers", {}).get(provider_id, []))
+        if 0 <= key_index < len(keys):
+            keys.pop(key_index)
+            data.setdefault("providers", {})[provider_id] = keys
+            self._save_data(data)
         return [mask_secret(k) for k in keys]
 
     def set_provider_keys(self, provider_id: str, keys: list[str]) -> list[str]:

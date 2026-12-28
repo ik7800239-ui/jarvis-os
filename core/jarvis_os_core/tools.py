@@ -2317,12 +2317,19 @@ def call_kaggle_mcp(
         {"name": "kaggle_list_competitions", "description": "Search/list Kaggle competitions", "inputSchema": {"type": "object", "properties": {"search": {"type": "string"}, "page": {"type": "integer"}}}},
     ]
     if method == "initialize":
-        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "kaggle-mcp", "version": "8.4.3"}}}
+        return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "kaggle-mcp", "version": "8.4.5"}}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_meta}}
 
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
-    tok_raw = str(token or "").strip()
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.5"}
+    tok_raw = str(token or "").strip() or os.environ.get("KAGGLE_API_TOKEN", "").strip()
+    if not tok_raw:
+        acc_tok = Path.home() / ".kaggle" / "access_token"
+        if acc_tok.is_file():
+            try:
+                tok_raw = acc_tok.read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:
+                pass
     if not tok_raw:
         kjson = Path.home() / ".kaggle" / "kaggle.json"
         if kjson.is_file():
@@ -2370,7 +2377,9 @@ def call_kaggle_mcp(
         if t_args.get("search"):
             qs["search"] = t_args["search"]
         if t_args.get("mine"):
-            qs["mine"] = "true"
+            qs["group"] = "profile"
+        elif t_args.get("group"):
+            qs["group"] = t_args["group"]
         ep = f"{base}/kernels/list?" + urllib.parse.urlencode(qs)
     elif t_name == "kaggle_pull_kernel":
         uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))

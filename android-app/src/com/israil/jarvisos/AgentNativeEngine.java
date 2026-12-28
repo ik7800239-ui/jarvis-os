@@ -88,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.4.4";
+    public static final String BRIDGE_VERSION = "8.4.5";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -326,15 +326,25 @@ public class AgentNativeEngine {
     }
 
     private String pickKey(String pid) {
+        List<String> cands = getOrderedAuthCandidates(pid);
+        return cands.isEmpty() ? "" : cands.get(0);
+    }
+
+    private List<String> getOrderedAuthCandidates(String pid) {
+        List<String> out = new ArrayList<>();
         String oauth = db.getSecret("oauth_token:" + pid);
-        if (!oauth.isEmpty()) return "OAUTH:" + oauth;
+        if (!oauth.isEmpty()) out.add("OAUTH:" + oauth);
         long now = System.currentTimeMillis();
-        for (String k : db.getProviderKeys(pid)) {
+        List<String> allKeys = db.getProviderKeys(pid);
+        List<String> cooled = new ArrayList<>();
+        for (String k : allKeys) {
+            if (k == null || k.trim().isEmpty()) continue;
             Long cd = cooldowns.get(pid + ":" + k);
-            if (cd == null || cd <= now) return "KEY:" + k;
+            if (cd == null || cd <= now) out.add("KEY:" + k);
+            else cooled.add("KEY:" + k);
         }
-        List<String> all = db.getProviderKeys(pid);
-        return all.isEmpty() ? "" : "KEY:" + all.get(0);
+        out.addAll(cooled);
+        return out;
     }
 
     public JSONObject fetchModels(String providerId) {
@@ -342,86 +352,124 @@ public class AgentNativeEngine {
         try {
             JSONObject prov = db.getProvider(providerId);
             if (prov == null) return out.put("ok", false).put("message", "Unknown provider");
-            String auth = pickKey(providerId);
             String authType = prov.optString("auth_type");
-            if (auth.isEmpty() && !"local".equals(authType) && !"none".equals(authType)) {
-                return out.put("ok", false).put("message", "Not connected — add API key or Sign In")
-                        .put("models", prov.optJSONArray("models"));
+            List<String> candidates = getOrderedAuthCandidates(providerId);
+            if (candidates.isEmpty()) {
+                if ("local".equals(authType) || "none".equals(authType)) {
+                    candidates.add("");
+                } else {
+                    return out.put("ok", false).put("message", "Not connected — add API key or Sign In")
+                            .put("models", prov.optJSONArray("models"));
+                }
             }
             String proto = prov.optString("protocol", "openai");
-            String modelsUrl = prov.optString("models_url", "");
-            Map<String, String> hdrs = new HashMap<>();
-            if (auth.startsWith("OAUTH:")) {
-                hdrs.put("Authorization", "Bearer " + auth.substring(6));
-            } else if (auth.startsWith("KEY:")) {
-                String tok = auth.substring(4);
+            String baseModelsUrl = prov.optString("models_url", "");
+            String lastErr = "Timeout or network error";
+            int lastCode = 0;
+
+            for (int ki = 0; ki < candidates.size(); ki++) {
+                String auth = candidates.get(ki);
+                String modelsUrl = baseModelsUrl;
+                Map<String, String> hdrs = new HashMap<>();
+                String rawTok = "";
+                if (auth.startsWith("OAUTH:")) {
+                    rawTok = auth.substring(6);
+                    hdrs.put("Authorization", "Bearer " + rawTok);
+                } else if (auth.startsWith("KEY:")) {
+                    rawTok = auth.substring(4);
+                    if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
+                        modelsUrl += (modelsUrl.contains("?") ? "&" : "?") + "key=" + URLEncoder.encode(rawTok, "UTF-8");
+                    } else if ("anthropic".equals(proto)) {
+                        hdrs.put("x-api-key", rawTok);
+                        hdrs.put("anthropic-version", "2023-06-01");
+                    } else {
+                        hdrs.put("Authorization", "Bearer " + rawTok);
+                    }
+                }
+                HttpResp hr;
+                try {
+                    hr = httpCall(modelsUrl, "GET", null, hdrs, 15000);
+                } catch (Exception netEx) {
+                    String em = netEx.getMessage() != null ? netEx.getMessage() : netEx.getClass().getSimpleName();
+                    lastErr = "Key #" + (ki + 1) + " timeout/network: " + em;
+                    if (auth.startsWith("KEY:") && !rawTok.isEmpty()) {
+                        cooldowns.put(providerId + ":" + rawTok, System.currentTimeMillis() + 90_000L);
+                    }
+                    continue;
+                }
+                if (hr.code >= 400) {
+                    lastCode = hr.code;
+                    String bShort = hr.body != null ? hr.body.replaceAll("\\s+", " ").trim() : "";
+                    if (bShort.length() > 140) bShort = bShort.substring(0, 140);
+                    lastErr = "Key #" + (ki + 1) + " HTTP " + hr.code + (bShort.isEmpty() ? "" : (": " + bShort));
+                    if (auth.startsWith("KEY:") && !rawTok.isEmpty()) {
+                        cooldowns.put(providerId + ":" + rawTok, System.currentTimeMillis() + ((hr.code == 401 || hr.code == 403) ? 300_000L : 90_000L));
+                    }
+                    continue;
+                }
+                JSONObject body = new JSONObject(hr.body);
+                JSONArray parsed = new JSONArray();
                 if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
-                    modelsUrl += (modelsUrl.contains("?") ? "&" : "?") + "key=" + URLEncoder.encode(tok, "UTF-8");
-                } else if ("anthropic".equals(proto)) {
-                    hdrs.put("x-api-key", tok);
-                    hdrs.put("anthropic-version", "2023-06-01");
+                    JSONArray raw = body.optJSONArray("models");
+                    if (raw != null) {
+                        for (int i = 0; i < raw.length(); i++) {
+                            JSONObject m = raw.getJSONObject(i);
+                            String id = m.optString("name", "").replace("models/", "");
+                            if (!id.isEmpty()) {
+                                parsed.put(new JSONObject().put("id", id).put("name", m.optString("displayName", id))
+                                        .put("context", m.optInt("inputTokenLimit", 1048576)).put("tools", true));
+                            }
+                        }
+                    }
+                } else if ("ollama".equals(providerId)) {
+                    JSONArray raw = body.optJSONArray("models");
+                    if (raw != null) {
+                        for (int i = 0; i < raw.length(); i++) {
+                            String id = raw.getJSONObject(i).optString("name", "");
+                            parsed.put(new JSONObject().put("id", id).put("name", id).put("context", 32768).put("tools", true));
+                        }
+                    }
                 } else {
-                    hdrs.put("Authorization", "Bearer " + tok);
-                }
-            }
-            HttpResp hr = httpCall(modelsUrl, "GET", null, hdrs, 20000);
-            if (hr.code >= 400) {
-                db.updateProviderModels(providerId, null, "error HTTP " + hr.code, 0);
-                return out.put("ok", false).put("message", "HTTP " + hr.code).put("models", prov.optJSONArray("models"));
-            }
-            JSONObject body = new JSONObject(hr.body);
-            JSONArray parsed = new JSONArray();
-            if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
-                JSONArray raw = body.optJSONArray("models");
-                if (raw != null) {
-                    for (int i = 0; i < raw.length(); i++) {
-                        JSONObject m = raw.getJSONObject(i);
-                        String id = m.optString("name", "").replace("models/", "");
-                        if (!id.isEmpty()) {
-                            parsed.put(new JSONObject().put("id", id).put("name", m.optString("displayName", id))
-                                    .put("context", m.optInt("inputTokenLimit", 1048576)).put("tools", true));
+                    JSONArray raw = body.optJSONArray("data");
+                    if (raw != null) {
+                        for (int i = 0; i < raw.length(); i++) {
+                            JSONObject m = raw.getJSONObject(i);
+                            String id = m.optString("id", "");
+                            if (!id.isEmpty()) {
+                                parsed.put(new JSONObject().put("id", id).put("name", m.optString("name", id))
+                                        .put("context", m.optInt("context_length", 131072)).put("tools", true));
+                            }
                         }
                     }
                 }
-            } else if ("ollama".equals(providerId)) {
-                JSONArray raw = body.optJSONArray("models");
-                if (raw != null) {
-                    for (int i = 0; i < raw.length(); i++) {
-                        String id = raw.getJSONObject(i).optString("name", "");
-                        parsed.put(new JSONObject().put("id", id).put("name", id).put("context", 32768).put("tools", true));
-                    }
-                }
-            } else {
-                JSONArray raw = body.optJSONArray("data");
-                if (raw != null) {
-                    for (int i = 0; i < raw.length(); i++) {
-                        JSONObject m = raw.getJSONObject(i);
-                        String id = m.optString("id", "");
-                        if (!id.isEmpty()) {
-                            parsed.put(new JSONObject().put("id", id).put("name", m.optString("name", id))
-                                    .put("context", m.optInt("context_length", 131072)).put("tools", true));
+                if (parsed.length() == 0) parsed = prov.optJSONArray("models");
+                JSONArray dead = db.getDeadModels(providerId);
+                JSONArray clean = new JSONArray();
+                if (parsed != null) {
+                    for (int i = 0; i < parsed.length(); i++) {
+                        JSONObject m = parsed.getJSONObject(i);
+                        String mid = m.optString("id", "");
+                        boolean isDead = false;
+                        for (int j = 0; j < dead.length(); j++) {
+                            if (mid.equals(dead.optString(j))) { isDead = true; break; }
                         }
+                        if (!isDead && !mid.isEmpty()) clean.put(m);
                     }
                 }
+                db.updateProviderModels(providerId, clean, "connected", hr.latencyMs);
+                return out.put("ok", true).put("latency_ms", hr.latencyMs).put("models_count", clean.length()).put("models", clean)
+                        .put("message", "Connected cleanly (" + clean.length() + " models, Key #" + (ki + 1) + ")");
             }
-            if (parsed.length() == 0) parsed = prov.optJSONArray("models");
-            JSONArray dead = db.getDeadModels(providerId);
-            JSONArray clean = new JSONArray();
-            if (parsed != null) {
-                for (int i = 0; i < parsed.length(); i++) {
-                    JSONObject m = parsed.getJSONObject(i);
-                    String mid = m.optString("id", "");
-                    boolean isDead = false;
-                    for (int j = 0; j < dead.length(); j++) {
-                        if (mid.equals(dead.optString(j))) { isDead = true; break; }
-                    }
-                    if (!isDead && !mid.isEmpty()) clean.put(m);
-                }
-            }
-            db.updateProviderModels(providerId, clean, "connected", hr.latencyMs);
-            return out.put("ok", true).put("latency_ms", hr.latencyMs).put("models_count", clean.length()).put("models", clean).put("message", "Connected cleanly");
+
+            db.updateProviderModels(providerId, null, "error " + (lastCode > 0 ? ("HTTP " + lastCode) : "timeout"), 0);
+            return out.put("ok", false).put("message", lastErr).put("models", prov.optJSONArray("models"));
         } catch (Exception e) {
-            return new JSONObject();
+            try {
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                return out.put("ok", false).put("message", "Error: " + msg);
+            } catch (Exception ignored) {
+                return out;
+            }
         }
     }
 
@@ -431,7 +479,11 @@ public class AgentNativeEngine {
             if (!r.has("ok")) return new JSONObject().put("ok", false).put("message", "Network error or timeout");
             return r;
         } catch (Exception e) {
-            return new JSONObject();
+            try {
+                return new JSONObject().put("ok", false).put("message", e.getMessage() != null ? e.getMessage() : "Connection failed");
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
         }
     }
 
@@ -646,6 +698,27 @@ public class AgentNativeEngine {
                 if (!b64.isEmpty() && ("image".equals(kind) || "video".equals(kind) || mime.startsWith("audio/") || "application/pdf".equals(mime))) {
                     mediaList.add(new JSONObject().put("kind", kind).put("mime", mime).put("data", b64));
                 }
+                if ("video".equals(kind) || mime.startsWith("video/")) {
+                    JSONArray fArr = a.optJSONArray("frames_b64");
+                    if (fArr != null) {
+                        for (int fi = 0; fi < Math.min(4, fArr.length()); fi++) {
+                            String fb64 = fArr.optString(fi, "");
+                            if (!fb64.isEmpty()) {
+                                mediaList.add(new JSONObject().put("kind", "image").put("mime", "image/jpeg").put("data", fb64));
+                            }
+                        }
+                    } else if (!path.isEmpty() && new File(path).isFile()) {
+                        try {
+                            List<byte[]> sampled = com.israil.jarvisos.media.MediaLinkAnalyzer.sampleFramesFromVideoPath(path, 4);
+                            for (byte[] fr : sampled) {
+                                if (fr != null && fr.length > 0) {
+                                    mediaList.add(new JSONObject().put("kind", "image").put("mime", "image/jpeg")
+                                            .put("data", Base64.encodeToString(fr, Base64.NO_WRAP)));
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
                 attNote.append("\n[Attached ").append(kind).append(" | name=").append(name)
                         .append(" | mime=").append(mime).append(" | size=").append(sz)
                         .append("B | path=").append(path).append("]");
@@ -679,13 +752,14 @@ public class AgentNativeEngine {
         String ingestedCredsNote = autoIngestPastedCredentials(userText);
         String combinedInput = (userText == null ? "" : userText) + attNote;
         if (!ingestedCredsNote.isEmpty()) combinedInput += "\n\n" + ingestedCredsNote;
-        String storedUserText = enrichUserPromptWithLinks(combinedInput);
+        boolean hasUrlInInput = combinedInput.contains("http://") || combinedInput.contains("https://");
+        String storedUserText = hasUrlInInput ? enrichUserPromptWithLinks(combinedInput) : combinedInput;
 
         activeTurnThread = Thread.currentThread();
         try {
             if (appendUserMsg) {
-            db.addMessage(threadId, "user", storedUserText, "", 0, null, null, null, null, "", "", null);
-        }
+                db.addMessage(threadId, "user", storedUserText, "", 0, null, null, null, null, "", "", null);
+            }
             if (!ingestedCredsNote.isEmpty()) {
                 emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice").put("text", ingestedCredsNote));
             }
@@ -695,9 +769,8 @@ public class AgentNativeEngine {
             String activeAgent = db.getSetting("active_agent", "antigravity");
             String activeProvider = thread.optString("active_provider", "auto");
             String activeModel = thread.optString("active_model", "auto");
-            extractAutoMemories(userText);
-            autoActivateCapabilitiesForTurn(threadId, userText, progressListener);
-            String sysPrompt = buildSystemPrompt(threadId);
+            boolean wantsToolsNow = needsActionTools(userText, !this.activeTurnMedia.isEmpty());
+            boolean explicitVerifyAsk = containsExplicitVerifyRequest(userText);
 
             boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
             boolean explicitAgy = "antigravity".equals(activeProvider) || "agy".equals(activeProvider)
@@ -706,6 +779,11 @@ public class AgentNativeEngine {
                     || ("antigravity".equals(activeAgent)
                         && ("auto".equals(activeProvider) || activeProvider.isEmpty())
                         && this.activeTurnMedia.isEmpty());
+            if (wantsToolsNow) {
+                autoActivateCapabilitiesForTurn(threadId, userText, progressListener);
+            } else {
+                this.turnAutoCaps = new JSONObject();
+            }
             if (wantsAgy) {
                 JSONObject agyMsg = tryRunViaAntigravityBridge(threadId, storedUserText, activeModel, turnMsgId, t0, progressListener);
                 if (agyMsg != null) return agyMsg;
@@ -721,6 +799,9 @@ public class AgentNativeEngine {
                             .put("text", "Antigravity (" + activeModel + ") unavailable — trying connected API providers..."));
                 }
             }
+
+            extractAutoMemories(userText);
+            String sysPrompt = buildSystemPrompt(threadId);
 
             List<String> editedFiles = new ArrayList<>();
             List<String> completedSteps = new ArrayList<>();
@@ -744,7 +825,7 @@ public class AgentNativeEngine {
                 JSONObject cp = db.getTaskCheckpoint(threadId);
                 JSONObject llmRes;
                 try {
-                    llmRes = invokeWithFailover(threadId, history, sysPrompt, activeProvider, activeModel, cp, progressListener);
+                    llmRes = invokeWithFailover(threadId, history, sysPrompt, activeProvider, activeModel, cp, progressListener, wantsToolsNow || step > 0);
                 } catch (Exception stepEx) {
                     if (cancelled) break;
                     throw stepEx;
@@ -767,7 +848,8 @@ public class AgentNativeEngine {
                 }
                 JSONArray tcs = llmRes.optJSONArray("tool_calls");
                 if (tcs == null || tcs.length() == 0) {
-                    if (wroteSinceVerify && !didVerifyNudge && !cancelled) {
+                    boolean autoVerifyAllowed = explicitVerifyAsk || "1".equals(db.getSetting("auto_verify_gate", "0"));
+                    if (wroteSinceVerify && !didVerifyNudge && autoVerifyAllowed && !cancelled) {
                         didVerifyNudge = true;
                         pendingVerifyPrompt = "[SELF-VERIFY GATE] Before finalizing, run a real verification check on your modified files ("
                                 + String.join(", ", editedFiles)
@@ -1017,7 +1099,7 @@ public class AgentNativeEngine {
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) Autonomous Zero-Toggle Capabilities & CLI: NEVER ask the user to manually enable any Skill, Plugin, Agent, or MCP server in Settings! Jarvis auto-activates relevant Skills/Plugins/MCPs each turn, and calling `use_skill_plugin(op='auto_match'|'search'|'load'|'activate', query='...')` or `mcp_call(...)` automatically enables any disabled Skill/Plugin/MCP on demand! Use hot_gate to customize UI extensions, register NEW HTTP/Shell tools at runtime, build mini-apps, or update live system rules WITHOUT rebuilding APK; use spawn_subagent to delegate parallel research/build subtasks; use mcp_call(server_id='search', method='search', tool_name='<topic>') across 26,888+ offline & 1M+ live MCPs (`openapi://`, `hfmodel://`, `monetag`, `pixverse`, `hfspace_video`). " +
+                "(4) ON-DEMAND TOOL & VERIFY DISCIPLINE: You are aware tools, 13,990+ skills & 26,888+ MCPs exist, but do NOT eagerly analyze projects, verify files, or call heavy tools automatically unless the user explicitly asks you to analyze, verify, inspect, fix, build, search, browse, generate media, or run commands! When the user asks a normal question or chats, answer directly and concisely. When tools ARE requested, call `use_skill_plugin` or `mcp_call` directly without asking user to toggle Settings! " +
                 "(5) Chat Deliverables, Interactive Design Choices, Inline Video & Watermark Clean: when the user asks for UI, website, poster, logo, thumbnail, theme, or visual style options, include `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"Why it fits\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff'>...</div>\",\"prompt_patch\":\"Use Design Name style\"}]]` with 2-3 visual cards so the user can pick cleanly in chat. Whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/PixVerse/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
                 "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
@@ -1072,9 +1154,43 @@ public class AgentNativeEngine {
                 || low.contains("unknown model") || low.contains("invalid model");
     }
 
+    private boolean needsActionTools(String userText, boolean hasAttachments) {
+        if (hasAttachments) return true;
+        String low = (userText == null ? "" : userText).toLowerCase(Locale.US);
+        if (low.contains("http://") || low.contains("https://") || low.contains("/sdcard") || low.contains("~/")) return true;
+        if (low.matches(".*\\.(py|js|ts|java|json|html|css|md|txt|sh|apk)\\b.*")) return true;
+        String[] triggers = {
+            "analyze", "analyse", "verify", "check", "inspect", "audit", "debug", "fix", "build", "create",
+            "edit", "write", "update", "delete", "remove", "run", "cmd", "command", "terminal", "shell",
+            "search", "web", "browse", "browser", "video", "image", "photo", "audio", "voice", "watermark",
+            "mcp", "skill", "plugin", "install", "social", "insta", "youtube", "schedule", "kaggle", "colab",
+            "upload", "download", "script", "code", "repo", "file", "folder", "read", "list", "open", "save",
+            "sync", "export", "clone", "fetch", "crawl", "scrape", "deploy", "publish",
+            "bana", "banao", "kar", "karo", "dekho", "kholo", "laga"
+        };
+        for (String t : triggers) {
+            if (low.contains(t)) return true;
+        }
+        return false;
+    }
+
+    private boolean containsExplicitVerifyRequest(String userText) {
+        String low = (userText == null ? "" : userText).toLowerCase(Locale.US);
+        for (String t : new String[]{"verify", "test", "audit", "check", "analyze", "analyse", "lint"}) {
+            if (low.contains(t)) return true;
+        }
+        return false;
+    }
+
     private JSONObject invokeWithFailover(String threadId, JSONArray history, String sysPrompt,
                                           String prefProv, String prefModel, JSONObject cp,
                                           TurnProgressListener progressListener) throws Exception {
+        return invokeWithFailover(threadId, history, sysPrompt, prefProv, prefModel, cp, progressListener, true);
+    }
+
+    private JSONObject invokeWithFailover(String threadId, JSONArray history, String sysPrompt,
+                                          String prefProv, String prefModel, JSONObject cp,
+                                          TurnProgressListener progressListener, boolean allowTools) throws Exception {
         boolean isAuto = prefProv == null || prefProv.isEmpty() || "auto".equals(prefProv)
                 || prefModel == null || prefModel.isEmpty() || "auto".equals(prefModel);
         boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
@@ -1119,7 +1235,7 @@ public class AgentNativeEngine {
             if (prov == null) continue;
             JSONArray fitted = fitHistory(history, tokenDiet ? 20 : 60, cp);
             try {
-                JSONObject res = callProviderOnce(prov, mid, fitted, sysPrompt, true, threadId, progressListener);
+                JSONObject res = callProviderOnce(prov, mid, fitted, sysPrompt, allowTools, threadId, progressListener);
                 if (cancelled) throw new IllegalStateException("Stopped by user");
                 if (!isAuto && !prefConnected && (!pid.equals(prefProv) || !mid.equals(prefModel))) {
                     db.switchThreadModel(threadId, pid, mid);
@@ -1132,10 +1248,14 @@ public class AgentNativeEngine {
                 return res;
             } catch (Exception ex) {
                 if (cancelled) throw new IllegalStateException("Stopped by user");
-                String msg = ex.getMessage() != null ? ex.getMessage() : "failed";
+                String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 String low = msg.toLowerCase();
                 if (low.contains("tool") || low.contains("function")) sawToolRejected = true;
-                errs.append(pid).append("/").append(mid).append(": ").append(msg).append("\n");
+                String shortM = msg.replaceAll("\\s+", " ").trim();
+                if (shortM.length() > 110) shortM = shortM.substring(0, 110) + "...";
+                errs.append(pid).append("/").append(mid).append(": ").append(shortM).append("\n");
+                emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                        .put("text", pid + "/" + mid + " failed (" + shortM + ") — trying next..."));
                 if (isDeadModelMsg(msg)) {
                     db.pruneDeadModel(pid, mid);
                 }
@@ -1248,13 +1368,51 @@ public class AgentNativeEngine {
     private JSONObject callProviderOnce(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
                                         String threadId, TurnProgressListener progressListener) throws Exception {
         String pid = prov.getString("id");
+        String authType = prov.optString("auth_type");
+        List<String> candidates = getOrderedAuthCandidates(pid);
+        if (candidates.isEmpty()) {
+            if ("local".equals(authType) || "none".equals(authType)) {
+                candidates.add("");
+            } else {
+                throw new IllegalStateException("No API key/OAuth token");
+            }
+        }
+        Exception lastEx = null;
+        for (int ki = 0; ki < candidates.size(); ki++) {
+            String auth = candidates.get(ki);
+            String rawTok = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
+            try {
+                return callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth);
+            } catch (Exception ex) {
+                if (cancelled) throw ex;
+                lastEx = ex;
+                String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+                String low = msg.toLowerCase();
+                if (isDeadModelMsg(msg)) throw ex;
+                boolean keyIssue = low.contains("http 401") || low.contains("http 403") || low.contains("http 429")
+                        || low.contains("timeout") || low.contains("timed out") || low.contains("connect")
+                        || low.contains("rate") || low.contains("quota") || low.contains("limit");
+                if (auth.startsWith("KEY:") && !rawTok.isEmpty() && keyIssue) {
+                    long cdMs = (low.contains("401") || low.contains("403")) ? 300_000L : 90_000L;
+                    cooldowns.put(pid + ":" + rawTok, System.currentTimeMillis() + cdMs);
+                    if (ki + 1 < candidates.size() && progressListener != null && threadId != null && !threadId.isEmpty()) {
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                                .put("text", pid + " Key #" + (ki + 1) + " failed/timeout — rotating to Key #" + (ki + 2) + "..."));
+                    }
+                    continue;
+                }
+                throw ex;
+            }
+        }
+        if (lastEx != null) throw lastEx;
+        throw new IllegalStateException("All keys failed for " + pid);
+    }
+
+    private JSONObject callProviderWithAuth(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
+                                            String threadId, TurnProgressListener progressListener, String auth) throws Exception {
+        String pid = prov.getString("id");
         String proto = prov.optString("protocol", "openai");
         String base = prov.getString("base_url").replaceAll("/+$", "");
-        String auth = pickKey(pid);
-        String authType = prov.optString("auth_type");
-        if (auth.isEmpty() && !"local".equals(authType) && !"none".equals(authType)) {
-            throw new IllegalStateException("No API key/OAuth token");
-        }
         String token = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
         boolean isOauth = auth.startsWith("OAUTH:");
         String thinkingLevel = db.getSetting("thinking_level", "extra_high");
@@ -1354,13 +1512,13 @@ public class AgentNativeEngine {
             };
 
             HttpResp hr = canStream
-                    ? httpStreamSse(url, payload.toString(), hdrs, 120000, gemConsumer)
-                    : httpCall(url, "POST", payload.toString(), hdrs, 120000);
+                    ? httpStreamSse(url, payload.toString(), hdrs, 45000, gemConsumer)
+                    : httpCall(url, "POST", payload.toString(), hdrs, 35000);
             if (hr.code == 400 && hr.body != null && hr.body.toLowerCase().contains("thinking")) {
                 payload.put("generationConfig", new JSONObject().put("temperature", 0.25));
                 hr = canStream
-                        ? httpStreamSse(url, payload.toString(), hdrs, 120000, gemConsumer)
-                        : httpCall(url, "POST", payload.toString(), hdrs, 120000);
+                        ? httpStreamSse(url, payload.toString(), hdrs, 45000, gemConsumer)
+                        : httpCall(url, "POST", payload.toString(), hdrs, 35000);
             }
             if (hr.code >= 400) {
                 if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);
@@ -1495,8 +1653,8 @@ public class AgentNativeEngine {
             };
 
             HttpResp hr = canStream
-                    ? httpStreamSse(base + "/messages", payload.toString(), hdrs, 120000, anthConsumer)
-                    : httpCall(base + "/messages", "POST", payload.toString(), hdrs, 120000);
+                    ? httpStreamSse(base + "/messages", payload.toString(), hdrs, 45000, anthConsumer)
+                    : httpCall(base + "/messages", "POST", payload.toString(), hdrs, 35000);
             if (hr.code >= 400) throw new IllegalStateException("HTTP " + hr.code + " " + hr.body);
             if (hr.body != null && !hr.body.trim().isEmpty() && txt.length() == 0 && outTcs.length() == 0) {
                 JSONObject body = new JSONObject(hr.body);
@@ -1634,19 +1792,27 @@ public class AgentNativeEngine {
         };
 
         HttpResp hr = canStream
-                ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
-                : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+                ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
+                : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
         if (hr.code == 400 && payload.has("stream_options")) {
             payload.remove("stream_options");
             hr = canStream
-                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
-                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
         }
         if (hr.code == 400 && payload.has("reasoning_effort")) {
             payload.remove("reasoning_effort");
             hr = canStream
-                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 120000, oaiConsumer)
-                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 120000);
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
+        }
+        if ((hr.code == 400 || hr.code == 413) && payload.has("tools") && hr.body != null
+                && (hr.body.toLowerCase().contains("tool") || hr.body.toLowerCase().contains("too large") || hr.body.toLowerCase().contains("limit"))) {
+            payload.remove("tools");
+            payload.remove("tool_choice");
+            hr = canStream
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
         }
         if (hr.code >= 400) {
             if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);
@@ -2709,6 +2875,7 @@ public class AgentNativeEngine {
         } catch (Exception ignored) {}
         try {
             Set<String> seenVals = new HashSet<>();
+            Set<String> refreshedProvs = new HashSet<>();
             for (String[] r : rules) {
                 Matcher m = Pattern.compile(r[1]).matcher(scanText);
                 while (m.find()) {
@@ -2721,6 +2888,7 @@ public class AgentNativeEngine {
                         List<String> keys = new ArrayList<>(db.getProviderKeys(pid));
                         if (!keys.contains(val)) keys.add(val);
                         db.setProviderKeys(pid, keys);
+                        refreshedProvs.add(pid);
                     }
                     if ("oauth_mcp".equals(kind) || "platform_mcp".equals(kind) || "provider_mcp".equals(kind) || "mcp".equals(kind) || "video_mcp".equals(kind)) {
                         db.setSecret("mcp_token:" + pid, val);
@@ -2738,6 +2906,9 @@ public class AgentNativeEngine {
                     }
                     notes.append("[Auto-Vaulted: Saved ").append(label).append(" credential (").append(masked).append(") & activated immediately]\n");
                 }
+            }
+            for (final String rpid : refreshedProvs) {
+                fastPool.submit(() -> { try { fetchModels(rpid); } catch (Exception ignored) {} });
             }
             String lowU = scanText.toLowerCase(Locale.US);
             String[][] ctxRules = {
@@ -2972,12 +3143,12 @@ public class AgentNativeEngine {
 
     private List<String> probeBridgeCandidates(int connectMs, int readMs, int waitMs) {
         List<String> urls = new ArrayList<>();
-        String pub = readPublishedBridgeUrl();
-        if (!pub.isEmpty()) urls.add(pub);
+        for (int p = 18765; p <= 18769; p++) urls.add("http://127.0.0.1:" + p);
         String cfg = db.getSetting("termux_bridge_url", "http://127.0.0.1:18765").trim().replaceAll("/+$", "");
         if (!cfg.isEmpty()) urls.add(cfg);
+        String pub = readPublishedBridgeUrl();
+        if (!pub.isEmpty()) urls.add(pub);
         if (!cachedActiveAgyUrl.isEmpty()) urls.add(cachedActiveAgyUrl);
-        for (int p = 18765; p <= 18769; p++) urls.add("http://127.0.0.1:" + p);
         String pc = db.getSetting("pc_bridge_url", "").trim().replaceAll("/+$", "");
         if (!pc.isEmpty()) urls.add(pc);
 
@@ -3906,8 +4077,8 @@ public class AgentNativeEngine {
                 String kTok = db.getMcpAuthToken(sid);
                 if (kTok.isEmpty()) {
                     return out.put("ok", true).put("mode", "token_required").put("id", sid)
-                            .put("auth_url", "https://www.kaggle.com/settings/account")
-                            .put("message", "Create/copy your Kaggle API Token (KGAT_... or kaggle.json) and paste it below!");
+                            .put("auth_url", "https://www.kaggle.com/settings/api")
+                            .put("message", "Paste your Kaggle KGAT_... Bearer token or kaggle.json below!");
                 }
                 JSONObject kTest = callKaggleMcp("tools/call", "kaggle_list_kernels", new JSONObject().put("page", 1), kTok);
                 if (kTest.optBoolean("ok", false) && kTest.optInt("status", 200) < 400) {
@@ -3919,7 +4090,7 @@ public class AgentNativeEngine {
                             .put("message", "Kaggle MCP connected & verified (7 tools)!");
                 }
                 return out.put("ok", false).put("mode", "token_required").put("id", sid)
-                        .put("auth_url", "https://www.kaggle.com/settings/account")
+                        .put("auth_url", "https://www.kaggle.com/settings/api")
                         .put("error", kTest.optString("error", "Kaggle auth failed — check token or kaggle.json"));
             }
             if (ep.startsWith("colab://")) {
@@ -4385,6 +4556,23 @@ public class AgentNativeEngine {
             hdrs.put("Accept", "application/json");
             hdrs.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
             String tok = token == null ? "" : token.trim();
+            if (tok.isEmpty()) {
+                try {
+                    String envK = System.getenv("KAGGLE_API_TOKEN");
+                    if (envK != null && !envK.trim().isEmpty()) tok = envK.trim();
+                } catch (Exception ignored) {}
+            }
+            if (tok.isEmpty()) {
+                try {
+                    File home = new File(System.getProperty("user.home", ""));
+                    File acc = new File(home, ".kaggle/access_token");
+                    if (acc.isFile()) tok = new String(java.nio.file.Files.readAllBytes(acc.toPath()), StandardCharsets.UTF_8).trim();
+                    else {
+                        File kj = new File(home, ".kaggle/kaggle.json");
+                        if (kj.isFile()) tok = new String(java.nio.file.Files.readAllBytes(kj.toPath()), StandardCharsets.UTF_8).trim();
+                    }
+                } catch (Exception ignored) {}
+            }
             String kUser = "";
             if (tok.startsWith("{")) {
                 JSONObject kd = new JSONObject(tok);
@@ -4414,7 +4602,7 @@ public class AgentNativeEngine {
             } else if ("kaggle_list_kernels".equals(tn)) {
                 ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20"
                         + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"))
-                        + (args.optBoolean("mine", false) ? "&mine=true" : "");
+                        + (args.optBoolean("mine", false) ? "&group=profile" : (!args.optString("group", "").isEmpty() ? "&group=" + URLEncoder.encode(args.optString("group"), "UTF-8") : ""));
             } else if ("kaggle_pull_kernel".equals(tn) || "kaggle_kernel_status".equals(tn) || "kaggle_kernel_output".equals(tn)) {
                 String slug = args.optString("kernel_slug", "").replaceAll("^/+|/+$", "");
                 String[] sp = slug.split("/", 2);
@@ -4999,7 +5187,7 @@ public class AgentNativeEngine {
             } catch (Exception ignored) {}
             final String jobBridgeUrl = activeB;
             activeAgyBridgeUrl = jobBridgeUrl;
-            JSONObject st = bridgeGetAt(jobBridgeUrl, "/api/agy/status", 6000);
+            JSONObject st = bridgeGetAt(jobBridgeUrl, "/api/agy/status", 3000);
             if (!st.optBoolean("installed", false) || !st.optBoolean("connected", false)) {
                 if ("antigravity".equals(db.getSetting("active_provider", "")) || activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium")) {
                     emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
@@ -5064,7 +5252,7 @@ public class AgentNativeEngine {
                             }
                         }
                     }
-                    JSONArray allMcps = db.listMcpServers();
+                    JSONArray allMcps = db.listEnabledNonBuiltinMcpServers();
                     List<JSONObject> prioHigh = new ArrayList<>();
                     List<JSONObject> prioRest = new ArrayList<>();
                     for (int i = 0; i < allMcps.length(); i++) {
@@ -5073,12 +5261,16 @@ public class AgentNativeEngine {
                         String msid = m.optString("id", "");
                         if (msid.isEmpty() || seenSync.contains(msid)) continue;
                         String mtok = db.getMcpAuthToken(msid);
-                        if (autoSyncIds.contains(msid) || m.optBoolean("curated", false) || !mtok.isEmpty() || msid.startsWith("mcp_")) {
+                        String aType = m.optString("auth_type", "none");
+                        String trM = m.optString("transport", "http");
+                        if ("http".equals(trM) && mtok.isEmpty() && !"none".equals(aType)) continue;
+                        if (autoSyncIds.contains(msid) || !mtok.isEmpty() || "none".equals(aType) || msid.startsWith("mcp_")) {
                             seenSync.add(msid);
                             JSONObject entry = new JSONObject()
                                     .put("id", msid)
                                     .put("name", m.optString("name", msid))
-                                    .put("transport", m.optString("transport", "http"))
+                                    .put("transport", trM)
+                                    .put("auth_type", aType)
                                     .put("command_or_url", m.optString("command_or_url", ""))
                                     .put("token", mtok);
                             if (autoSyncIds.contains(msid) || !mtok.isEmpty()) prioHigh.add(entry);

@@ -163,84 +163,107 @@ class ProviderClient:
         except TimeoutError as e:
             raise ProviderError("Request timed out", status_code=408, retriable=True) from e
 
+    def _fetch_models_once(self, provider: dict[str, Any], auth_kind: str, token: str) -> tuple[list[dict[str, Any]], int]:
+        proto = provider.get("protocol", "openai")
+        provider_id = provider["id"]
+        url = provider.get("models_url", "").strip()
+        headers: dict[str, str] = {}
+        if proto in ("gemini", "gemini_oauth"):
+            if auth_kind == "oauth":
+                headers["Authorization"] = f"Bearer {token}"
+            else:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}key={urllib.parse.quote(token)}"
+            _, body, latency = self._http_json(url, headers=headers, timeout=16)
+            parsed: list[dict[str, Any]] = []
+            for m in body.get("models", []):
+                mid = m.get("name", "").replace("models/", "")
+                methods = m.get("supportedGenerationMethods", [])
+                if "generateContent" in methods or not methods:
+                    parsed.append({
+                        "id": mid,
+                        "name": m.get("displayName") or mid,
+                        "context": m.get("inputTokenLimit", 1048576),
+                        "tools": True,
+                        "vision": True,
+                        "tier": "pro" if "pro" in mid else ("lite" if "lite" in mid else "fast"),
+                    })
+            return parsed, latency
+        if proto == "anthropic":
+            headers = {"x-api-key": token, "anthropic-version": "2023-06-01"}
+            _, body, latency = self._http_json(url, headers=headers, timeout=16)
+            return [
+                {
+                    "id": m["id"],
+                    "name": m.get("display_name") or m["id"],
+                    "context": 200000,
+                    "tools": True,
+                    "vision": True,
+                    "tier": "fast" if "haiku" in m["id"] else "pro",
+                }
+                for m in body.get("data", [])
+            ], latency
+        if provider_id == "ollama":
+            _, body, latency = self._http_json(url, timeout=10)
+            return [
+                {"id": m["name"], "name": m["name"], "context": 32768, "tools": True, "vision": False, "tier": "fast"}
+                for m in body.get("models", [])
+            ], latency
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        _, body, latency = self._http_json(url, headers=headers, timeout=16)
+        raw_list = body.get("data") or body.get("models") or (body if isinstance(body, list) else [])
+        parsed_oai: list[dict[str, Any]] = []
+        for m in raw_list:
+            if isinstance(m, dict) and m.get("id"):
+                mid = m["id"]
+                parsed_oai.append({
+                    "id": mid,
+                    "name": m.get("name") or mid,
+                    "context": int(m.get("context_length") or m.get("context_window") or 131072),
+                    "tools": True,
+                    "vision": "vision" in mid or "gpt-4" in mid,
+                    "tier": "lite" if "8b" in mid or "mini" in mid else "pro",
+                })
+        return parsed_oai, latency
+
     def fetch_models(self, provider_id: str) -> dict[str, Any]:
         provider = self.db.get_provider(provider_id)
         if not provider:
             raise ProviderError(f"Unknown provider: {provider_id}")
-        auth_kind, token = self._resolve_auth(provider)
-        fallback = provider.get("fallback_models", [])
-        if auth_kind == "none" and provider.get("auth_type") not in ("local", "none"):
-            return {"ok": False, "source": "fallback", "models": fallback, "message": "Not connected yet (add API key or Sign In)"}
-
-        proto = provider.get("protocol", "openai")
-        url = provider.get("models_url", "").strip()
-        try:
-            headers: dict[str, str] = {}
-            if proto in ("gemini", "gemini_oauth"):
-                if auth_kind == "oauth":
-                    headers["Authorization"] = f"Bearer {token}"
-                else:
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}key={urllib.parse.quote(token)}"
-                _, body, latency = self._http_json(url, headers=headers, timeout=20)
-                parsed = []
-                for m in body.get("models", []):
-                    mid = m.get("name", "").replace("models/", "")
-                    methods = m.get("supportedGenerationMethods", [])
-                    if "generateContent" in methods or not methods:
-                        parsed.append({
-                            "id": mid,
-                            "name": m.get("displayName") or mid,
-                            "context": m.get("inputTokenLimit", 1048576),
-                            "tools": True,
-                            "vision": True,
-                            "tier": "pro" if "pro" in mid else ("lite" if "lite" in mid else "fast"),
-                        })
-            elif proto == "anthropic":
-                headers = {"x-api-key": token, "anthropic-version": "2023-06-01"}
-                _, body, latency = self._http_json(url, headers=headers, timeout=20)
-                parsed = [
-                    {
-                        "id": m["id"],
-                        "name": m.get("display_name") or m["id"],
-                        "context": 200000,
-                        "tools": True,
-                        "vision": True,
-                        "tier": "fast" if "haiku" in m["id"] else "pro",
-                    }
-                    for m in body.get("data", [])
-                ]
-            elif provider_id == "ollama":
-                _, body, latency = self._http_json(url, timeout=10)
-                parsed = [
-                    {"id": m["name"], "name": m["name"], "context": 32768, "tools": True, "vision": False, "tier": "fast"}
-                    for m in body.get("models", [])
-                ]
+        fallback = provider.get("fallback_models") or provider.get("models") or []
+        candidates: list[tuple[str, str]] = []
+        oauth = self.vault.get_oauth_token(provider_id)
+        if oauth and oauth.get("access_token"):
+            candidates.append(("oauth", oauth["access_token"]))
+        for k in self.vault.get_provider_keys(provider_id):
+            if k:
+                candidates.append(("api_key", k))
+        if not candidates:
+            if provider.get("auth_type") == "local":
+                candidates.append(("local", "ollama"))
+            elif provider.get("auth_type") == "none":
+                candidates.append(("no_auth", ""))
             else:
-                if token:
-                    headers["Authorization"] = f"Bearer {token}"
-                _, body, latency = self._http_json(url, headers=headers, timeout=20)
-                raw_list = body.get("data") or body.get("models") or (body if isinstance(body, list) else [])
-                parsed = []
-                for m in raw_list:
-                    if isinstance(m, dict) and m.get("id"):
-                        mid = m["id"]
-                        parsed.append({
-                            "id": mid,
-                            "name": m.get("name") or mid,
-                            "context": int(m.get("context_length") or m.get("context_window") or 131072),
-                            "tools": True,
-                            "vision": "vision" in mid or "gpt-4" in mid,
-                            "tier": "lite" if "8b" in mid or "mini" in mid else "pro",
-                        })
-            raw_models = parsed or fallback
-            dead = self.db.get_dead_models(provider_id)
-            models = [m for m in raw_models if m.get("id") not in dead]
-            self.db.update_provider_models_status(provider_id, models=models, status="connected", latency_ms=latency)
-            return {"ok": True, "source": "live", "models": models, "pruned": len(raw_models) - len(models), "latency_ms": latency}
-        except ProviderError as e:
-            self.db.update_provider_models_status(provider_id, status=f"error: {e}", latency_ms=0)
-            return {"ok": False, "source": "fallback", "models": fallback, "message": str(e)}
+                return {"ok": False, "source": "fallback", "models": fallback, "message": "Not connected yet (add API key or Sign In)"}
+
+        last_err: ProviderError | None = None
+        for ak, tok in candidates:
+            try:
+                parsed, latency = self._fetch_models_once(provider, ak, tok)
+                raw_models = parsed or fallback
+                dead = self.db.get_dead_models(provider_id)
+                models = [m for m in raw_models if m.get("id") not in dead]
+                self.db.update_provider_models_status(provider_id, models=models, status="connected", latency_ms=latency)
+                return {"ok": True, "source": "live", "models": models, "pruned": len(raw_models) - len(models), "latency_ms": latency}
+            except ProviderError as e:
+                last_err = e
+                if ak == "api_key" and e.status_code in (0, 401, 403, 408, 429):
+                    self.vault.mark_key_cooldown(provider_id, tok, seconds=90 if e.status_code in (0, 408, 429) else 300)
+                continue
+        msg = str(last_err or "Connection failed")
+        self.db.update_provider_models_status(provider_id, status=f"error: {msg}", latency_ms=0)
+        return {"ok": False, "source": "fallback", "models": fallback, "message": msg}
 
     def test_connection(self, provider_id: str) -> dict[str, Any]:
         res = self.fetch_models(provider_id)
@@ -289,8 +312,8 @@ class ProviderClient:
             else:
                 result = self._call_openai(base, token, model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
         except ProviderError as err:
-            if auth_kind == "api_key" and err.status_code in (401, 402, 403, 429):
-                self.vault.mark_key_cooldown(provider_id, token, seconds=120 if err.status_code == 429 else 300)
+            if auth_kind == "api_key" and err.status_code in (0, 401, 402, 403, 408, 429):
+                self.vault.mark_key_cooldown(provider_id, token, seconds=90 if err.status_code in (0, 408, 429) else 300)
             raise
 
         if token_diet and not result.get("tool_calls"):

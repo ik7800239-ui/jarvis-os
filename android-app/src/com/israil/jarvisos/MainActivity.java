@@ -306,48 +306,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             try { db.getCatalogStatsJson(); } catch (Exception ignored) {}
             engine.ensureBuiltInEnv();
             engine.stageBridgeAssetToDownloads();
-            if ("always_alive".equals(db.getSetting("background_mode", "smart_on_demand"))
-                    && engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
-                engine.trySilentWakeTermuxBridge();
-                for (int w = 0; w < 8; w++) {
-                    try { Thread.sleep(200); } catch (Exception ignored) {}
-                    if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
-                }
-            }
-            boolean upgradedAny = false;
-            for (String b : engine.listLiveBridgeUrls()) {
-                try {
-                    JSONObject h = engine.bridgeGetAt(b, "/api/health", 700);
-                    JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1200);
-                    boolean needsUpg = !engine.isBusyWithAgyJob() && (probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !AgentNativeEngine.BRIDGE_VERSION.equals(h.optString("bridge_version"))));
-                    if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
-                        upgradedAny = true;
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (upgradedAny) {
-                try { Thread.sleep(900); } catch (Exception ignored) {}
-            }
-            final JSONObject syncedRep = engine.syncLocalDeviceVault(true);
-            final String capsJson = engine.probeCapabilitiesJson();
-            final String agyJson = engine.getAgyStatusJson(false);
+            // Do NOT auto-wake external bridges, probe all CLIs, scan 26k+ vaults, or auto-import AntiGem chats on launch.
+            // Keep startup lightweight (<1s) until the user opens Antigravity/Terminal or taps Sync.
             mainHandler.postDelayed(() -> {
-                uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsJson + ");", null);
-                uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null);
-                uiWeb.evaluateJavascript("window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + syncedRep.toString() + ", true);", null);
+                uiWeb.evaluateJavascript("window.onNativeStateRefresh && window.onNativeStateRefresh(" + getPermissionsJsonString() + ");", null);
             }, 350);
-            try {
-                if (db.listThreads("").length() == 0 && !engine.listLiveBridgeUrls().isEmpty()) {
-                    JSONObject syncRes = engine.syncAntigemChatsBridge("", 60, true);
-                    if (syncRes.optBoolean("ok", false)) {
-                        syncRes.put("silent", true);
-                        final String sJson = syncRes.toString();
-                        mainHandler.postDelayed(() -> uiWeb.evaluateJavascript(
-                                "window.onAntigemChatsImported && window.onAntigemChatsImported(" + sJson + ");", null), 450);
-                    }
-                }
-            } catch (Exception ignored) {}
         }, "jarvis-termux-warmup").start();
     }
 
@@ -584,7 +547,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             vidB64 = Base64.encodeToString(rawB, Base64.NO_WRAP);
                         } catch (Exception ignored) {}
                     }
-                    // Also capture keyframes & duration into MediaLinkAnalyzer for Video Style-Cloning
+                    // Also capture keyframes & duration into MediaLinkAnalyzer + inline frames_b64 for multimodal LLM analysis
+                    JSONArray framesB64 = new JSONArray();
                     try {
                         com.israil.jarvisos.media.MediaLinkAnalyzer.PendingAttachment pa =
                                 new com.israil.jarvisos.media.MediaLinkAnalyzer.PendingAttachment();
@@ -607,12 +571,19 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         }
                         pa.frames = com.israil.jarvisos.media.MediaLinkAnalyzer.sampleFramesFromVideoPath(out.getAbsolutePath(), 6);
                         com.israil.jarvisos.media.MediaLinkAnalyzer.setPendingAttachment(pa);
+                        if (pa.frames != null) {
+                            for (int fi = 0; fi < Math.min(4, pa.frames.size()); fi++) {
+                                byte[] fb = pa.frames.get(fi);
+                                if (fb != null && fb.length > 0) framesB64.put(Base64.encodeToString(fb, Base64.NO_WRAP));
+                            }
+                        }
                     } catch (Exception ignored) {}
                     String contentUri = com.israil.jarvisos.media.JarvisMediaProvider.uriForAttachment(out.getName()).toString();
                     JSONObject att = new JSONObject().put("ok", true).put("kind", "video")
                             .put("name", fname).put("path", out.getAbsolutePath())
                             .put("content_uri", contentUri)
-                            .put("size", out.length()).put("mime", mime).put("base64", vidB64);
+                            .put("size", out.length()).put("mime", mime).put("base64", vidB64)
+                            .put("frames_b64", framesB64);
                     mainHandler.post(() -> uiWeb.evaluateJavascript("window.onChatAttachmentAdded && window.onChatAttachmentAdded(" + att.toString() + ");", null));
                 }
             } catch (Exception ex) {
@@ -857,8 +828,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             boolean allFiles = engine != null && engine.isAllFilesGranted();
             boolean mic = Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
             boolean cam = Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+            boolean mediaGranted = Build.VERSION.SDK_INT >= 33
+                    ? (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED)
+                    : (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED);
             return new JSONObject()
                     .put("all_files_granted", allFiles)
+                    .put("media_granted", mediaGranted)
                     .put("overlay_granted", Settings.canDrawOverlays(this))
                     .put("accessibility_enabled", JarvisOSAccessibilityService.instance != null)
                     .put("battery_ignored", isIgnoringBatteryOptimizations())
@@ -876,13 +852,26 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 req.add(Manifest.permission.RECORD_AUDIO);
             }
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                req.add(Manifest.permission.POST_NOTIFICATIONS);
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.READ_MEDIA_IMAGES);
+                }
+                if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.READ_MEDIA_VIDEO);
+                }
+                if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.READ_MEDIA_AUDIO);
+                }
             }
-            if (Build.VERSION.SDK_INT <= 29) {
+            if (Build.VERSION.SDK_INT <= 32) {
                 if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                     req.add(Manifest.permission.READ_EXTERNAL_STORAGE);
                 }
+            }
+            if (Build.VERSION.SDK_INT <= 29) {
                 if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                     req.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
                 }
@@ -1060,7 +1049,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 o.put("providers", db.getBootstrapProvidersSummary());
                 o.put("catalog_stats", db.getCatalogStatsJson());
                 o.put("agents", db.listAgents());
-                o.put("mcp_servers", db.listMcpServers());
+                o.put("mcp_servers", db.getBootstrapMcpSummaryJson());
+                o.put("mcp_total_count", db.getMcpTotalCount());
                 o.put("saved_accounts", db.listSavedAccounts());
                 o.put("skills", db.listSkills());
                 o.put("skills_catalog_stats", db.getSkillsCatalogStatsJson());
@@ -1249,8 +1239,18 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
 
         @JavascriptInterface
+        public String removeProviderKey(String providerId, int index) {
+            return db.removeProviderKey(providerId, index).toString();
+        }
+
+        @JavascriptInterface
         public String searchCatalog(String query, int limit) {
             return db.searchCatalogJson(query, limit);
+        }
+
+        @JavascriptInterface
+        public String searchMcpCatalog(String query, String filterMode, int limit, int offset) {
+            return db.searchMcpCatalogJson(query, filterMode, limit, offset);
         }
 
         @JavascriptInterface
@@ -1439,7 +1439,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             "window.onMcpAuthDone && window.onMcpAuthDone(" + JSONObject.quote(sid) + ",{\"ok\":true,\"mode\":\"browser_oauth\",\"message\":\"Opened OAuth in Chrome — returning automatically...\"});", null));
                     return;
                 }
-                if ("token_required".equals(mode) && !prep.optString("auth_url", "").isEmpty()) {
+                if ("token_required".equals(mode) && !"kaggle".equals(sid) && !prep.optString("auth_url", "").isEmpty()) {
                     openInExternalBrowser(prep.optString("auth_url"));
                 }
                 mainHandler.post(() -> uiWeb.evaluateJavascript(

@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 18;
+    private static final int DB_VERSION = 19;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -224,6 +224,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 cachedMcpCatalog = null;
                 cachedMcpMetaById = null;
                 seedMcpServers(db);
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 19) {
+            try {
+                cachedCatalog = null;
+                db.execSQL("UPDATE providers SET models_json='[]' WHERE is_custom=0 AND (last_status='untested' OR last_status='') AND id IN ('gemini','google_oauth','openrouter','groq','anthropic','openai','deepseek','mistral')");
             } catch (Exception ignored) {}
         }
     }
@@ -488,14 +494,44 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         setSecret("prov_keys:" + providerId, arr.toString());
     }
 
+    public static List<String> parseMultiApiKeys(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        StringBuilder cleaned = new StringBuilder();
+        for (String line : raw.replace("\r", "\n").split("\n")) {
+            String s = line.replaceAll("^\\s*(?:\\d+[.)\\]\\-:]|[-*•])\\s+", "").trim();
+            if (!s.isEmpty()) {
+                if (cleaned.length() > 0) cleaned.append(',');
+                cleaned.append(s);
+            }
+        }
+        for (String part : cleaned.toString().split("[,;\\s]+")) {
+            String trimmed = part.replaceAll("^[\"']+|[\"']+$", "").trim();
+            if (trimmed.length() >= 4 && !out.contains(trimmed)) out.add(trimmed);
+        }
+        return out;
+    }
+
     public void addProviderKey(String providerId, String key) {
         ensureCatalogProviderInDb(providerId);
         List<String> list = getProviderKeys(providerId);
-        for (String part : key.split(",")) {
-            String trimmed = part.trim();
-            if (!trimmed.isEmpty() && !list.contains(trimmed)) list.add(trimmed);
+        for (String trimmed : parseMultiApiKeys(key)) {
+            if (!list.contains(trimmed)) list.add(trimmed);
         }
         setProviderKeys(providerId, list);
+    }
+
+    public JSONArray removeProviderKey(String providerId, int index) {
+        List<String> list = getProviderKeys(providerId);
+        if (index >= 0 && index < list.size()) {
+            list.remove(index);
+            setProviderKeys(providerId, list);
+        }
+        JSONArray masked = new JSONArray();
+        for (String k : list) {
+            masked.put(k.length() > 10 ? (k.substring(0, 6) + "..." + k.substring(k.length() - 4)) : "****");
+        }
+        return masked;
     }
 
     public String getSecret(String key) {
@@ -938,7 +974,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 cfg.put("last_latency_ms", c.getInt(c.getColumnIndexOrThrow("last_latency_ms")));
                 List<String> keys = getProviderKeys(pid);
                 String oauthTok = getSecret("oauth_token:" + pid);
+                JSONArray masked = new JSONArray();
+                for (String k : keys) {
+                    masked.put(k.length() > 10 ? (k.substring(0, 6) + "..." + k.substring(k.length() - 4)) : "****");
+                }
                 cfg.put("keys_count", keys.size());
+                cfg.put("keys_masked", masked);
                 cfg.put("oauth_connected", !oauthTok.isEmpty());
                 boolean isLocal = "local".equals(cfg.optString("auth_type"));
                 boolean isNoAuth = "none".equals(cfg.optString("auth_type"));
@@ -962,21 +1003,31 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             String pid = cp.optString("id");
             if (byId.containsKey(pid)) {
                 JSONObject existing = byId.get(pid);
-                // Only fall back to static catalog if DB has zero models for this provider (preserve live fetched & pruned lists)
-                if ((existing.optJSONArray("models") == null || existing.optJSONArray("models").length() == 0)
-                        && cp.optJSONArray("models") != null && cp.optJSONArray("models").length() > 0) {
-                    existing.put("models", cp.optJSONArray("models"));
-                    existing.put("models_count", cp.optJSONArray("models").length());
+                JSONArray curMods = existing.optJSONArray("models");
+                JSONArray catMods = cp.optJSONArray("models");
+                String lastSt = existing.optString("last_status", "");
+                int curLen = curMods != null ? curMods.length() : 0;
+                int catLen = catMods != null ? catMods.length() : 0;
+                boolean isDefaultStaleSeed = (curLen == 0)
+                        || (!existing.optBoolean("is_custom", false) && catLen > curLen && (curLen <= 3 || "untested".equals(lastSt) || lastSt.isEmpty()));
+                if (isDefaultStaleSeed && catLen > 0) {
+                    existing.put("models", catMods);
+                    existing.put("models_count", catLen);
                 }
                 continue;
             }
             JSONObject copy = new JSONObject(cp.toString());
             List<String> keys = getProviderKeys(pid);
+            JSONArray masked = new JSONArray();
+            for (String k : keys) {
+                masked.put(k.length() > 10 ? (k.substring(0, 6) + "..." + k.substring(k.length() - 4)) : "****");
+            }
             String oauthTok = getSecret("oauth_token:" + pid);
             copy.put("enabled", true);
             copy.put("is_custom", false);
             copy.put("last_status", "catalog");
             copy.put("keys_count", keys.size());
+            copy.put("keys_masked", masked);
             copy.put("oauth_connected", !oauthTok.isEmpty());
             copy.put("connected", !keys.isEmpty() || !oauthTok.isEmpty());
             copy.put("models_count", copy.optJSONArray("models") != null ? copy.optJSONArray("models").length() : 0);
@@ -998,7 +1049,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             JSONArray ms = s.optJSONArray("models");
             JSONArray top = new JSONArray();
             if (ms != null) {
-                for (int j = 0; j < Math.min(8, ms.length()); j++) top.put(ms.getJSONObject(j));
+                for (int j = 0; j < Math.min(12, ms.length()); j++) top.put(ms.getJSONObject(j));
                 s.put("models_count", ms.length());
             }
             s.put("models", top);
@@ -2221,6 +2272,123 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             }
         }
         return arr;
+    }
+
+    public int getMcpTotalCount() {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM mcp_servers", null)) {
+            if (c.moveToFirst()) return c.getInt(0);
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    private JSONObject hydrateMcpRow(Cursor c, Map<String, String> secMap, Map<String, String> probedMap) throws JSONException {
+        JSONObject o = cursorRowToJson(c);
+        String sid = o.optString("id");
+        String tok = resolveMcpTokenFromMap(secMap, sid);
+        String authType = o.optString("auth_type", "none");
+        boolean isBuiltin = "builtin".equals(o.optString("transport"));
+        boolean hasTok = !tok.isEmpty();
+        String pVal = probedMap.get("mcp_probed:" + sid);
+        boolean probedLive = isBuiltin || (pVal != null && !pVal.isEmpty() && ("none".equals(authType) || hasTok));
+        o.put("enabled", c.getInt(c.getColumnIndexOrThrow("enabled")) == 1);
+        o.put("has_token", hasTok);
+        o.put("probed_ready", probedLive);
+        o.put("signed_in", isBuiltin || hasTok || ("http".equals(o.optString("transport")) && "none".equals(authType) && probedLive));
+        JSONObject meta = cachedMcpMetaById != null ? cachedMcpMetaById.get(sid) : null;
+        if (meta != null) {
+            o.put("category", meta.optString("category", "ai"));
+            o.put("description", meta.optString("description", o.optString("name")));
+            o.put("pricing_tier", meta.optString("pricing_tier", "none".equals(o.optString("auth_type")) ? "free" : "freemium"));
+            o.put("icon_url", meta.optString("icon_url", ""));
+            o.put("curated", meta.optBoolean("curated", false));
+        } else {
+            o.put("category", "builtin".equals(o.optString("transport")) ? "builtin" : "custom");
+            o.put("description", o.optString("name"));
+            o.put("pricing_tier", "none".equals(o.optString("auth_type")) ? "free" : "freemium");
+            o.put("icon_url", "");
+            o.put("curated", true);
+        }
+        return o;
+    }
+
+    public JSONArray getBootstrapMcpSummaryJson() throws JSONException {
+        loadMcpCatalogFromAssets();
+        SQLiteDatabase db = getReadableDatabase();
+        Map<String, String> secMap = new HashMap<>();
+        try (Cursor sc = db.rawQuery(
+                "SELECT key, value FROM secrets WHERE key LIKE 'mcp_token:%' OR key LIKE 'oauth_token:%' OR key LIKE 'plat:%' OR key='oauth_scopes:google_oauth'", null)) {
+            while (sc.moveToNext()) secMap.put(sc.getString(0), sc.getString(1));
+        } catch (Exception ignored) {}
+        Map<String, String> probedMap = new HashMap<>();
+        try (Cursor pc = db.rawQuery(
+                "SELECT key, value FROM settings WHERE key LIKE 'mcp_probed:%'", null)) {
+            while (pc.moveToNext()) probedMap.put(pc.getString(0), pc.getString(1));
+        } catch (Exception ignored) {}
+        JSONArray arr = new JSONArray();
+        try (Cursor c = db.rawQuery("SELECT * FROM mcp_servers WHERE enabled=1 OR transport='builtin' OR id IN ('kaggle','colab','jarvis_ai','canva','figma','github','vercel','huggingface','context7','exa','deepwiki','gitmcp','firecrawl','hfspace_video','ootto','monetag') ORDER BY enabled DESC, transport ASC, id ASC LIMIT 240", null)) {
+            while (c.moveToNext()) {
+                arr.put(hydrateMcpRow(c, secMap, probedMap));
+            }
+        }
+        return arr;
+    }
+
+    public JSONArray listEnabledNonBuiltinMcpServers() throws JSONException {
+        loadMcpCatalogFromAssets();
+        SQLiteDatabase db = getReadableDatabase();
+        Map<String, String> secMap = new HashMap<>();
+        try (Cursor sc = db.rawQuery(
+                "SELECT key, value FROM secrets WHERE key LIKE 'mcp_token:%' OR key LIKE 'oauth_token:%' OR key LIKE 'plat:%' OR key='oauth_scopes:google_oauth'", null)) {
+            while (sc.moveToNext()) secMap.put(sc.getString(0), sc.getString(1));
+        } catch (Exception ignored) {}
+        Map<String, String> probedMap = new HashMap<>();
+        JSONArray arr = new JSONArray();
+        try (Cursor c = db.rawQuery("SELECT * FROM mcp_servers WHERE enabled=1 AND transport!='builtin' ORDER BY id ASC LIMIT 160", null)) {
+            while (c.moveToNext()) arr.put(hydrateMcpRow(c, secMap, probedMap));
+        }
+        return arr;
+    }
+
+    public String searchMcpCatalogJson(String query, String filterMode, int limit, int offset) {
+        try {
+            loadMcpCatalogFromAssets();
+            String q = query == null ? "" : query.trim().toLowerCase(Locale.US);
+            String fm = filterMode == null ? "all" : filterMode.trim();
+            JSONArray all = listMcpServers();
+            List<JSONObject> matches = new ArrayList<>();
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject m = all.getJSONObject(i);
+                String hay = (m.optString("name", "") + " " + m.optString("id", "") + " " + m.optString("description", "") + " " + m.optString("category", "") + " " + m.optString("command_or_url", "")).toLowerCase(Locale.US);
+                if (!q.isEmpty() && !hay.contains(q)) continue;
+                String authT = m.optString("auth_type", "none");
+                String tier = m.optString("pricing_tier", "none".equals(authT) ? "free" : "paid");
+                String tr = m.optString("transport", "http");
+                String sid = m.optString("id", "");
+                String cu = m.optString("command_or_url", "");
+                if ("daily_free".equals(fm) && !"daily_free".equals(tier)) continue;
+                if ("colab_kaggle".equals(fm) && !(hay.contains("kaggle") || hay.contains("colab") || hay.contains("jupyter") || hay.contains("notebook") || "kaggle".equals(sid) || "colab".equals(sid) || "companion_mcp".equals(tr))) continue;
+                if ("openapi".equals(fm) && !(sid.startsWith("openapi_") || cu.startsWith("openapi://"))) continue;
+                if ("hf".equals(fm) && !(sid.startsWith("hf_") || cu.contains("mcp-hfspace") || cu.startsWith("hfmodel://"))) continue;
+                if ("free".equals(fm) && !"free".equals(tier)) continue;
+                if ("paid".equals(fm) && !("paid".equals(tier) || "freemium".equals(tier) || !"none".equals(authT))) continue;
+                if ("video".equals(fm) && !(hay.contains("video") || hay.contains("image") || hay.contains("fal") || hay.contains("runway") || hay.contains("higgsfield") || hay.contains("pixverse") || hay.contains("heygen") || hay.contains("invideo") || hay.contains("varg") || hay.contains("pictory") || hay.contains("pollinations") || hay.contains("remotion") || hay.contains("hfspace") || hay.contains("zerogpu") || hay.contains("replicate") || hay.contains("luma") || hay.contains("kling") || hay.contains("veo") || hay.contains("minimax") || hay.contains("elevenlabs") || hay.contains("audio") || hay.contains("canva") || hay.contains("figma"))) continue;
+                if ("social".equals(fm) && !(hay.contains("social") || hay.contains("insta") || hay.contains("facebook") || hay.contains("meta") || hay.contains("youtube") || hay.contains("tiktok") || hay.contains("twitter") || hay.contains("reddit") || hay.contains("linkedin") || hay.contains("telegram") || hay.contains("whatsapp") || hay.contains("discord") || hay.contains("slack"))) continue;
+                if ("dev".equals(fm) && !("dev".equals(m.optString("category")) || "data".equals(m.optString("category")) || hay.contains("github") || hay.contains("vercel") || hay.contains("cloudflare") || hay.contains("supabase") || hay.contains("neon") || hay.contains("prisma") || hay.contains("postgres") || hay.contains("docker") || hay.contains("playwright") || hay.contains("linear") || hay.contains("gitmcp") || hay.contains("context7"))) continue;
+                if ("oauth".equals(fm) && "none".equals(authT)) continue;
+                if ("open".equals(fm) && !("http".equals(tr) && "none".equals(authT))) continue;
+                if ("stdio".equals(fm) && !"stdio".equals(tr)) continue;
+                if ("connected".equals(fm) && !m.optBoolean("signed_in", false)) continue;
+                if ("builtin".equals(fm) && !"builtin".equals(tr)) continue;
+                matches.add(m);
+            }
+            int off = Math.max(0, offset);
+            int lim = Math.max(1, Math.min(120, limit));
+            JSONArray slice = new JSONArray();
+            for (int i = off; i < Math.min(matches.size(), off + lim); i++) slice.put(matches.get(i));
+            return new JSONObject().put("ok", true).put("total", matches.size()).put("total_all", all.length()).put("items", slice).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"total\":0,\"items\":[]}";
+        }
     }
 
     public JSONObject getMcpServer(String sid) throws JSONException {

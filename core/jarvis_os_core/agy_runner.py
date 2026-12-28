@@ -66,6 +66,14 @@ def sync_agy_mcp_config(
             servers = data.get("mcpServers")
             if not isinstance(servers, dict):
                 servers = {}
+            # Prune unauthenticated broken OAuth video/SaaS entries previously injected (prevents 429 & 20s agy hangs)
+            for _stale_id in ("heygen", "invideo", "ghostviral", "varg", "varg_skills", "pictory", "stitch"):
+                _existing = servers.get(_stale_id)
+                if isinstance(_existing, dict):
+                    _hdrs = _existing.get("headers") if isinstance(_existing.get("headers"), dict) else {}
+                    _has_auth = any(str(v).strip() for v in _hdrs.values())
+                    if not _has_auth:
+                        servers.pop(_stale_id, None)
             servers["jarvis_os"] = {"serverUrl": mcp_endpoint, "disabled": False}
             for ent in mcp_entries or []:
                 if not isinstance(ent, dict):
@@ -74,9 +82,12 @@ def sync_agy_mcp_config(
                 tr = str(ent.get("transport") or "http").strip().lower()
                 cu = str(ent.get("command_or_url") or "").strip()
                 tok = str(ent.get("token") or "").strip()
+                auth_t = str(ent.get("auth_type") or "").strip().lower()
                 if not sid or not cu or tr == "builtin":
                     continue
                 if tr == "http" and cu.startswith(("http://", "https://")):
+                    if not tok and auth_t and auth_t != "none":
+                        continue
                     rec: dict[str, Any] = {"serverUrl": cu, "disabled": False}
                     if tok:
                         rec["headers"] = {"Authorization": f"Bearer {tok}"}
@@ -1037,11 +1048,16 @@ class AgyManager:
                             or (vault.get_platform_secret(sid) or {}).get("token")
                             or ""
                         )
-                    if m.get("curated") or bool(tok) or sid.startswith("mcp_"):
+                    tr_m = str(m.get("transport") or "http").lower()
+                    auth_m = str(m.get("auth_type") or "none").lower()
+                    if not tok and tr_m == "http" and auth_m != "none":
+                        continue
+                    if tok or auth_m == "none" or sid.startswith("mcp_"):
                         entries.append({
                             "id": sid,
                             "transport": m.get("transport", "http"),
                             "command_or_url": m.get("command_or_url", ""),
+                            "auth_type": auth_m,
                             "token": tok,
                         })
                     if len(entries) >= 48:

@@ -2484,5 +2484,100 @@ class V844GeckoViewHeadlessTests(unittest.TestCase):
             self.assertTrue(any(x["id"] == "us_flow_helper" and not x["enabled"] for x in toggled["items"]))
 
 
+class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
+    def test_v845_multikey_kaggle_group_mcp_prune_and_lazy_android_fixes(self) -> None:
+        import io
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from jarvis_os_core.agent import JarvisAgent
+        from jarvis_os_core.agy_runner import sync_agy_mcp_config
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.providers import ProviderClient, ProviderError
+        from jarvis_os_core.tools import call_kaggle_mcp
+        from jarvis_os_core.vault import SecretVault
+
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            vault = SecretVault(tdir / "vault.json")
+            db = JarvisDatabase(tdir / "jarvis.db")
+            vault.add_provider_key("groq", "1. gsk_testkeyone0000000000001\n2. gsk_testkeytwo0000000000002, gsk_testkeythr0000000000003")
+            keys = vault.get_provider_keys("groq")
+            self.assertEqual(len(keys), 3)
+            self.assertEqual(keys[0], "gsk_testkeyone0000000000001")
+            vault.remove_provider_key("groq", 1)
+            self.assertEqual(len(vault.get_provider_keys("groq")), 2)
+
+            # fetch_models should rotate across keys if Key #1 fails
+            client = ProviderClient(db=db, vault=vault)
+            calls: list[str] = []
+
+            def _fake_http(url: str, method: str = "GET", payload=None, headers=None, timeout: int = 20):
+                auth_h = (headers or {}).get("Authorization", "")
+                calls.append(auth_h)
+                if "gsk_testkeyone" in auth_h:
+                    raise ProviderError("HTTP 401 unauthorized", status_code=401, retriable=True)
+                return 200, {"data": [{"id": "llama-3.3-70b-versatile", "name": "Llama 3.3 70B"}]}, 42
+
+            with patch.object(client, "_http_json", side_effect=_fake_http):
+                f_res = client.fetch_models("groq")
+            self.assertTrue(f_res["ok"], f_res)
+            self.assertEqual(len(calls), 2)
+
+            # Unauthenticated OAuth MCP entries pruned from mcp_config.json while custom/authenticated kept
+            fake_home = tdir / "agy_home"
+            cfg_file = fake_home / ".gemini" / "config" / "mcp_config.json"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(json.dumps({
+                "mcpServers": {
+                    "keep_local": {"serverUrl": "http://127.0.0.1:9999/mcp"},
+                    "pictory": {"serverUrl": "https://mcp.pictory.ai/mcp"},
+                    "ghostviral": {"serverUrl": "https://ghostviralai.com/mcp"},
+                    "vercel": {"serverUrl": "https://mcp.vercel.com/", "headers": {"Authorization": "Bearer vck_ok"}},
+                }
+            }), encoding="utf-8")
+            sync_agy_mcp_config(home=fake_home, mcp_entries=[{"id": "pictory", "transport": "http", "command_or_url": "https://mcp.pictory.ai/mcp", "auth_type": "mcp_oauth", "token": ""}], bridge_url="http://127.0.0.1:18765/mcp")
+            synced = json.loads(cfg_file.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("keep_local", synced)
+            self.assertIn("vercel", synced)
+            self.assertNotIn("pictory", synced)
+            self.assertNotIn("ghostviral", synced)
+
+            # Kaggle mine=True uses group=profile instead of deprecated mine=true
+            seen_urls: list[str] = []
+
+            class _FakeKResp(io.BytesIO):
+                status = 200
+                headers: dict[str, str] = {}
+                def __enter__(self): return self
+                def __exit__(self, *a): self.close()
+
+            def _fake_urlopen(req, timeout=25):
+                seen_urls.append(str(req.full_url))
+                return _FakeKResp(b"[]")
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                kres = call_kaggle_mcp("tools/call", {"name": "kaggle_list_kernels", "arguments": {"mine": True}}, token="KGAT_test123")
+            self.assertTrue(kres["ok"], kres)
+            self.assertIn("group=profile", seen_urls[-1])
+            self.assertNotIn("mine=true", seen_urls[-1])
+
+            ag_src = JarvisAgent(db=db, vault=vault)._build_system_prompt({"id": "t", "title": "t"})
+            self.assertIn("ON-DEMAND TOOL DISCIPLINE", ag_src)
+
+        manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn("READ_MEDIA_IMAGES", manifest)
+        self.assertIn("READ_MEDIA_VIDEO", manifest)
+        self.assertIn('versionName="8.4.5"', manifest)
+        ui_html = (root / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Paste KGAT / Token", ui_html)
+        self.assertIn("removeProvKeyUi", ui_html)
+        db_java = (root / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisDbHelper.java").read_text(encoding="utf-8")
+        self.assertIn("getBootstrapMcpSummaryJson", db_java)
+        self.assertIn("searchMcpCatalogJson", db_java)
+        self.assertIn("parseMultiApiKeys", db_java)
+
+
 if __name__ == "__main__":
     unittest.main()

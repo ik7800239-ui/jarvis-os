@@ -96,6 +96,11 @@ public class GeckoBrowserEngine {
         final AtomicReference<JSONObject> result = new AtomicReference<>();
     }
 
+    private final Object initLock = new Object();
+    private volatile boolean initialized = false;
+    private volatile boolean initializing = false;
+    private final CountDownLatch initLatch = new CountDownLatch(1);
+
     public GeckoBrowserEngine(Context ctx, JarvisDbHelper db, Handler mainHandler, Listener listener) {
         this.appCtx = ctx.getApplicationContext();
         this.db = db;
@@ -103,7 +108,23 @@ public class GeckoBrowserEngine {
         this.listener = listener;
         this.geckoView = new GeckoView(ctx);
         this.geckoView.setVisibility(View.GONE);
-        initEngineOnMain();
+        // Defer heavy GeckoRuntime/WebExtension boot off MainActivity.onCreate() so UI opens immediately (<1s)
+        this.mainHandler.postDelayed(this::ensureInitializedAsync, 2500L);
+    }
+
+    private void ensureInitializedAsync() {
+        if (initialized || initializing) return;
+        mainHandler.post(this::initEngineOnMain);
+    }
+
+    private boolean ensureInitializedSync(int waitMs) {
+        if (initialized) return true;
+        ensureInitializedAsync();
+        try {
+            return initLatch.await(waitMs, TimeUnit.MILLISECONDS) && initialized;
+        } catch (InterruptedException e) {
+            return initialized;
+        }
     }
 
     public GeckoView getView() {
@@ -135,6 +156,10 @@ public class GeckoBrowserEngine {
     }
 
     private void initEngineOnMain() {
+        synchronized (initLock) {
+            if (initialized || initializing) return;
+            initializing = true;
+        }
         try {
             if (sRuntime == null) {
                 GeckoRuntimeSettings.Builder rb = new GeckoRuntimeSettings.Builder()
@@ -205,8 +230,12 @@ public class GeckoBrowserEngine {
                     }, err -> {
                         if (listener != null) listener.onConsoleLog("ERROR: Built-in WebExtension init failed: " + err);
                     });
+            initialized = true;
         } catch (Throwable t) {
             if (listener != null) listener.onConsoleLog("ERROR: GeckoView init failed: " + t.getMessage());
+        } finally {
+            initializing = false;
+            initLatch.countDown();
         }
     }
 
@@ -365,6 +394,7 @@ public class GeckoBrowserEngine {
 
     public void showVisibleBrowser(boolean visible, String url) {
         mainHandler.post(() -> {
+            if (visible && !initialized) initEngineOnMain();
             isVisibleShown = visible;
             geckoView.setVisibility(visible ? View.VISIBLE : View.GONE);
             try {
@@ -423,6 +453,7 @@ public class GeckoBrowserEngine {
 
     public String runBrowserAction(String op, String url, String ref, String text, String script) {
         try {
+            ensureInitializedSync(8000);
             boolean useVisible = isVisibleShown && !"headless".equalsIgnoreCase(ref);
             GeckoSession targetSession = useVisible ? visibleSession : headlessSession;
             if (targetSession == null) {
@@ -618,6 +649,7 @@ public class GeckoBrowserEngine {
 
     public JSONObject installExtensionOrUserscript(String nameOrSource, String codeOrUrl) {
         try {
+            ensureInitializedSync(8000);
             String src = codeOrUrl == null ? "" : codeOrUrl.trim();
             String nm = nameOrSource == null ? "" : nameOrSource.trim();
             if (src.isEmpty()) src = nm;

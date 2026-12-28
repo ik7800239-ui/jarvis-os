@@ -191,13 +191,22 @@ class JarvisAgent:
                     continue
                 cu = str(m.get("command_or_url") or "")
                 tok = self._resolve_sync_token(sid, cu)
-                if sid in auto_ids or m.get("curated") or bool(tok) or sid.startswith("mcp_"):
+                meta_m: dict[str, Any] = {}
+                try:
+                    meta_m = json.loads(m.get("env_json") or "{}")
+                except Exception:
+                    meta_m = {}
+                auth_m = str(meta_m.get("auth_type") or m.get("auth_type") or "none").lower()
+                if not tok and m.get("transport", "http") == "http" and auth_m != "none":
+                    continue
+                if bool(tok) or auth_m == "none" or sid.startswith("mcp_"):
                     seen.add(sid)
                     prio = (0 if sid in auto_ids else 10) + (0 if tok else 20) + (0 if m.get("curated") else 30)
                     scored.append((prio, {
                         "id": sid,
                         "transport": str(m.get("transport") or "http"),
                         "command_or_url": cu,
+                        "auth_type": auth_m,
                         "token": tok,
                     }))
             scored.sort(key=lambda pair: pair[0])
@@ -270,6 +279,7 @@ class JarvisAgent:
             f"When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is ready for automatic use whenever relevant. "
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
+            "ON-DEMAND TOOL DISCIPLINE: Do NOT eagerly analyze, scan projects, run commands, or run verification checks automatically unless the user explicitly asks you to analyze, verify, inspect, build, edit, search, browse, or execute something. For normal questions/chat, just stay aware tools exist and reply cleanly.\n"
             f"When the user pastes ANY YouTube/video/website link, short clip, image, or small file/snippet and says 'iski tarah bana' / 'copy this', deeply study its extracted transcript/description/palette/layout/content and build a complete working original implementation matching their request.\n"
             f"{anchor_block}{custom_rules_block}{auto_cap_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
@@ -445,7 +455,21 @@ class JarvisAgent:
 
         active_provider = thread["active_provider"]
         active_model = thread["active_model"]
-        auto_caps = self._auto_activate_relevant_capabilities(user_text)
+        low_u = (user_text or "").lower()
+        wants_tools_now = bool(
+            "http://" in low_u or "https://" in low_u
+            or any(ext in low_u for ext in (".py", ".js", ".ts", ".json", ".java", ".html", ".css", ".md", ".txt", ".sh", ".apk", "/sdcard", "~/"))
+            or any(kw in low_u for kw in (
+                "file", "code", "repo", "edit", "write", "create", "update", "add", "delete", "remove", "fix",
+                "build", "test", "verify", "analyze", "analyse", "inspect", "audit", "debug", "refactor",
+                "check", "run", "cmd", "command", "terminal", "shell", "search", "web", "browse", "browser",
+                "video", "image", "photo", "audio", "voice", "watermark", "mcp", "skill", "plugin", "install",
+                "social", "insta", "youtube", "schedule", "kaggle", "colab", "upload", "download", "script",
+                "list", "read", "open", "save", "sync", "export", "clone", "fetch", "crawl", "scrape", "deploy",
+                "bana", "banao", "kar", "karo", "dekho", "kholo", "laga",
+            ))
+        )
+        auto_caps = self._auto_activate_relevant_capabilities(user_text) if wants_tools_now else {"skills": [], "mcps": []}
         if auto_caps.get("skills") or auto_caps.get("mcps"):
             ac_bits: list[str] = []
             if auto_caps.get("skills"):
@@ -572,7 +596,7 @@ class JarvisAgent:
                 thread_id=thread_id,
                 canonical_messages=history,
                 system_prompt=sys_prompt,
-                tool_schemas=[*CORE_TOOL_SCHEMAS, *load_dynamic_tool_schemas()],
+                tool_schemas=([*CORE_TOOL_SCHEMAS, *load_dynamic_tool_schemas()] if wants_tools_now else []),
                 preferred_provider=active_provider,
                 preferred_model=active_model,
                 rolling_digest=cp.get("rolling_digest", ""),

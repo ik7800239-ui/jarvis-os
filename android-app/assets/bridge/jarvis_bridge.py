@@ -714,6 +714,12 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
             servers = data.get("mcpServers")
             if not isinstance(servers, dict):
                 servers = {}
+            for _stale_id in ("heygen", "invideo", "ghostviral", "varg", "varg_skills", "pictory", "stitch"):
+                _existing = servers.get(_stale_id)
+                if isinstance(_existing, dict):
+                    _hdrs = _existing.get("headers") if isinstance(_existing.get("headers"), dict) else {}
+                    if not any(str(v).strip() for v in _hdrs.values()):
+                        servers.pop(_stale_id, None)
             hf_shared_tok = ""
             for ent in merged_mcps:
                 if str(ent.get("id") or "").strip() == "huggingface" and str(ent.get("token") or "").strip():
@@ -725,11 +731,14 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
                 tr = str(ent.get("transport") or "http").strip().lower()
                 cu = str(ent.get("command_or_url") or "").strip()
                 tok = str(ent.get("token") or "").strip()
+                auth_t = str(ent.get("auth_type") or "").strip().lower()
                 if not tok and hf_shared_tok and ("hf" in sid or "mcp-hfspace" in cu or "huggingface" in cu):
                     tok = hf_shared_tok
                 if not sid or not cu or tr == "builtin":
                     continue
                 if tr == "http" and cu.startswith(("http://", "https://")):
+                    if not tok and auth_t and auth_t != "none":
+                        continue
                     rec: dict[str, Any] = {"serverUrl": cu, "disabled": False}
                     if tok:
                         rec["headers"] = {"Authorization": f"Bearer {tok}"}
@@ -806,7 +815,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.4",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.5",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -819,7 +828,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.4"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.5"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2128,8 +2137,8 @@ def prepare_mcp_oauth_standalone(
     www_auth = ""
     init_ok = False
     try:
-        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.4"}}}).encode("utf-8")
-        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.4"}, method="POST")
+        init_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "jarvis-os", "version": "8.4.5"}}}).encode("utf-8")
+        req = urllib.request.Request(server_url, data=init_body, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "JarvisOS/8.4.5"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             if r.status < 300:
                 init_ok = True
@@ -2150,7 +2159,7 @@ def prepare_mcp_oauth_standalone(
     prm_urls.extend([f"{origin}/.well-known/oauth-protected-resource{path_part}", f"{origin}/.well-known/oauth-protected-resource"])
     for pu in prm_urls:
         try:
-            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}), timeout=8) as r:
+            with urllib.request.urlopen(urllib.request.Request(pu, headers={"Accept": "application/json", "User-Agent": "JarvisOS/8.4.5"}), timeout=8) as r:
                 d = json.loads(r.read().decode("utf-8"))
                 if isinstance(d, dict) and d.get("authorization_servers"):
                     prm = d
@@ -2250,7 +2259,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
             env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.4", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.5", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2537,7 +2546,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.4.4"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.5"},
                     },
                 })
                 return

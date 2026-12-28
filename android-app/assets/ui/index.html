@@ -1145,6 +1145,7 @@ function boot() {
     state.cloud_auth = d.cloud_auth || state.cloud_auth;
     state.agents = (d.agents && d.agents.length) ? d.agents : DEFAULT_AGENTS;
     state.mcp_servers = d.mcp_servers || [];
+    state.mcp_total_count = d.mcp_total_count || state.mcp_servers.length;
     state.saved_accounts = d.saved_accounts || [];
     state.skills = d.skills || [];
     state.slash_commands = d.slash_commands || [];
@@ -1169,11 +1170,10 @@ function boot() {
   updateDrawerCloudLabel();
   try { const rawAd = callBridge("getAdsStatusJson"); if (rawAd) window._adsStatus = JSON.parse(rawAd); } catch(e) {}
   renderDrawerSponsorCard();
-  callBridge("probeTerminalCapsAsync");
-  callBridge("getAgyStatusAsync", false);
-  if (!state.threads.length) {
-    setTimeout(() => { callBridge("importAntigemChatsAsync", "42488330-248e-4dc9-bde8-9c223097e35a", true); }, 450);
-  }
+  // Defer optional bridge/CLI capability checks cleanly after first UI paint; never auto-scrape chats on boot.
+  setTimeout(() => {
+    try { callBridge("getAgyStatusAsync", false); } catch(e) {}
+  }, 1500);
 }
 
 let _antigemManualSync = false;
@@ -2696,8 +2696,9 @@ function renderModelCatalogList(query) {
               const picked = p.id === curP && m.id === curM;
               html += `<button class="btn-ghost ${picked ? 'picked' : ''}" style="width:100%;justify-content:space-between;margin-bottom:6px" onclick="selectModel('${p.id}','${esc(m.id)}')"><span class="model-name-cut">${esc(m.name || m.id)}</span><span style="font-size:11.5px;color:${picked?'#34D399':'var(--muted)'}">${picked ? 'Selected' : 'Select'}</span></button>`;
             });
-            if (mods.length > 12) {
-              html += `<button class="btn-ghost" style="width:100%;margin-top:2px" onclick="showProvModelsModal('${p.id}')">Show All ${mods.length} Models</button>`;
+            const totMods = p.models_count || mods.length;
+            if (totMods > mods.length || mods.length > 8) {
+              html += `<button class="btn-ghost" style="width:100%;margin-top:2px" onclick="showProvModelsModal('${p.id}')">Show All ${totMods} Models</button>`;
             }
           }
           html += `</div>`;
@@ -2810,7 +2811,7 @@ function renderSettingsHome() {
       {id:"jarvis_voice", ic:ico("mic",18,"#10B981"), bg:"rgba(16,185,129,0.18)", name:"Jarvis Voice", val:voiceOn ? "On" : "Off", dot:voiceOn && !!perm.mic_granted}
     ],
     [
-      {id:"plugins", ic:ico("puzzle",18,"#F59E0B"), bg:"rgba(245,158,11,0.18)", name:"MCP Servers & OAuth", val:(state.mcp_servers||[]).length + "+ MCP • " + enabledMcpCount + " ON", dot:enabledMcpCount > 0},
+      {id:"plugins", ic:ico("puzzle",18,"#F59E0B"), bg:"rgba(245,158,11,0.18)", name:"MCP Servers & OAuth", val:(state.mcp_total_count || (state.mcp_servers||[]).length).toLocaleString() + "+ MCP • " + enabledMcpCount + " ON", dot:enabledMcpCount > 0},
       {id:"skills_plugins", ic:ico("sparkle",18,"#FACC15"), bg:"rgba(250,204,21,0.16)", name:"Skills & Plugins", val:(skSt.total||13997).toLocaleString() + "+ • " + (state.skills||[]).length + " ON", dot:(state.skills||[]).length > 0},
       {id:"commands_perms", ic:ico("sliders",18,"#10B981"), bg:"rgba(16,185,129,0.16)", name:"Commands & Permissions", val:(state.settings.command_permission_mode === "restricted" ? "Restricted" : (state.settings.command_permission_mode === "ask" ? "Ask" : "Auto-run")), dot:(state.settings.command_permission_mode || "auto_run") !== "restricted"},
       {id:"slash", ic:ico("bolt",18,"#FACC15"), bg:"rgba(250,204,21,0.18)", name:"Slash Commands", val:(state.slash_commands||[]).length + " cmds"},
@@ -3347,12 +3348,20 @@ function openDetail(id, title) {
     return;
   } else if (id === "commands_perms") {
     const pm = state.settings.command_permission_mode || "auto_run";
+    const autoVer = state.settings.auto_verify_gate === "1";
     html += `<div class="sub-card"><b>Shell &amp; Tool Permission Policy</b>
       <div style="font-size:12px;color:var(--muted);margin:4px 0 10px">Controls whether AI agent can run terminal shell commands automatically.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${[["auto_run","Auto-run"],["ask","Ask Before Shell"],["restricted","Restricted (Disable Shell)"]].map(([k,lbl]) =>
           `<button class="${pm===k?'btn-ind':'btn-ghost'}" onclick="state.settings.command_permission_mode='${k}';callBridge('saveSetting','command_permission_mode','${k}');renderSettingsHome();openDetail('commands_perms','Commands & Permissions')">${lbl}</button>`
         ).join("")}
+      </div>
+      <div class="s-row" style="padding:12px 0 2px;border-top:1px solid var(--border);margin-top:12px">
+        <span class="s-name">Auto-Verify After Edits <span style="font-size:11px;color:var(--muted)">(Off = Verify/Analyze only when you ask)</span></span>
+        <label class="switch"><input type="checkbox" ${autoVer ? "checked" : ""} onchange="state.settings.auto_verify_gate=this.checked?'1':'0';callBridge('saveSetting','auto_verify_gate',this.checked?'1':'0')"><span class="slider"></span></label>
+      </div>
+      <div class="s-row" style="padding:8px 0;border:none">
+        <span class="s-name">Photos &amp; Videos Media Access: <b>${perm.media_granted ? 'Granted ✅' : 'Check Android Permissions'}</b></span>
       </div>
     </div>`;
   } else if (id === "slash") {
@@ -3455,7 +3464,7 @@ function openDetail(id, title) {
   } else if (id === "plugins" || id === "mcp") {
     window._mcpSelectedIds = window._mcpSelectedIds || new Set();
     const mcps = state.mcp_servers || [];
-    const totalMcpCnt = mcps.length;
+    const totalMcpCnt = state.mcp_total_count || mcps.length;
     const connectedMcpCnt = mcps.filter(m => m.signed_in).length;
     const dailyFreeCnt = mcps.filter(m => (m.pricing_tier || "") === "daily_free").length;
     const openapiCnt = mcps.filter(m => String(m.id || "").startsWith("openapi_") || String(m.command_or_url || "").startsWith("openapi://")).length;
@@ -4119,7 +4128,21 @@ function renderMcpCards(filterMode, resetPage) {
   const root = document.getElementById("mcpCardsRoot");
   if (!root) return;
   const q = (document.getElementById("mcpSearchIn") ? document.getElementById("mcpSearchIn").value : "").trim().toLowerCase();
-  const list = (state.mcp_servers || []).filter(m => {
+  let list = null;
+  let totalFiltered = 0;
+  try {
+    const rawCat = callBridge("searchMcpCatalog", q, filterMode || "all", window._mcpShowLimit, 0);
+    if (rawCat) {
+      const parsedCat = JSON.parse(rawCat);
+      if (parsedCat && parsedCat.ok && Array.isArray(parsedCat.items)) {
+        list = parsedCat.items;
+        totalFiltered = parsedCat.total || list.length;
+        if (parsedCat.total_all) state.mcp_total_count = parsedCat.total_all;
+      }
+    }
+  } catch(e) {}
+  if (!list) {
+    list = (state.mcp_servers || []).filter(m => {
     const hay = `${m.name||""} ${m.id||""} ${m.description||""} ${m.category||""} ${m.command_or_url||""}`.toLowerCase();
     if (q && !hay.includes(q)) return false;
     const tier = m.pricing_tier || (!m.auth_type || m.auth_type === "none" ? "free" : "paid");
@@ -4138,7 +4161,9 @@ function renderMcpCards(filterMode, resetPage) {
     if (filterMode === "connected") return !!m.signed_in;
     if (filterMode === "builtin") return m.transport === "builtin";
     return true;
-  });
+    });
+    totalFiltered = list.length;
+  }
   const slice = list.slice(0, window._mcpShowLimit);
   window._mcpSelectedIds = window._mcpSelectedIds || new Set();
   let outHtml = slice.map(m => {
@@ -4215,20 +4240,21 @@ function renderMcpCards(filterMode, resetPage) {
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
         <button class="btn-ind" onclick="${m.transport === "stdio" ? `probeMcpNow('${esc(m.id)}')` : `connectMcpAuthUi('${esc(m.id)}')`}">${primaryLabel}</button>
         ${isColab ? `<button class="btn-ghost" onclick="copyColabCellScript('${esc(m.id)}')">📋 Copy 1-Cell Script</button>` : ""}
-        ${(isAuth || m.has_token) ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">${isColab ? "Paste Tunnel URL" : "Switch / Token"}</button>` : ""}
+        ${(isAuth || m.has_token) ? `<button class="btn-ghost" onclick="document.getElementById('mcptok-${m.id}').style.display='block'">${isColab ? "Paste Tunnel URL" : (isKaggle ? "Paste KGAT / Token" : "Switch / Token")}</button>` : ""}
         ${!isCompanion ? `<button class="btn-ghost" onclick="cloneMcpAccountUi('${esc(m.id)}','${esc(m.name)}')">+ Add Account</button>` : `<button class="btn-ghost" onclick="callBridge('openJarvisAiApp')">Open JARVIS AI</button>`}
         ${(m.has_token || m.probed_ready || isConnected) ? `<button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(251,113,133,0.35)" onclick="disconnectMcpUi('${esc(m.id)}')">Disconnect</button>` : ""}
         <button class="btn-ghost" onclick="probeMcpNow('${esc(m.id)}')">Probe Tools</button>
       </div>
-      <div id="mcptok-${m.id}" style="display:none;margin-top:8px">
+      <div id="mcptok-${m.id}" style="display:${(isKaggle && !m.has_token) ? 'block' : 'none'};margin-top:8px">
+        ${isKaggle ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap"><span style="font-size:11.5px;color:#93C5FD">Kaggle Bearer Token (KGAT_...) or kaggle.json:</span><button class="btn-ghost" style="padding:4px 8px;font-size:11px" onclick="callBridge('openInExternalBrowser','https://www.kaggle.com/settings/api')">Get Token (kaggle.com/settings/api) &nearr;</button></div>` : ""}
         ${isColab ? `<div id="colabpre-${m.id}" style="display:none;margin-bottom:6px;padding:8px;border-radius:8px;background:rgba(4,8,20,0.8);border:1px solid var(--border);font-family:monospace;font-size:10.5px;white-space:pre-wrap;word-break:break-all;color:#A5F3FC"></div>` : ""}
-        <input id="mcptokin-${m.id}" class="field" type="${isColab ? 'text' : 'password'}" placeholder="${isColab ? 'Paste live Colab URL (https://...trycloudflare.com/mcp)...' : (isKaggle ? 'Paste KGAT_... API Token or kaggle.json JSON...' : `Paste ${esc(m.name)} API Key / Token (or Redirect URL ?code=...)...`)}" />
-        <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">${isColab ? 'Save Colab Tunnel URL' : 'Save Token'}</button>
+        <input id="mcptokin-${m.id}" class="field" type="${(isColab || isKaggle) ? 'text' : 'password'}" placeholder="${isColab ? 'Paste live Colab URL (https://...trycloudflare.com/mcp)...' : (isKaggle ? 'Paste KGAT_... Bearer Token or kaggle.json JSON...' : `Paste ${esc(m.name)} API Key / Token (or Redirect URL ?code=...)...`)}" />
+        <button class="btn-ind" onclick="saveMcpTok('${esc(m.id)}')">${isColab ? 'Save Colab Tunnel URL' : (isKaggle ? 'Save KGAT Token' : 'Save Token')}</button>
       </div>` : ""}
     </div>`;
   }).join("");
-  if (list.length > slice.length) {
-    outHtml += `<button class="btn-ghost" style="width:100%;margin-top:6px" onclick="window._mcpShowLimit+=60;renderMcpCards(window._mcpFilterMode,false)">Load More (${list.length - slice.length} remaining of ${list.length})</button>`;
+  if (totalFiltered > slice.length) {
+    outHtml += `<button class="btn-ghost" style="width:100%;margin-top:6px" onclick="window._mcpShowLimit+=60;renderMcpCards(window._mcpFilterMode,false)">Load More (${totalFiltered - slice.length} remaining of ${totalFiltered})</button>`;
   }
   if (q && list.length < 10) {
     outHtml += `<button class="btn-ind" style="width:100%;margin-top:8px" onclick="searchLiveMcpNow()">🌐 Search 1M+ Live Universe (HF Spaces/Models, GitHub, Docker, npm, PyPI &amp; Official MCP) for &quot;${esc(q)}&quot;</button>`;
@@ -4672,10 +4698,11 @@ function renderProviderCatalogList(query) {
       ${providerSvg(p.id, 36)}
       <div style="flex:1;min-width:0">
         <b>${esc(p.name)}</b>
-        <div id="pst-${p.id}" style="font-size:12px;color:var(--muted)">${p.connected ? "Connected (" + (p.keys_count||1) + ")" : "Pre-Listed"} • ${(p.models_count || (p.models||[]).length)} models</div>
+        <div id="pst-${p.id}" style="font-size:12px;color:var(--muted)">${p.connected ? "Connected (" + (p.keys_count||1) + " key" + ((p.keys_count||1)>1?"s":"") + ")" : "Pre-Listed"} • ${(p.models_count || (p.models||[]).length)} models</div>
       </div>
       <button class="btn-ind" onclick="document.getElementById('pinl-${p.id}').style.display='block'">API Key</button>
     </div>
+    ${(p.keys_masked && p.keys_masked.length) ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">${p.keys_masked.map((km, ki) => `<span style="font-size:11px;background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.28);color:#A7F3D0;padding:2px 7px;border-radius:8px;display:inline-flex;align-items:center;gap:5px">Key #${ki+1}: ${esc(km)} <b style="cursor:pointer;color:#FDA4AF" onclick="removeProvKeyUi('${esc(p.id)}',${ki})">&times;</b></span>`).join("")}</div>` : ""}
     <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
       <button class="btn-ghost" onclick="testProv('${p.id}')">Test</button>
       <button class="btn-ghost" onclick="loadProvModels('${p.id}')">Sync Live</button>
@@ -4684,10 +4711,29 @@ function renderProviderCatalogList(query) {
       ${String(p.auth_type || "").includes("oauth") ? `<button class="btn-ind" onclick="launchExternalAuth('${p.id}')">Sign In (Default Browser)</button>` : ""}
     </div>
     <div id="pinl-${p.id}" style="display:none;margin-top:8px">
-      <input id="pkey-${p.id}" class="field" type="password" placeholder="Paste ${esc(p.name)} API Key(s)..." />
-      <button class="btn-ind" onclick="saveProvKey('${p.id}')">Save Key &amp; Auto-Load</button>
+      <textarea id="pkey-${p.id}" class="field" rows="2" placeholder="Paste 1 or multiple ${esc(p.name)} API Key(s) (comma or newline separated)..."></textarea>
+      <button class="btn-ind" onclick="saveProvKey('${p.id}')">Save Key(s) &amp; Auto-Load</button>
     </div>
   </div>`).join("") || `<div class="sub-card">No matching provider found for "${esc(query)}".</div>`;
+}
+
+function removeProvKeyUi(pid, idx) {
+  callBridge("removeProviderKey", pid, idx);
+  const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); }
+  renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
+}
+
+function filterProvModal(q) {
+  const wrap = document.getElementById("provModalItems");
+  if (!wrap || !window._provModalData) return;
+  const { pid, pname, connected, mods } = window._provModalData;
+  const term = (q || "").trim().toLowerCase();
+  const matched = term ? mods.filter(m => (String(m.id || "") + " " + String(m.name || "")).toLowerCase().includes(term)) : mods;
+  wrap.innerHTML = (matched.slice(0, 220).map(m => `
+    <button class="btn-ghost" style="width:100%;justify-content:space-between;margin-bottom:6px" onclick="${connected ? `selectModel('${esc(pid)}','${esc(m.id)}')` : `connectProviderFromPicker('${esc(pid)}','${esc(pname)}')`}">
+      <span class="model-name-cut">${esc(m.name || m.id)}</span>
+      <span style="font-size:11px;color:${connected?'#34D399':'#FBBF24'}">${Math.round((m.context||65536)/1024)}k • ${connected ? 'Select' : 'Need Key'}</span>
+    </button>`).join("") || `<div class="sub-card">No matching models.</div>`);
 }
 
 function showProvModelsModal(pid) {
@@ -4703,6 +4749,7 @@ function showProvModelsModal(pid) {
       }
     } catch(e) {}
   }
+  window._provModalData = { pid, pname, connected, mods };
   document.getElementById("sheetTitle").textContent = `${pname} (${mods.length} Models)`;
   const banner = !connected
     ? `<div class="sub-card" style="border-color:rgba(245,158,11,0.45);margin-bottom:10px">
@@ -4711,17 +4758,18 @@ function showProvModelsModal(pid) {
          <button class="btn-ind" style="width:100%" onclick="connectProviderFromPicker('${esc(pid)}','${esc(pname)}')">Add ${esc(pname)} API Key</button>
        </div>`
     : "";
-  document.getElementById("sheetBody").innerHTML = banner + (mods.slice(0, 120).map(m => `
-    <button class="btn-ghost" style="width:100%;justify-content:space-between;margin-bottom:6px" onclick="${connected ? `selectModel('${esc(pid)}','${esc(m.id)}')` : `connectProviderFromPicker('${esc(pid)}','${esc(pname)}')`}">
-      <span class="model-name-cut">${esc(m.name || m.id)}</span>
-      <span style="font-size:11px;color:${connected?'#34D399':'#FBBF24'}">${Math.round((m.context||65536)/1024)}k • ${connected ? 'Select' : 'Need Key'}</span>
-    </button>`).join("") || `<div class="sub-card">No models listed.</div>`);
+  document.getElementById("sheetBody").innerHTML = banner
+    + `<input id="provModalSearch" class="field" placeholder="Filter ${mods.length} ${esc(pname)} models (e.g. gemini, flash, pro, free)..." oninput="filterProvModal(this.value)" />`
+    + `<div id="provModalItems"></div>`;
+  filterProvModal("");
   document.getElementById("bottomSheet").classList.add("open");
 }
 
 function saveProvKey(pid) {
   const v = document.getElementById("pkey-" + pid).value.trim(); if (!v) return;
   callBridge("saveProviderKeys", pid, v); document.getElementById("pkey-" + pid).value = "";
+  const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); }
+  renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
   loadProvModels(pid);
 }
 function saveCustomProv() {
@@ -4732,7 +4780,8 @@ function testProv(pid) { document.getElementById("pst-" + pid).textContent = "Te
 function loadProvModels(pid) { document.getElementById("pst-" + pid).textContent = "Loading /models..."; callBridge("loadModelsAsync", pid); }
 window.onProviderTested = function(pid, res) {
   const el = document.getElementById("pst-" + pid);
-  if (el) el.textContent = res.ok ? `Connected (${res.latency_ms}ms • ${res.models_count} models)` : ("Error: " + res.message);
+  const errTxt = (res && res.message) ? res.message : "Connection / Timeout error (check API key or network)";
+  if (el) el.textContent = (res && res.ok) ? `Connected (${res.latency_ms}ms • ${res.models_count} models)` : ("Error: " + errTxt);
   const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); }
 };
 window.onModelsLoaded = window.onProviderTested;

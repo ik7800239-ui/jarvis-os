@@ -172,7 +172,9 @@ class JarvisDesktopBridge:
             "toggleBrowserExtension": self.toggle_browser_extension,
             "installGitToolAsync": self.install_git_tool_async,
             "saveProviderKeys": self.save_provider_keys,
+            "removeProviderKey": self.remove_provider_key,
             "searchCatalog": self.search_catalog,
+            "searchMcpCatalog": self.search_mcp_catalog,
             "getProviderModels": self.get_provider_models,
             "addCustomProvider": self.add_custom_provider,
             "testProviderAsync": self.test_provider_async,
@@ -344,9 +346,11 @@ class JarvisDesktopBridge:
         last_st = str(p.get("last_status") or "")
         connected = bool(keys or oauth_ok or (is_local and "connected" in last_st.lower()))
         mods = p.get("models") or p.get("fallback_models") or []
+        masked = [f"{k[:6]}...{k[-4:]}" if len(k) > 10 else "****" for k in keys]
         return {
             **p,
             "keys_count": len(keys),
+            "keys_masked": masked,
             "oauth_connected": oauth_ok,
             "connected": connected,
             "models_count": len(mods),
@@ -360,7 +364,7 @@ class JarvisDesktopBridge:
             if not (p["connected"] or p.get("is_custom") or idx < 40):
                 continue
             mods = p.get("models") or []
-            p["models"] = mods[:8]
+            p["models"] = mods[:12]
             slim.append(p)
         return slim
 
@@ -459,13 +463,19 @@ class JarvisDesktopBridge:
         settings.setdefault("desktop_platform", "linux")
         settings["jarvis_os_version"] = __version__
         perms = self._permissions_dict()
+        all_mcps = self._enriched_mcp_servers()
+        slim_mcps = [
+            m for idx, m in enumerate(all_mcps)
+            if m.get("transport") == "builtin" or m.get("enabled") or m.get("has_token") or m.get("signed_in") or idx < 220
+        ]
         payload = {
             "ok": True,
             "settings": settings,
             "providers": self._bootstrap_providers_summary(),
             "catalog_stats": get_catalog_stats(),
             "agents": self._enriched_agents(),
-            "mcp_servers": self._enriched_mcp_servers(),
+            "mcp_servers": slim_mcps,
+            "mcp_total_count": len(all_mcps),
             "saved_accounts": self.db.list_saved_accounts(),
             "skills": self.db.list_skills(),
             "skills_catalog_stats": get_skills_catalog_summary().get("stats", {}),
@@ -741,9 +751,46 @@ class JarvisDesktopBridge:
         pid = str(provider_id or "").strip()
         if not pid:
             return
-        parts = [x.strip() for x in str(raw_keys or "").replace("\r", "\n").replace(",", "\n").splitlines() if x.strip()]
-        for k in parts:
-            self.vault.add_provider_key(pid, k)
+        self.vault.add_provider_key(pid, str(raw_keys or ""))
+
+    def remove_provider_key(self, provider_id: str = "", index: int = 0) -> str:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return "[]"
+        return json.dumps(self.vault.remove_provider_key(pid, int(index)), ensure_ascii=False)
+
+    def search_mcp_catalog(self, query: str = "", filter_mode: str = "all", limit: int = 60, offset: int = 0) -> str:
+        q = str(query or "").strip().lower()
+        fm = str(filter_mode or "all").strip()
+        all_m = self._enriched_mcp_servers()
+        out = []
+        for m in all_m:
+            hay = f"{m.get('name','')} {m.get('id','')} {m.get('description','')} {m.get('category','')} {m.get('command_or_url','')}".lower()
+            if q and q not in hay:
+                continue
+            auth_t = str(m.get("auth_type") or "none")
+            tier = str(m.get("pricing_tier") or ("free" if auth_t == "none" else "paid"))
+            tr = str(m.get("transport") or "http")
+            sid = str(m.get("id") or "")
+            cu = str(m.get("command_or_url") or "")
+            if fm == "daily_free" and tier != "daily_free": continue
+            if fm == "colab_kaggle" and not any(k in hay for k in ("kaggle", "colab", "jupyter", "notebook")) and sid not in ("kaggle", "colab") and tr != "companion_mcp": continue
+            if fm == "openapi" and not sid.startswith("openapi_") and not cu.startswith("openapi://"): continue
+            if fm == "hf" and not sid.startswith("hf_") and "mcp-hfspace" not in cu and not cu.startswith("hfmodel://"): continue
+            if fm == "free" and tier != "free": continue
+            if fm == "paid" and not (tier in ("paid", "freemium") or auth_t != "none"): continue
+            if fm == "video" and not any(k in hay for k in ("video", "image", "fal", "runway", "higgsfield", "pixverse", "openvideogen", "heygen", "invideo", "varg", "ghostviral", "pictory", "pollinations", "remotion", "hfspace", "zerogpu", "apipod", "replicate", "luma", "kling", "veo", "minimax", "eachlabs", "51studio", "clipflare", "elevenlabs", "audio", "canva", "figma", "design")): continue
+            if fm == "social" and not any(k in hay for k in ("social", "insta", "instagram", "facebook", "meta", "youtube", "tiktok", "twitter", "reddit", "linkedin", "14all", "adweave", "telegram", "whatsapp", "discord", "slack")): continue
+            if fm == "dev" and not (m.get("category") in ("dev", "data") or any(k in hay for k in ("github", "vercel", "cloudflare", "supabase", "neon", "prisma", "postgres", "docker", "sentry", "playwright", "linear", "atlassian", "gitmcp", "context7"))): continue
+            if fm == "oauth" and auth_t == "none": continue
+            if fm == "open" and not (tr == "http" and auth_t == "none"): continue
+            if fm == "stdio" and tr != "stdio": continue
+            if fm == "connected" and not m.get("signed_in"): continue
+            if fm == "builtin" and tr != "builtin": continue
+            out.append(m)
+        off = max(0, int(offset or 0))
+        lim = max(1, min(120, int(limit or 60)))
+        return json.dumps({"ok": True, "total": len(out), "total_all": len(all_m), "items": out[off:off+lim]}, ensure_ascii=False)
 
     def add_custom_provider(
         self,
@@ -928,8 +975,7 @@ class JarvisDesktopBridge:
             if cmd_url.startswith("kaggle://"):
                 tok_k = self.vault.get_platform_secret("mcp:kaggle").get("token", "")
                 if not tok_k:
-                    open_url_in_external_browser("https://www.kaggle.com/settings/account")
-                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "auth_url": "https://www.kaggle.com/settings/account", "message": "Opened Kaggle Settings — create/copy API Token (`KGAT_...` or `kaggle.json`) and paste below!"})
+                    self.emit_callback("onMcpAuthDone", msid, {"ok": True, "mode": "token_required", "auth_url": "https://www.kaggle.com/settings/api", "message": "Copy your Kaggle API Token (KGAT_... or kaggle.json) from https://www.kaggle.com/settings/api and paste below!"})
                     return
                 pr_k = call_http_mcp(cmd_url, "tools/call", {"name": "kaggle_list_kernels", "arguments": {"page": 1}}, bearer_token=tok_k)
                 ok_k = bool(pr_k.get("ok") and int(pr_k.get("status") or 200) < 400)
