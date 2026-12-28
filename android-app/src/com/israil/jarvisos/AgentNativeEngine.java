@@ -88,7 +88,7 @@ public class AgentNativeEngine {
     private volatile long lastTermuxWakeMs = 0L;
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
-    public static final String BRIDGE_VERSION = "8.4.3";
+    public static final String BRIDGE_VERSION = "8.4.4";
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -1024,7 +1024,7 @@ public class AgentNativeEngine {
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
                 "Voice personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n" +
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is active for automatic use whenever relevant. " +
-                "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) until done. " +
+                "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/wait_for/scroll/get_text/eval/cookies_dump) — runs headless via GeckoView even without visible browser! " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
                 "When the user shares ANY YouTube/video/website link, short clip, image, or small code/text snippet and says 'iski tarah bana' / 'copy this', deeply inspect its extracted transcript/description/palette/layout/headings/frames and autonomously build or recreate a complete original version.\n" +
                 taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
@@ -1221,7 +1221,7 @@ public class AgentNativeEngine {
                 "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list, status, send_input, kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
                 "{\"name\":\"search_web\",\"description\":\"Live multi-engine web search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
                 "{\"name\":\"fetch_url\",\"description\":\"Fetch full webpage text or raw JSON from URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
-                "{\"name\":\"browser_action\",\"description\":\"Autonomous self-controlled browser: open, snapshot, click, type, submit, scroll, back, get_text, eval\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"browser_action\",\"description\":\"Autonomous headless GeckoView browser (works invisible without opening visible screen): open, snapshot, click, type, submit, wait_for, scroll, back, get_text, eval, cookies_dump, clear_cookies\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag Publisher API v5\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"mcp_call\",\"description\":\"Search & invoke ANY of 11,038+ MCP servers without needing manual enable first (disabled MCPs auto-enable on demand! server_id='search' & method='search' & tool_name='query', or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
@@ -2274,7 +2274,7 @@ public class AgentNativeEngine {
                 if (browserBridge != null) {
                     return browserBridge.runBrowserAction(args.optString("op"), args.optString("url"), args.optString("ref"), args.optString("text"), args.optString("script"));
                 }
-                return "{\"ok\":false,\"error\":\"Open main JarvisOS window for interactive WebView browser\"}";
+                return "{\"ok\":false,\"error\":\"Headless browser engine not initialized\"}";
             }
             if ("platform_action".equals(name)) {
                 String plat = args.optString("platform", "github").trim().toLowerCase(java.util.Locale.US);
@@ -2551,6 +2551,14 @@ public class AgentNativeEngine {
         wh.put("Accept-Language", "en-US,en;q=0.9,hi;q=0.8");
         try {
             String ck = android.webkit.CookieManager.getInstance().getCookie(targetUrl);
+            if (ck == null || ck.trim().isEmpty()) {
+                String gv = db.getSecret("gecko_cookies_vault");
+                if (gv != null && !gv.isEmpty()) {
+                    JSONObject gobj = new JSONObject(gv);
+                    String host = Uri.parse(targetUrl).getHost();
+                    if (host != null) ck = gobj.optString(host.replaceFirst("^www\\.", "").toLowerCase(java.util.Locale.US), "");
+                }
+            }
             if (ck != null && !ck.trim().isEmpty()) wh.put("Cookie", ck);
         } catch (Throwable ignored) {}
 

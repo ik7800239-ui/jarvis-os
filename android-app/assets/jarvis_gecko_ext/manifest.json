@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "name": "JarvisOS Headless Automation & Cookie Vault",
+  "version": "1.0.0",
+  "description": "Built-in JarvisOS GeckoView automation bridge: DOM actions, HttpOnly cookie vault sync, and live userscripts.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "jarvis-automation@jarvisos.local"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "tabs",
+    "cookies",
+    "storage",
+    "downloads",
+    "webRequest",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

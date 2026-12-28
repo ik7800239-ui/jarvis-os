@@ -2431,5 +2431,58 @@ class V843MutualMcpKaggleColabTests(unittest.TestCase):
                 self.assertIn("Tesla T4", json.dumps(c_ok))
 
 
+class V844GeckoViewHeadlessTests(unittest.TestCase):
+    def test_v844_geckoview_manifest_ext_and_headless_wait_for(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        if str(root / "linux-deb") not in sys.path:
+            sys.path.insert(0, str(root / "linux-deb"))
+        from jarvis_os_core.agent import JarvisAgent
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.tools import AutonomousBrowserController
+        from jarvis_os_core.vault import SecretVault
+        from jarvis_os_gui.desktop_bridge import JarvisDesktopBridge
+
+        ext_dir = root / "android-app" / "assets" / "jarvis_gecko_ext"
+        self.assertTrue((ext_dir / "manifest.json").is_file())
+        self.assertTrue((ext_dir / "background.js").is_file())
+        self.assertTrue((ext_dir / "content.js").is_file())
+
+        mj = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(mj["browser_specific_settings"]["gecko"]["id"], "jarvis-automation@jarvisos.local")
+        for perm in ("nativeMessaging", "geckoViewAddons", "cookies", "tabs", "storage"):
+            self.assertIn(perm, mj["permissions"])
+
+        manifest_xml = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn("GeckoChildProcessServices$tab0", manifest_xml)
+        self.assertIn("GeckoChildProcessServices$gpu", manifest_xml)
+        build_py = (root / "android-app" / "build.py").read_text(encoding="utf-8")
+        self.assertIn('"-0", "ja"', build_py)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            bc = AutonomousBrowserController(state_dir=tdir)
+            bc.text = "Generate prompt ready"
+            w_ok = bc.action("wait_for", ref="prompt ready")
+            self.assertTrue(w_ok["ok"], w_ok)
+            c_ok = bc.action("cookies_dump")
+            self.assertTrue(c_ok["ok"] and c_ok.get("headless_mode"))
+
+            db = JarvisDatabase(tdir / "jarvis.db")
+            vault = SecretVault(tdir / "vault.json")
+            bridge = JarvisDesktopBridge(agent=JarvisAgent(db=db, vault=vault))
+            bridge.install_browser_extension_async("Flow Helper", "console.log('flow-ok')")
+            import time
+            time.sleep(0.25)
+            listed = json.loads(bridge.list_browser_extensions_json())
+            self.assertTrue(listed["ok"])
+            self.assertTrue(any(x["name"] == "Flow Helper" for x in listed["items"]))
+            toggled = json.loads(bridge.toggle_browser_extension("us_flow_helper", "toggle"))
+            self.assertTrue(any(x["id"] == "us_flow_helper" and not x["enabled"] for x in toggled["items"]))
+
+
 if __name__ == "__main__":
     unittest.main()

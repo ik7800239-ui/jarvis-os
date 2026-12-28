@@ -28,12 +28,17 @@ DIST_DIR = ROOT / "dist"
 
 RES_APK = BUILD_DIR / "resources.ap_"
 ALIGNED_APK = BUILD_DIR / "JarvisOS-aligned-unsigned.apk"
-FINAL_APK = DIST_DIR / "JarvisOS-v8.4.3.apk"
-DOWNLOAD_APK = Path("/sdcard/Download/JarvisOS-v8.4.3.apk")
+FINAL_APK = DIST_DIR / "JarvisOS-v8.4.4.apk"
+DOWNLOAD_APK = Path("/sdcard/Download/JarvisOS-v8.4.4.apk")
 
 EXTRA_PACKAGES = (
     "com.ironsource.sdk.mediation:"
     "com.google.android.gms.common:"
+    "com.google.android.gms.base:"
+    "com.google.android.gms.tasks:"
+    "com.google.android.gms.fido:"
+    "org.mozilla.geckoview:"
+    "org.mozilla.geckoview.thirdparty:"
     "androidx.lifecycle.runtime:"
     "androidx.startup:"
     "androidx.core"
@@ -218,10 +223,11 @@ def main() -> None:
         "--java", str(GEN_DIR),
         "--min-sdk-version", "26",
         "--target-sdk-version", "34",
-        "--version-code", "138",
-        "--version-name", "8.4.3",
+        "--version-code", "139",
+        "--version-name", "8.4.4",
         "--auto-add-overlay",
         "-0", "arsc",
+        "-0", "ja",
     ]
     if jars or res_zips:
         link_cmd.extend(["--extra-packages", EXTRA_PACKAGES])

@@ -327,8 +327,15 @@ class AutonomousBrowserController:
         self.elements = elems
 
     def action(self, op: str, url: str = "", ref: str = "", text: str = "", script: str = "") -> dict[str, Any]:
-        if op == "cookies_status":
-            return {"ok": True, "cookie_file": str(self.cookie_path), "saved_sites": self.list_saved_sites()}
+        if op in ("cookies_dump", "cookies_status"):
+            return {"ok": True, "cookie_file": str(self.cookie_path), "saved_sites": self.list_saved_sites(), "headless_mode": True}
+        if op == "wait_for":
+            q_wait = str(ref or text or "").lower()
+            found = q_wait in (self.text or "").lower() or any(q_wait in str(e.get("label", "")).lower() for e in self.elements)
+            snap = self.snapshot()
+            snap["matched"] = ref if found else ""
+            snap["ok"] = bool(found or not q_wait)
+            return snap
         if op == "clear_cookies":
             return self.clear_site_cookies(url or text or ref)
         if op == "login_visible":
@@ -371,7 +378,7 @@ class AutonomousBrowserController:
             if not url:
                 return {"ok": False, "error": "url is required"}
             self._load_cookies()
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.3"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 JarvisOS/8.4.4"})
             with self._opener.open(req, timeout=25) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 self.url = resp.geturl()
@@ -594,7 +601,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["open", "snapshot", "click", "type", "submit", "scroll", "back", "get_text", "eval"]},
+                "op": {"type": "string", "enum": ["open", "snapshot", "click", "type", "submit", "scroll", "back", "get_text", "eval", "wait_for", "cookies_dump", "clear_cookies"]},
                 "url": {"type": "string"},
                 "ref": {"type": "string"},
                 "text": {"type": "string"},
@@ -2007,7 +2014,7 @@ def _resolve_openapi_spec(spec_url: str, bearer_token: str = "", timeout: int = 
     cached = _OPENAPI_SPEC_CACHE.get(spec_url)
     if cached and (now - cached.get("_ts", 0.0)) < 600:
         return cached["spec"]
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(spec_url, headers=hdrs)
@@ -2087,7 +2094,7 @@ def call_openapi_mcp(
         if ph in call_path:
             call_path = call_path.replace(ph, urllib.parse.quote(str(t_args.pop(ak))))
     full_u = base_url.rstrip("/") + "/" + call_path.lstrip("/")
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     data_b = None
@@ -2131,7 +2138,7 @@ def call_hf_model_mcp(
     t_args = p_dict.get("arguments") if isinstance(p_dict.get("arguments"), dict) else p_dict
     payload_obj = t_args if ("inputs" in t_args or "messages" in t_args) else {"inputs": t_args.get("prompt") or t_args.get("text") or json.dumps(t_args)}
     ep = f"https://router.huggingface.co/hf-inference/models/{mid}"
-    hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
     try:
@@ -2150,7 +2157,7 @@ def search_universal_mcp_universe(query: str = "", limit_per_source: int = 10) -
     import concurrent.futures
     q = str(query or "").strip()
     lim = max(3, min(20, int(limit_per_source or 10)))
-    hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    hdr = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
 
     def _get_json(u: str, tout: int = 7) -> Any:
         with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=tout) as r:
@@ -2314,7 +2321,7 @@ def call_kaggle_mcp(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_meta}}
 
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.3"}
+    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.4"}
     tok_raw = str(token or "").strip()
     if not tok_raw:
         kjson = Path.home() / ".kaggle" / "kaggle.json"

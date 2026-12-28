@@ -5,6 +5,7 @@ __pycache__/
 android-app/build/
 android-app/dist/*.idsig
 android-app/dist/*.apk
+android-app/libs/geckoview-*.aar
 linux-deb/build/
 linux-deb/dist/*.deb
 .DS_Store

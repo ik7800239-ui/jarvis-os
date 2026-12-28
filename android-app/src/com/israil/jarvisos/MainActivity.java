@@ -69,7 +69,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class MainActivity extends Activity implements AgentNativeEngine.BrowserBridge {
     private WebView uiWeb;
-    private WebView browserWeb;
+    private GeckoBrowserEngine geckoBrowser;
     private FrameLayout rootFrame;
     private FrameLayout bannerContainer;
     private LevelPlayAdsManager adsManager;
@@ -127,103 +127,29 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(Color.parseColor("#0B1020"));
 
-        // Secondary Self-Controlling Built-In WebView Browser (Persistent Cookies + Headless Automation)
-        browserWeb = new WebView(this);
-        browserWeb.setVisibility(View.GONE);
-        try {
-            CookieManager cm = CookieManager.getInstance();
-            cm.setAcceptCookie(true);
-            cm.setAcceptThirdPartyCookies(browserWeb, true);
-        } catch (Throwable ignored) {}
-        WebSettings bs = browserWeb.getSettings();
-        bs.setJavaScriptEnabled(true);
-        bs.setDomStorageEnabled(true);
-        bs.setDatabaseEnabled(true);
-        browserWeb.setWebViewClient(new WebViewClient() {
+        // Real Mozilla GeckoView 130 Built-In + Offscreen Headless Browser (WebExtensions + Persistent Profile + Google Login)
+        geckoBrowser = new GeckoBrowserEngine(this, db, mainHandler, new GeckoBrowserEngine.Listener() {
             @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                if (url != null && url.startsWith("http")) {
-                    lastBrowserUrl = url;
-                    try {
-                        CookieManager cm = CookieManager.getInstance();
-                        cm.flush();
-                        String ck = cm.getCookie(url);
-                        if (ck != null && !ck.trim().isEmpty()) {
-                            recordBrowserSavedSite(url, ck);
-                        }
-                    } catch (Throwable ignored) {}
+            public void onUrlChanged(String url) {
+                if (url != null && url.startsWith("http")) lastBrowserUrl = url;
+                if (uiWeb != null) {
+                    uiWeb.post(() -> uiWeb.evaluateJavascript("window.onBrowserUrlChange && window.onBrowserUrlChange(" + JSONObject.quote(url) + ");", null));
                 }
-                uiWeb.post(() -> uiWeb.evaluateJavascript("window.onBrowserUrlChange && window.onBrowserUrlChange(" + JSONObject.quote(url) + ");", null));
             }
-        });
-        browserWeb.setWebChromeClient(new WebChromeClient() {
+
             @Override
-            public boolean onConsoleMessage(ConsoleMessage cm) {
-                if (cm != null) {
+            public void onConsoleLog(String line) {
+                if (line != null && !line.trim().isEmpty()) {
                     synchronized (browserLogs) {
                         if (browserLogs.length() > 80) browserLogs.remove(0);
-                        browserLogs.put(cm.messageLevel().name() + ": " + cm.message());
+                        browserLogs.put(line);
                     }
                 }
-                return super.onConsoleMessage(cm);
             }
-        });
-        browserWeb.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
-            String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            if (fileName == null || fileName.trim().isEmpty()) fileName = "jarvis-download.bin";
-            final String safeName = fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
-            try {
-                if (url != null && url.startsWith("data:")) {
-                    int comma = url.indexOf(',');
-                    if (comma > 0) {
-                        byte[] raw = url.substring(0, comma).contains(";base64")
-                                ? Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
-                                : url.substring(comma + 1).getBytes(StandardCharsets.UTF_8);
-                        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                        if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) {
-                            File out = new File(dlDir, safeName);
-                            try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(raw); }
-                            Toast.makeText(MainActivity.this, "Saved -> Download/" + safeName, Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                    }
-                }
-                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                if (dm != null && url != null && url.startsWith("http")) {
-                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                    req.setMimeType(mimetype);
-                    if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
-                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                    req.setTitle(safeName);
-                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
-                    dm.enqueue(req);
-                    Toast.makeText(MainActivity.this, "Downloading " + safeName + " -> Download/", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-            } catch (Exception ignored) {}
-            // Direct fallback stream when DownloadManager fails or isn't supported
-            if (url != null && url.startsWith("http")) {
-                new Thread(() -> {
-                    try {
-                        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-                        c.setConnectTimeout(15000);
-                        c.setReadTimeout(60000);
-                        c.setInstanceFollowRedirects(true);
-                        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                        if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) {
-                            File out = new File(dlDir, safeName);
-                            try (InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(out)) {
-                                byte[] buf = new byte[8192];
-                                int r;
-                                while ((r = is.read(buf)) != -1) fos.write(buf, 0, r);
-                            }
-                            mainHandler.post(() -> Toast.makeText(MainActivity.this, "Downloaded -> Download/" + safeName, Toast.LENGTH_LONG).show());
-                        }
-                    } catch (Exception ex) {
-                        mainHandler.post(() -> Toast.makeText(MainActivity.this, "Download failed: " + ex.getMessage(), Toast.LENGTH_LONG).show());
-                    }
-                }).start();
+
+            @Override
+            public void onSavedSitesChanged(String domainsJson) {
+                // Persisted automatically in db.setSetting("browser_saved_sites", ...)
             }
         });
 
@@ -253,12 +179,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
             @Override
             public void openMiniApp(String slug, String url) {
-                mainHandler.post(() -> {
-                    if (browserWeb != null && url != null && !url.isEmpty()) {
-                        browserWeb.setVisibility(View.VISIBLE);
-                        browserWeb.loadUrl(url);
-                    }
-                });
+                if (geckoBrowser != null && url != null && !url.isEmpty()) {
+                    geckoBrowser.showVisibleBrowser(true, url);
+                }
             }
         });
         uiWeb.addJavascriptInterface(new JsBridge(), "JarvisBridge");
@@ -329,7 +252,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         bp.topMargin = (int) (116 * getResources().getDisplayMetrics().density);
         bp.bottomMargin = (int) (10 * getResources().getDisplayMetrics().density);
-        rootFrame.addView(browserWeb, bp);
+        rootFrame.addView(geckoBrowser.getView(), bp);
 
         rootContainer.addView(rootFrame, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         bannerContainer = new FrameLayout(this);
@@ -553,8 +476,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             return;
         }
         mainHandler.post(() -> {
-            if (browserWeb != null && browserWeb.getVisibility() == View.VISIBLE && browserWeb.canGoBack()) {
-                browserWeb.goBack();
+            if (geckoBrowser != null && geckoBrowser.canVisibleGoBack()) {
+                geckoBrowser.goVisibleBack();
                 return;
             }
             uiWeb.evaluateJavascript("(function(){try{return window.handleAndroidBack ? (window.handleAndroidBack() ? 'handled' : 'root') : 'root';}catch(e){return 'root';}})()", val -> {
@@ -1017,86 +940,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
     @Override
     public String runBrowserAction(String op, String url, String ref, String text, String script) {
-        AtomicReference<String> out = new AtomicReference<>("{\"ok\":false}");
-        CountDownLatch latch = new CountDownLatch(1);
-        mainHandler.post(() -> {
-            try {
-                if ("open".equals(op) && url != null && !url.isEmpty()) {
-                    browserWeb.loadUrl(url);
-                    mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 2200);
-                    return;
-                }
-                if ("snapshot".equals(op)) {
-                    evalBrowserDom(latch, out);
-                    return;
-                }
-                if ("back".equals(op)) {
-                    if (browserWeb.canGoBack()) browserWeb.goBack();
-                    mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 800);
-                    return;
-                }
-                if ("scroll".equals(op)) {
-                    int dy = "up".equalsIgnoreCase(text) ? -520 : 520;
-                    browserWeb.evaluateJavascript("(function(){window.scrollBy(0," + dy + ");})()", val -> {
-                        mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 350);
-                    });
-                    return;
-                }
-                if ("click".equals(op)) {
-                    String js = "(function(){var r=" + JSONObject.quote(ref == null ? "" : ref) + ";var q=r.toLowerCase();var el=document.querySelector('[data-jref=\"'+r+'\"]')||Array.from(document.querySelectorAll('a,button,input,select,[role=button],[onclick]')).find(function(x){var t=(x.innerText||x.value||x.getAttribute('aria-label')||x.title||'').toLowerCase();return t.includes(q);});if(!el)return JSON.stringify({ok:false,error:'Element not found: '+r});el.scrollIntoView({block:'center'});el.click();return JSON.stringify({ok:true,clicked:el.tagName,label:(el.innerText||el.value||r).slice(0,80),url:location.href});})();";
-                    browserWeb.evaluateJavascript(js, val -> mainHandler.postDelayed(() -> {
-                        String clickRes = unquoteJs(val);
-                        if (clickRes.contains("\"ok\":false")) {
-                            out.set(clickRes);
-                            latch.countDown();
-                        } else {
-                            evalBrowserDom(latch, out);
-                        }
-                    }, 700));
-                    return;
-                }
-                if ("type".equals(op) || "submit".equals(op)) {
-                    boolean doSubmit = "submit".equals(op) || (text != null && text.endsWith("\n"));
-                    String cleanText = (text == null ? "" : text).replaceAll("\\n$", "");
-                    String js = "(function(){var r=" + JSONObject.quote(ref == null ? "" : ref) + ";var v=" + JSONObject.quote(cleanText) + ";var sub=" + doSubmit + ";var q=r.toLowerCase();var el=document.querySelector('[data-jref=\"'+r+'\"]')||document.querySelector('input[name=\"'+r+'\"]')||Array.from(document.querySelectorAll('input,textarea')).find(function(x){var t=(x.placeholder||x.name||x.getAttribute('aria-label')||'').toLowerCase();return t.includes(q);})||document.querySelector('input:not([type=hidden]),textarea');if(!el)return JSON.stringify({ok:false,error:'Input not found'});el.focus();var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var setter=Object.getOwnPropertyDescriptor(proto,'value')&&Object.getOwnPropertyDescriptor(proto,'value').set;if(setter)setter.call(el,v);else el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(sub){if(el.form)el.form.submit();else el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,bubbles:true}));}return JSON.stringify({ok:true,filled:r||el.name||el.tagName,submitted:sub});})();";
-                    browserWeb.evaluateJavascript(js, val -> {
-                        if (doSubmit) mainHandler.postDelayed(() -> evalBrowserDom(latch, out), 1400);
-                        else { out.set(unquoteJs(val)); latch.countDown(); }
-                    });
-                    return;
-                }
-                if ("get_text".equals(op)) {
-                    browserWeb.evaluateJavascript("JSON.stringify({ok:true,url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,8000)})",
-                            val -> { out.set(unquoteJs(val)); latch.countDown(); });
-                    return;
-                }
-                if ("eval".equals(op) && script != null) {
-                    browserWeb.evaluateJavascript("(function(){try{return JSON.stringify({ok:true,result:(" + script + ")});}catch(e){return JSON.stringify({ok:false,error:e.message});}})()",
-                            val -> { out.set(unquoteJs(val)); latch.countDown(); });
-                    return;
-                }
-                out.set("{\"ok\":false,\"error\":\"Unsupported browser op\"}");
-                latch.countDown();
-            } catch (Exception e) {
-                out.set("{\"ok\":false,\"error\":" + JSONObject.quote(e.getMessage()) + "}");
-                latch.countDown();
-            }
-        });
-        try { latch.await(12, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
-        return out.get();
-    }
-
-    private void evalBrowserDom(CountDownLatch latch, AtomicReference<String> out) {
-        String domJs = "(function(){var idx=1,els=[];document.querySelectorAll('a,button,input,textarea,select,[role=button]').forEach(function(el){if(idx>45)return;var r='e'+idx++;el.setAttribute('data-jref',r);els.push({ref:r,tag:el.tagName.toLowerCase(),label:(el.innerText||el.placeholder||el.getAttribute('aria-label')||el.name||el.value||'').trim().slice(0,64),href:el.href||''});});return JSON.stringify({ok:true,url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,3200),interactive_elements:els});})();";
-        browserWeb.evaluateJavascript(domJs, val -> { out.set(unquoteJs(val)); latch.countDown(); });
-    }
-
-    private String unquoteJs(String val) {
-        if (val == null) return "{\"ok\":false}";
-        try {
-            if (val.startsWith("\"")) return new JSONArray("[" + val + "]").getString(0);
-        } catch (Exception ignored) {}
-        return val;
+        if (geckoBrowser == null) return "{\"ok\":false,\"error\":\"GeckoView browser not initialized\"}";
+        return geckoBrowser.runBrowserAction(op, url, ref, text, script);
     }
 
     private void bringAppAndNotifyAuth(String prov, boolean ok, String msg) {
@@ -1513,54 +1358,20 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public String saveBrowserSessionCookies(String rawUrl, String cookieHeader) {
-            try {
-                String useUrl = (rawUrl != null && !rawUrl.trim().isEmpty()) ? rawUrl.trim() : lastBrowserUrl;
-                if (useUrl.isEmpty() || !useUrl.startsWith("http")) {
-                    return "{\"ok\":false,\"error\":\"Open a website URL first before saving cookies.\"}";
-                }
-                CookieManager cm = CookieManager.getInstance();
-                if (cookieHeader != null && !cookieHeader.trim().isEmpty()) {
-                    for (String part : cookieHeader.split(";")) {
-                        String p = part.trim();
-                        if (!p.isEmpty() && p.contains("=")) cm.setCookie(useUrl, p);
-                    }
-                }
-                cm.flush();
-                String ck = cm.getCookie(useUrl);
-                recordBrowserSavedSite(useUrl, ck == null ? "" : ck);
-                String host = Uri.parse(useUrl).getHost();
-                int cnt = (ck == null || ck.trim().isEmpty()) ? 0 : ck.split(";").length;
-                return new JSONObject().put("ok", true)
-                        .put("domain", host == null ? useUrl : host)
-                        .put("cookies_count", cnt)
-                        .put("saved_sites", new JSONArray(listBrowserSavedSites())).toString();
-            } catch (Exception e) {
-                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            if (geckoBrowser != null) {
+                return geckoBrowser.saveSessionCookies(rawUrl, cookieHeader).toString();
             }
+            return "{\"ok\":false,\"error\":\"GeckoView browser not ready\"}";
         }
 
         @JavascriptInterface
         public String listBrowserSavedSites() {
-            try {
-                JSONArray rawArr = new JSONArray(db.getSetting("browser_saved_sites", "[]"));
-                JSONArray out = new JSONArray();
-                CookieManager cm = CookieManager.getInstance();
-                for (int i = 0; i < rawArr.length(); i++) {
-                    JSONObject item = rawArr.optJSONObject(i);
-                    if (item == null) continue;
-                    String dom = item.optString("domain", "");
-                    String liveCk = !dom.isEmpty() ? cm.getCookie("https://" + dom) : "";
-                    int cnt = (liveCk != null && !liveCk.trim().isEmpty()) ? liveCk.split(";").length : item.optInt("cookies_count", 0);
-                    item.put("cookies_count", cnt);
-                    item.put("headless_ready", cnt > 0);
-                    out.put(item);
-                }
-                return out.toString();
-            } catch (Exception e) { return "[]"; }
+            return geckoBrowser != null ? geckoBrowser.listSavedSitesJson() : "[]";
         }
 
         @JavascriptInterface
         public String clearBrowserSiteCookies(String hostOrUrl) {
+            if (geckoBrowser == null) return "{\"ok\":false}";
             try {
                 String cleanHost = hostOrUrl == null ? "" : hostOrUrl.trim().toLowerCase(Locale.US);
                 if (cleanHost.startsWith("http")) {
@@ -1568,32 +1379,31 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     if (h != null) cleanHost = h.toLowerCase(Locale.US);
                 }
                 CookieManager cm = CookieManager.getInstance();
-                if (cleanHost.isEmpty()) {
-                    cm.removeAllCookies(null);
-                    cm.flush();
-                    db.setSetting("browser_saved_sites", "[]");
-                } else {
-                    String rawCk = cm.getCookie("https://" + cleanHost);
-                    if (rawCk != null) {
-                        for (String p : rawCk.split(";")) {
-                            int eq = p.indexOf('=');
-                            if (eq > 0) {
-                                String nm = p.substring(0, eq).trim();
-                                cm.setCookie("https://" + cleanHost, nm + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
-                            }
-                        }
-                    }
-                    cm.flush();
-                    JSONArray cur = new JSONArray(db.getSetting("browser_saved_sites", "[]"));
-                    JSONArray kept = new JSONArray();
-                    for (int i = 0; i < cur.length(); i++) {
-                        JSONObject it = cur.optJSONObject(i);
-                        if (it != null && !it.optString("domain", "").toLowerCase(Locale.US).contains(cleanHost)) kept.put(it);
-                    }
-                    db.setSetting("browser_saved_sites", kept.toString());
-                }
-                return new JSONObject().put("ok", true).put("saved_sites", new JSONArray(listBrowserSavedSites())).toString();
-            } catch (Exception e) { return "{\"ok\":false}"; }
+                if (cleanHost.isEmpty()) cm.removeAllCookies(null);
+                cm.flush();
+            } catch (Throwable ignored) {}
+            return geckoBrowser.clearSiteCookies(hostOrUrl).toString();
+        }
+
+        @JavascriptInterface
+        public void installBrowserExtensionAsync(String nameOrSource, String codeOrUrl) {
+            new Thread(() -> {
+                JSONObject res = geckoBrowser != null
+                        ? geckoBrowser.installExtensionOrUserscript(nameOrSource, codeOrUrl)
+                        : new JSONObject();
+                String rs = res.toString();
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onBrowserExtensionUpdated && window.onBrowserExtensionUpdated(" + rs + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public String listBrowserExtensionsJson() {
+            return geckoBrowser != null ? geckoBrowser.listExtensionsJson() : "{\"ok\":false,\"items\":[]}";
+        }
+
+        @JavascriptInterface
+        public String toggleBrowserExtension(String extId, String action) {
+            return geckoBrowser != null ? geckoBrowser.toggleOrRemoveExtension(extId, action) : "{\"ok\":false,\"items\":[]}";
         }
 
         @JavascriptInterface
@@ -2522,12 +2332,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void openYoutubeStudioBrowser() {
-            mainHandler.post(() -> {
-                if (browserWeb != null) {
-                    browserWeb.setVisibility(View.VISIBLE);
-                    browserWeb.loadUrl("https://studio.youtube.com");
-                }
-            });
+            if (geckoBrowser != null) {
+                geckoBrowser.showVisibleBrowser(true, "https://studio.youtube.com");
+            }
         }
 
         @JavascriptInterface
@@ -2640,10 +2447,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void showEmbeddedBrowser(boolean visible, String url) {
-            mainHandler.post(() -> {
-                browserWeb.setVisibility(visible ? View.VISIBLE : View.GONE);
-                if (visible && url != null && !url.isEmpty()) browserWeb.loadUrl(url);
-            });
+            if (geckoBrowser != null) geckoBrowser.showVisibleBrowser(visible, url);
         }
 
         @JavascriptInterface
@@ -2664,8 +2468,8 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             }
             mainHandler.post(() -> {
                 try {
-                    // Always hide embedded WebView & launch device's default external browser for ALL sign-in/auth
-                    browserWeb.setVisibility(View.GONE);
+                    // Hide embedded GeckoView UI cleanly & launch device's default external browser for OAuth callbacks
+                    if (geckoBrowser != null) geckoBrowser.showVisibleBrowser(false, "");
                     Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(i);

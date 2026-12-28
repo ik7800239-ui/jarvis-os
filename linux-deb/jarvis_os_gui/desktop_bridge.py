@@ -163,9 +163,13 @@ class JarvisDesktopBridge:
             "getBrowserConsoleLogs": self.get_browser_console_logs,
             "showEmbeddedBrowser": self.show_embedded_browser,
             "browserExec": self.browser_exec,
+            "cookies_dump": self.browser_cookies_dump_fallback if hasattr(self, "browser_cookies_dump_fallback") else (lambda: "{}"),
             "saveBrowserSessionCookies": self.save_browser_session_cookies,
             "listBrowserSavedSites": self.list_browser_saved_sites,
             "clearBrowserSiteCookies": self.clear_browser_site_cookies,
+            "installBrowserExtensionAsync": self.install_browser_extension_async,
+            "listBrowserExtensionsJson": self.list_browser_extensions_json,
+            "toggleBrowserExtension": self.toggle_browser_extension,
             "installGitToolAsync": self.install_git_tool_async,
             "saveProviderKeys": self.save_provider_keys,
             "searchCatalog": self.search_catalog,
@@ -1666,6 +1670,64 @@ class JarvisDesktopBridge:
 
     def clear_browser_site_cookies(self, host_or_url: str = "") -> str:
         return json.dumps(self.agent.tools.browser.clear_site_cookies(str(host_or_url or "")), ensure_ascii=False)
+
+    def _ext_store_path(self) -> Path:
+        return self.db.db_path.parent / "browser_extensions.json"
+
+    def _load_desktop_extensions(self) -> list[dict[str, Any]]:
+        try:
+            p = self._ext_store_path()
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, list):
+                    return d
+        except Exception:
+            pass
+        return []
+
+    def _save_desktop_extensions(self, items: list[dict[str, Any]]) -> None:
+        try:
+            self._ext_store_path().write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def list_browser_extensions_json(self) -> str:
+        items = self._load_desktop_extensions()
+        return json.dumps({
+            "ok": True,
+            "engine": "Desktop Playwright / BrowserController (Light Low-RAM Profile)",
+            "headless_ready": True,
+            "items": items,
+        }, ensure_ascii=False)
+
+    def install_browser_extension_async(self, name_or_source: str = "", code_or_url: str = "") -> None:
+        def _job() -> None:
+            src = str(code_or_url or name_or_source or "").strip()
+            nm = str(name_or_source or "").strip() or "Custom Extension / Script"
+            if not src:
+                self.emit_callback("onBrowserExtensionUpdated", {"ok": False, "error": "URL, file path, or JS code required"})
+                return
+            items = self._load_desktop_extensions()
+            eid = "us_" + re.sub(r"[^a-z0-9]+", "_", nm.lower()).strip("_")
+            entry = {"id": eid, "name": nm, "version": "script", "source": src[:500], "enabled": True, "type": "userscript"}
+            items = [x for x in items if x.get("id") != eid]
+            items.insert(0, entry)
+            self._save_desktop_extensions(items)
+            self.emit_callback("onBrowserExtensionUpdated", {"ok": True, "id": eid, "name": nm, "message": f"Saved browser extension '{nm}'"})
+        threading.Thread(target=_job, daemon=True).start()
+
+    def toggle_browser_extension(self, ext_id: str = "", action: str = "toggle") -> str:
+        act = str(action or "toggle").strip().lower()
+        items = self._load_desktop_extensions()
+        nxt: list[dict[str, Any]] = []
+        for it in items:
+            if str(it.get("id")) == str(ext_id):
+                if act in ("remove", "uninstall"):
+                    continue
+                it["enabled"] = not bool(it.get("enabled", True))
+            nxt.append(it)
+        self._save_desktop_extensions(nxt)
+        return self.list_browser_extensions_json()
 
     # --- 11. Speech, Clipboard, Floating Orb & Hybrid Monetag Ads Parity ---
     def speak_text(self, text: str = "") -> None:

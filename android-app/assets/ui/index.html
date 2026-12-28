@@ -639,21 +639,23 @@
     <div style="display:flex;gap:7px;padding:4px 12px 7px;overflow-x:auto;border-bottom:1px solid var(--border);scrollbar-width:none">
       <button class="btn-ghost" id="btnToggleBrVis" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="toggleBrowserPreview()">Hide</button>
       <button class="btn-ind" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="saveBrowserSessionNow()">🔒 Save Session (Bg)</button>
+      <button class="btn-ind" style="min-height:36px;padding:6px 12px;font-size:12px;background:linear-gradient(135deg,#10B981,#0EA5E9)" onclick="openBrowserExtensionsSheet()">🧩 Extensions</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openCurrentInExternalBrowser()">Chrome</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="snapshotBrowserToChat()">Read DOM</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="showBrowserLogsModal()">Logs</button>
+      <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openUrlInBrowser('https://labs.google/fx/tools/flow')">Google Flow</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openUrlInBrowser('http://127.0.0.1:8080')">:8080</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openUrlInBrowser('http://127.0.0.1:3000')">:3000</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openUrlInBrowser('http://127.0.0.1:5173')">:5173</button>
     </div>
     <div id="browserHiddenHint" style="display:none;flex:1;align-items:center;justify-content:center;flex-direction:column;gap:10px;padding:24px;text-align:center">
-      <b>Browser Preview Hidden — Headless Cookie Session Active</b>
-      <div style="font-size:12.5px;color:var(--muted)">Saved cookies stay active across restarts so Jarvis runs actions silently in the background. Tap Show Preview or Saved Sites anytime.</div>
+      <b>GeckoView Headless Browser Active — Zero Visible Window Needed</b>
+      <div style="font-size:12.5px;color:var(--muted)">Mozilla GeckoView 130 + Offscreen 1280&times;720 Display + Built-in Automation WebExtension runs all clicks, DOM, cookies &amp; scripts silently in the background.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
         <button class="btn-ind" onclick="toggleBrowserPreview(true)">Show Preview</button>
+        <button class="btn-ghost" onclick="openBrowserExtensionsSheet()">🧩 Extensions &amp; Scripts</button>
         <button class="btn-ghost" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
-        <button class="btn-ghost" onclick="openCurrentInExternalBrowser()">Open in Chrome</button>
       </div>
     </div>
   </section>
@@ -4811,26 +4813,83 @@ function clearBrowserSiteCookiesUi(dom) {
 function openBrowserSavedSitesSheet() {
   let sites = [];
   try { sites = JSON.parse(callBridge("listBrowserSavedSites") || "[]"); } catch (e) {}
-  document.getElementById("sheetTitle").textContent = "Saved Browser Sessions (Bg Vault)";
+  document.getElementById("sheetTitle").textContent = "GeckoView Headless Sessions & Cookie Vault";
   document.getElementById("sheetBody").innerHTML = `
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Sign in once inside Built-In Browser and tap <b>Save Session (Bg)</b>. Saved cookies persist across restarts so Jarvis runs headless tasks in the background. <i>(Google Flow labs.google/fx blocks WebView login; use Pollinations/PixVerse/Chrome OAuth.)</i></div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Powered by <b>Mozilla GeckoView 130</b> + Offscreen <code>1280&times;720</code> Headless Session + <code>browser.cookies</code> HttpOnly Vault. Sign in once here (Google Login / Flow / PixVerse / IG / YT), tap <b>Save Session (Bg)</b>, and Jarvis automates silently without opening a visible browser!</div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://labs.google/fx/tools/flow')">Google Flow</button>
       <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://platform.pixverse.ai/')">PixVerse</button>
       <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://enter.pollinations.ai/')">Pollinations</button>
       <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://klingai.com/')">Kling</button>
-      <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://app.heygen.com/')">HeyGen</button>
       <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://huggingface.co/login')">HuggingFace</button>
+    </div>
+    <div class="sub-card" style="padding:10px;margin-bottom:8px">
+      <div style="font-size:11.5px;font-weight:700;margin-bottom:5px">Import Cookies Header / JSON (Optional)</div>
+      <textarea id="brImpCookies" class="field" rows="2" placeholder="Paste exported Chrome/Kiwi cookies JSON array or cookie=val; ..."></textarea>
+      <button class="btn-ghost" style="width:100%" onclick="importBrowserCookiesUi()">Import Cookies to GeckoView Headless</button>
     </div>
     ${sites.length ? sites.map(s => `<div class="sub-card" style="padding:10px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-        <div style="min-width:0;flex:1"><b>${esc(s.domain || s.url)}</b><div style="font-size:11px;color:#34D399">${s.cookies_count || 0} cookies • Headless ready</div></div>
+        <div style="min-width:0;flex:1"><b>${esc(s.domain || s.url)}</b><div style="font-size:11px;color:#34D399">${s.cookies_count || 0} cookies • Headless GeckoView Ready</div></div>
         <button class="btn-ind" style="padding:6px 10px;font-size:11.5px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('${esc(s.url || ("https://" + (s.domain||"")))}')">Open</button>
         <button class="btn-ghost" style="padding:6px 10px;font-size:11.5px" onclick="clearBrowserSiteCookiesUi('${esc(s.domain || s.url || "")}');openBrowserSavedSitesSheet()">Clear</button>
       </div>
-    </div>`).join("") : `<div class="sub-card" style="color:var(--muted)">No saved sites yet. Tap a site above, sign in, and tap 🔒 Save Session (Bg).</div>`}
+    </div>`).join("") : `<div class="sub-card" style="color:var(--muted)">No saved sites yet. Tap a site above, sign in once, and tap 🔒 Save Session (Bg).</div>`}
     ${sites.length ? `<button class="btn-ghost" style="width:100%;margin-top:8px;color:#FDA4AF" onclick="clearBrowserSiteCookiesUi('');openBrowserSavedSitesSheet()">Clear All Saved Cookies</button>` : ""}`;
   document.getElementById("bottomSheet").classList.add("open");
 }
+function importBrowserCookiesUi() {
+  const u = (document.getElementById("brUrl").value || "https://labs.google/fx/tools/flow").trim();
+  const ck = (document.getElementById("brImpCookies").value || "").trim();
+  if (!ck) return;
+  let res = {};
+  try { res = JSON.parse(callBridge("saveBrowserSessionCookies", u, ck) || "{}"); } catch (e) {}
+  showToast(res.ok ? ("Imported " + (res.cookies_count || 0) + " cookies cleanly!") : (res.error || "Import failed"));
+  openBrowserSavedSitesSheet();
+}
+function openBrowserExtensionsSheet() {
+  let info = { ok: false, items: [], engine: "GeckoView 130" };
+  try { info = JSON.parse(callBridge("listBrowserExtensionsJson") || "{}"); } catch (e) {}
+  const items = Array.isArray(info.items) ? info.items : [];
+  document.getElementById("sheetTitle").textContent = "Browser Extensions (.xpi / .zip / Userscripts)";
+  document.getElementById("sheetBody").innerHTML = `
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+      Engine: <b style="color:#34D399">${esc(info.engine || "Mozilla GeckoView 130")}</b> &bull; Headless Bridge: <b style="color:${info.headless_ready ? '#34D399' : '#FBBF24'}">${info.headless_ready ? 'Ready ✅' : 'Starting...'}</b>
+    </div>
+    <div class="sub-card" style="padding:10px;margin-bottom:8px">
+      <b>+ Install Extension / Userscript (Runs Headless Too!)</b>
+      <input id="brExtName" class="field" style="margin-top:6px" placeholder="Name (e.g. AutoFlow Helper / Auto Scroll)" />
+      <textarea id="brExtSrc" class="field" rows="3" placeholder="Paste .xpi URL (https://addons.mozilla.org/.../.xpi), local .xpi/.zip/.crx path, .user.js URL, or raw JS script..."></textarea>
+      <button class="btn-ind" style="width:100%" onclick="installBrowserExtensionUi()">Install &amp; Activate Extension</button>
+    </div>
+    ${items.map(it => `<div class="sub-card" style="padding:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div style="min-width:0;flex:1">
+          <b>${esc(it.name || it.id)}</b> <span style="font-size:10px;color:#38BDF8;background:rgba(56,189,248,0.14);padding:1px 6px;border-radius:6px">${esc((it.type || "ext").toUpperCase())}</span>
+          <div style="font-size:11px;color:${it.enabled ? '#34D399' : 'var(--muted)'}">${esc(it.id)} &bull; ${it.enabled ? 'Active ✅' : 'Disabled'}</div>
+        </div>
+        ${!it.builtin ? `<button class="btn-ghost" style="padding:5px 9px;font-size:11px" onclick="toggleBrowserExtUi('${esc(it.id)}','toggle')">${it.enabled ? 'Disable' : 'Enable'}</button><button class="btn-ghost" style="padding:5px 9px;font-size:11px;color:#FDA4AF" onclick="toggleBrowserExtUi('${esc(it.id)}','remove')">Remove</button>` : `<span class="badge-ok">Core Bridge</span>`}
+      </div>
+    </div>`).join("")}`;
+  document.getElementById("bottomSheet").classList.add("open");
+}
+function installBrowserExtensionUi() {
+  const nm = (document.getElementById("brExtName").value || "").trim();
+  const src = (document.getElementById("brExtSrc").value || "").trim();
+  if (!src) { showToast("Paste .xpi URL, file path, or JS userscript first!"); return; }
+  showToast("Installing browser extension...");
+  callBridge("installBrowserExtensionAsync", nm, src);
+}
+function toggleBrowserExtUi(eid, act) {
+  callBridge("toggleBrowserExtension", eid, act || "toggle");
+  openBrowserExtensionsSheet();
+}
+window.onBrowserExtensionUpdated = function(res) {
+  showToast(res && res.ok ? (res.message || "Extension installed!") : ((res && res.error) || "Install failed"));
+  if (document.getElementById("bottomSheet").classList.contains("open")) {
+    openBrowserExtensionsSheet();
+  }
+};
 window.onBrowserUrlChange = function(u) { if (u && !u.startsWith("data:")) document.getElementById("brUrl").value = u; };
 
 const FEATURED_SKILL_REPOS_FALLBACK = [
