@@ -71,15 +71,36 @@ class SecretVault:
         text = str(raw_input or "").strip()
         if not text:
             return []
+        _LABEL_WORDS = {
+            "key", "api", "apikey", "api_key", "token", "backup", "primary",
+            "gemini", "groq", "openrouter", "nvidia", "huggingface", "kaggle",
+            "openai", "anthropic", "claude", "mistral", "deepseek", "xai",
+        }
         cleaned_lines: list[str] = []
         for line in text.replace("\r", "\n").splitlines():
-            s = _re.sub(r"^\s*(?:\d+[.)\]\-:]|[-*•])\s+", "", line).strip()
+            # Strip numbered bullets even when attached directly without spaces (e.g. 1.gsk_... or 2)AIza...)
+            s = _re.sub(r"^\s*(?:\d{1,3}[.)\]\-:]|[-*•])\s*", "", line).strip()
+            # Also strip leading label like "Gemini: gsk_..." or "Key 1: AIza..."
+            s = _re.sub(r"^(?:[a-zA-Z_]{2,18}(?:\s*\d+)?\s*[:=]\s*)", "", s).strip()
             if s:
                 cleaned_lines.append(s)
         joined = ",".join(cleaned_lines)
+        raw_parts = _re.split(r"[,;\s]+", joined)
         out: list[str] = []
-        for chunk in _re.split(r"[,;\s]+", joined):
+        for chunk in raw_parts:
             k = chunk.strip().strip("\"'")
+            # Strip inline attached numbering like "1.gsk_..." after comma/space split
+            k = _re.sub(r"^\d{1,3}[.)\]:\-](?=[A-Za-z_])", "", k)
+            if not k or k.endswith(":"):
+                continue
+            low = k.lower().rstrip(":=")
+            if low in _LABEL_WORDS or _re.match(r"^(?:key|api|token|backup)\d*[:=]?$", low):
+                continue
+            m_glued = _re.match(r"^(?:[a-zA-Z_]{2,16}\d*[:=])(.+)$", k)
+            if m_glued:
+                k = m_glued.group(1).strip()
+            if len(k) < 10 and len(raw_parts) > 1:
+                continue
             if len(k) >= 4 and k not in out:
                 out.append(k)
         return out

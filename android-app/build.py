@@ -28,8 +28,8 @@ DIST_DIR = ROOT / "dist"
 
 RES_APK = BUILD_DIR / "resources.ap_"
 ALIGNED_APK = BUILD_DIR / "JarvisOS-aligned-unsigned.apk"
-FINAL_APK = DIST_DIR / "JarvisOS-v8.4.5.apk"
-DOWNLOAD_APK = Path("/sdcard/Download/JarvisOS-v8.4.5.apk")
+FINAL_APK = DIST_DIR / "JarvisOS-v8.4.6.apk"
+DOWNLOAD_APK = Path("/sdcard/Download/JarvisOS-v8.4.6.apk")
 
 EXTRA_PACKAGES = (
     "com.ironsource.sdk.mediation:"
@@ -223,8 +223,8 @@ def main() -> None:
         "--java", str(GEN_DIR),
         "--min-sdk-version", "26",
         "--target-sdk-version", "34",
-        "--version-code", "140",
-        "--version-name", "8.4.5",
+        "--version-code", "141",
+        "--version-name", "8.4.6",
         "--auto-add-overlay",
         "-0", "arsc",
         "-0", "ja",

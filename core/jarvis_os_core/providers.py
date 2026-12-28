@@ -253,12 +253,27 @@ class ProviderClient:
                 parsed, latency = self._fetch_models_once(provider, ak, tok)
                 raw_models = parsed or fallback
                 dead = self.db.get_dead_models(provider_id)
-                models = [m for m in raw_models if m.get("id") not in dead]
+                cleaned = [m for m in raw_models if not _is_non_chat_model(str(m.get("id") or ""))]
+                base_list = cleaned if cleaned else raw_models
+                if provider_id == "openrouter":
+                    free_m = [m for m in base_list if ":free" in str(m.get("id") or "") or m.get("id") == "openrouter/free"]
+                    paid_m = [m for m in base_list if ":free" not in str(m.get("id") or "") and m.get("id") != "openrouter/free"]
+                    free_m.sort(key=lambda m: (0 if m.get("id") == "openrouter/free" else 1, str(m.get("id") or "")))
+                    base_list = free_m + paid_m
+                else:
+                    pref_ranks = {
+                        "gemini-flash-lite-latest": 0, "gemini-3.5-flash-lite": 1, "gemini-3.5-flash": 2, "gemini-flash-latest": 3,
+                        "openai/gpt-oss-20b": 0, "openai/gpt-oss-120b": 1, "qwen/qwen3.8-27b": 2, "qwen/qwen3-32b": 3,
+                        "qwen/qwen4-35b-a3b": 0, "nvidia/nemotron-3.5-lightning-30b-a3b": 1,
+                    }
+                    base_list.sort(key=lambda m: pref_ranks.get(str(m.get("id") or ""), 99))
+                models = [m for m in base_list if m.get("id") not in dead]
                 self.db.update_provider_models_status(provider_id, models=models, status="connected", latency_ms=latency)
                 return {"ok": True, "source": "live", "models": models, "pruned": len(raw_models) - len(models), "latency_ms": latency}
             except ProviderError as e:
                 last_err = e
-                if ak == "api_key" and e.status_code in (0, 401, 403, 408, 429):
+                low_e = str(e).lower()
+                if ak == "api_key" and (e.status_code in (0, 401, 402, 403, 408, 429) or "api_key_invalid" in low_e):
                     self.vault.mark_key_cooldown(provider_id, tok, seconds=90 if e.status_code in (0, 408, 429) else 300)
                 continue
         msg = str(last_err or "Connection failed")
@@ -273,6 +288,85 @@ class ProviderClient:
             "latency_ms": res.get("latency_ms", 0),
             "models_count": len(res.get("models", [])),
             "message": "Connected cleanly" if res["ok"] else res.get("message", "Failed"),
+        }
+
+    def verify_provider_keys(self, provider_id: str, prune_dead: bool = True) -> dict[str, Any]:
+        """Verify every saved API key for provider_id, keeping working + rate-limited keys and removing dead 401/403/invalid keys."""
+        provider = self.db.get_provider(provider_id)
+        if not provider:
+            return {"ok": False, "error": f"Unknown provider: {provider_id}", "kept": 0, "removed": 0}
+        keys = self.vault.get_provider_keys(provider_id)
+        if not keys:
+            return {"ok": True, "provider_id": provider_id, "kept": 0, "working": 0, "rate_limited": 0, "removed": 0, "details": []}
+        base = provider["base_url"].rstrip("/")
+        proto = provider.get("protocol", "openai")
+        probe_model = str(provider.get("default_model") or "")
+        for m in (provider.get("models") or []):
+            mid = str(m.get("id") or "")
+            if mid and not _is_non_chat_model(mid) and (not probe_model or _is_non_chat_model(probe_model)):
+                probe_model = mid
+                break
+        if provider_id == "openrouter" and (not probe_model or ":free" not in probe_model):
+            probe_model = "openrouter/free"
+        if not probe_model:
+            probe_model = "gemini-flash-lite-latest" if proto in ("gemini", "gemini_oauth") else "gpt-4o-mini"
+
+        working: list[str] = []
+        limited: list[str] = []
+        dead: list[str] = []
+        details: list[dict[str, Any]] = []
+        probe_msgs = [{"role": "user", "content": "ok"}]
+        for key in keys:
+            status = "working"
+            code = 200
+            err_msg = ""
+            try:
+                if proto in ("gemini", "gemini_oauth"):
+                    self._call_gemini(base, key, False, probe_model, probe_msgs, "", [], "low")
+                elif proto == "anthropic":
+                    self._call_anthropic(base, key, probe_model, probe_msgs, "", [])
+                else:
+                    self._call_openai(base, key, probe_model, probe_msgs, "", [], "low")
+            except ProviderError as err:
+                code = err.status_code
+                err_msg = str(err)[:180]
+                low_e = err_msg.lower()
+                if code in (401, 403) or (code == 400 and ("api_key_invalid" in low_e or "api key not valid" in low_e or "invalid api key" in low_e)):
+                    status = "dead"
+                elif code in (402, 429):
+                    status = "rate_limited"
+                elif _is_dead_model_error(err):
+                    status = "working"
+                else:
+                    status = "rate_limited"
+            except Exception as exc:
+                err_msg = str(exc)[:180]
+                status = "rate_limited"
+            masked = key[:6] + "..." + key[-4:] if len(key) > 10 else "***"
+            details.append({"masked": masked, "status": status, "code": code, "note": err_msg})
+            if status == "dead":
+                dead.append(key)
+            elif status == "working":
+                working.append(key)
+            else:
+                limited.append(key)
+        kept = (working + limited) if prune_dead else keys
+        if prune_dead:
+            self.vault.set_provider_keys(provider_id, kept)
+        refreshed = self.fetch_models(provider_id) if kept else {"ok": False, "models": [], "latency_ms": 0}
+        self.db.update_provider_models_status(
+            provider_id,
+            status=("connected" if kept else "unconfigured"),
+            latency_ms=int(refreshed.get("latency_ms", 0)) if isinstance(refreshed, dict) else 0,
+        )
+        return {
+            "ok": True,
+            "provider_id": provider_id,
+            "kept": len(kept),
+            "working": len(working),
+            "rate_limited": len(limited),
+            "removed": len(dead) if prune_dead else 0,
+            "details": details,
         }
 
     def chat_once(
@@ -304,17 +398,35 @@ class ProviderClient:
         proto = provider.get("protocol", "openai")
         base = provider["base_url"].rstrip("/")
 
-        try:
-            if proto in ("gemini", "gemini_oauth"):
-                result = self._call_gemini(base, token, auth_kind == "oauth", model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
-            elif proto == "anthropic":
-                result = self._call_anthropic(base, token, model_id, canonical_messages, system_prompt, tool_schemas)
-            else:
-                result = self._call_openai(base, token, model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
-        except ProviderError as err:
-            if auth_kind == "api_key" and err.status_code in (0, 401, 402, 403, 408, 429):
-                self.vault.mark_key_cooldown(provider_id, token, seconds=90 if err.status_code in (0, 408, 429) else 300)
-            raise
+        auth_attempts: list[tuple[str, str]] = [(auth_kind, token)]
+        if auth_kind == "api_key":
+            for extra_k in self.vault.get_provider_keys(provider_id):
+                if extra_k and extra_k != token:
+                    auth_attempts.append(("api_key", extra_k))
+        last_call_err: ProviderError | None = None
+        result: dict[str, Any] | None = None
+        for ak, tok in auth_attempts:
+            try:
+                if proto in ("gemini", "gemini_oauth"):
+                    result = self._call_gemini(base, tok, ak == "oauth", model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
+                elif proto == "anthropic":
+                    result = self._call_anthropic(base, tok, model_id, canonical_messages, system_prompt, tool_schemas)
+                else:
+                    result = self._call_openai(base, tok, model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
+                break
+            except ProviderError as err:
+                last_call_err = err
+                low_e = str(err).lower()
+                is_key_err = err.status_code in (0, 401, 402, 403, 408, 429) or (
+                    err.status_code == 400 and ("api_key_invalid" in low_e or "api key not valid" in low_e or "invalid api key" in low_e)
+                )
+                if ak == "api_key" and is_key_err:
+                    self.vault.mark_key_cooldown(provider_id, tok, seconds=90 if err.status_code in (0, 408, 429) else 300)
+                    continue
+                raise
+        if result is None:
+            assert last_call_err is not None
+            raise last_call_err
 
         if token_diet and not result.get("tool_calls"):
             cache_key = hashlib.sha256(
@@ -537,14 +649,30 @@ class ProviderClient:
         }
 
 
+def _is_non_chat_model(model_id: str) -> bool:
+    """Return True for non-chat TTS, guard, ASR, embedding, or pure image/video generation model IDs."""
+    low = (model_id or "").lower()
+    if not low:
+        return True
+    bad_subs = (
+        "-tts", "prompt-guard", "orpheus", "whisper", "embed", "imagen-", "veo-",
+        "lyria-", "robotics-", "computer-use", "aqa", "speaker-detection",
+        "studiovoice", "synthetic-video-detector", "flux_2", "qwen-image",
+    )
+    return any(b in low for b in bad_subs)
+
+
 def _is_dead_model_error(err: ProviderError) -> bool:
     msg = str(err).lower()
+    if "api_key_invalid" in msg or "api key not valid" in msg or "invalid api key" in msg:
+        return False
     if err.status_code == 404:
         return True
     if err.status_code in (400, 403, 410):
         needles = (
             "model_not_found", "model not found", "does not exist",
-            "decommissioned", "deprecated", "not supported", "unknown model", "invalid model",
+            "decommissioned", "deprecated", "not supported", "unknown model",
+            "invalid model", "no longer available",
         )
         return any(n in msg for n in needles)
     return False
@@ -679,3 +807,18 @@ class FailoverRouter:
             refreshed += 1
             pruned += int(res.get("pruned", 0))
         return {"ok": True, "refreshed_providers": refreshed, "pruned": pruned}
+
+    def verify_all_keys(self, prune_dead: bool = True) -> dict[str, Any]:
+        """Verify every saved API key across all configured providers, keeping working/limited keys only."""
+        results: list[dict[str, Any]] = []
+        total_kept = 0
+        total_removed = 0
+        for p in self.db.list_providers():
+            pid = str(p.get("id") or "")
+            if not pid or not self.vault.get_provider_keys(pid):
+                continue
+            r = self.client.verify_provider_keys(pid, prune_dead=prune_dead)
+            results.append(r)
+            total_kept += int(r.get("kept", 0))
+            total_removed += int(r.get("removed", 0))
+        return {"ok": True, "kept": total_kept, "removed": total_removed, "providers": results}

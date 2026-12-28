@@ -169,6 +169,8 @@ class BridgeState:
         self.tasks: dict[str, dict[str, Any]] = {}
         self.pty_sessions: dict[str, PtySession] = {}
         self.power_tags: set[str] = set()
+        self.browser_rpc_url: str = ""
+        self.browser_rpc_token: str = ""
         self.lock = threading.Lock()
 
     def resolve_path(self, raw: str, req_cwd: str = "") -> Path:
@@ -511,6 +513,46 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             rec["proc"].stdin.flush()
             return {"ok": True}
 
+    if tool == "browser_action":
+        if getattr(STATE, "browser_rpc_url", ""):
+            try:
+                b_req = urllib.request.Request(
+                    STATE.browser_rpc_url,
+                    data=json.dumps({
+                        "op": str(args.get("op") or "snapshot"),
+                        "url": str(args.get("url") or ""),
+                        "ref": str(args.get("ref") or ""),
+                        "text": str(args.get("text") or ""),
+                        "script": str(args.get("script") or ""),
+                    }).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Jarvis-Token": str(getattr(STATE, "browser_rpc_token", "")),
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(b_req, timeout=25) as br:
+                    return json.loads(br.read().decode("utf-8", "replace") or "{}")
+            except Exception as bex:
+                return {"ok": False, "error": f"GeckoView RPC error: {bex}"}
+        try:
+            sys_core = Path.home() / "projects" / "jarvis-os" / "core"
+            if not sys_core.is_dir():
+                sys_core = Path("/usr/lib/jarvis-os")
+            if sys_core.is_dir() and str(sys_core) not in sys.path:
+                sys.path.insert(0, str(sys_core))
+            from jarvis_os_core.tools import AutonomousBrowserController  # type: ignore
+            br_ctrl = AutonomousBrowserController()
+            return br_ctrl.action(
+                op=str(args.get("op") or "snapshot"),
+                url=str(args.get("url") or ""),
+                ref=str(args.get("ref") or ""),
+                text=str(args.get("text") or ""),
+                script=str(args.get("script") or ""),
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"Browser action unavailable: {exc}"}
+
     if tool == "mcp_call":
         sid = str(args.get("server_id") or "")
         cmd_u = str(args.get("command_or_url") or "")
@@ -815,7 +857,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
     hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.5",
+        "User-Agent": "GeminiCLI/1.0" if is_strict else "JarvisOS/8.4.6",
     }
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
@@ -828,7 +870,7 @@ def _call_bridge_http_mcp(url: str, method: str = "tools/call", params: dict[str
                 return r.status, r.read().decode("utf-8", errors="replace"), sid_h
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace"), ""
-    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.5"}
+    cinfo = {"name": "gemini-cli", "version": "1.0.0"} if is_strict else {"name": "jarvis-os", "version": "8.4.6"}
     code, body, _ = _post_rpc(method, params)
     if (code in (400, 404, 405, 406) or ('"error"' in body and ("session" in body.lower() or "-32000" in body or "-32600" in body))) and method != "initialize":
         _, _, sess = _post_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": cinfo})
@@ -2546,7 +2588,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": True}},
-                        "serverInfo": {"name": "jarvis_os", "version": "8.4.5"},
+                        "serverInfo": {"name": "jarvis_os", "version": "8.4.6"},
                     },
                 })
                 return
@@ -2560,6 +2602,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     {"name": "jarvis_use_skill_plugin", "description": "Search, auto-match & load Skills, Plugins & Agents (OpenMontage, Monetag SDK, ECC, OpenClaw).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "query": {"type": "string"}, "item_id": {"type": "string"}, "kind": {"type": "string"}}, "required": ["op"]}},
                     {"name": "jarvis_create_video", "description": "Render motion-graphics, documentary or AI video MP4 and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "duration_sec": {"type": "integer"}}, "required": ["prompt"]}},
                     {"name": "jarvis_remove_watermark", "description": "Remove company watermarks/logos (HeyGen, InVideo, Runway, Kling, etc.) from video path or URL.", "inputSchema": {"type": "object", "properties": {"video_path_or_url": {"type": "string"}, "company": {"type": "string"}, "regions": {"type": "string"}}, "required": ["video_path_or_url"]}},
+                    {"name": "jarvis_browser_action", "description": "Control JarvisOS Brain+Eyes GeckoView browser invisibly (open, snapshot, screenshot, click ref or xy:x,y, type, submit, press_key, hover, select_option, scroll, wait_for, list_profiles, save_profile, switch_profile, new_profile, delete_profile)", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"}, "text": {"type": "string"}, "script": {"type": "string"}}, "required": ["op"]}},
                 ]
                 self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
                 return
@@ -2574,15 +2617,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "jarvis_social_campaign": "social_campaign",
                     "jarvis_platform_action": "platform_action",
                     "jarvis_remove_watermark": "remove_video_watermark",
+                    "jarvis_browser_action": "browser_action",
                 }.get(t_name, t_name)
                 if t_name == "jarvis_mcp_search":
                     t_args = {"server_id": "search", "method": "search", "tool_name": str(t_args.get("query") or "")}
-                t_res = execute_tool(mapped, t_args)
+                if mapped == "browser_action" and getattr(STATE, "browser_rpc_url", ""):
+                    try:
+                        b_req = urllib.request.Request(
+                            STATE.browser_rpc_url,
+                            data=json.dumps({
+                                "op": str(t_args.get("op") or "snapshot"),
+                                "url": str(t_args.get("url") or ""),
+                                "ref": str(t_args.get("ref") or ""),
+                                "text": str(t_args.get("text") or ""),
+                                "script": str(t_args.get("script") or ""),
+                            }).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Jarvis-Token": str(getattr(STATE, "browser_rpc_token", "")),
+                            },
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(b_req, timeout=25) as br:
+                            t_res = json.loads(br.read().decode("utf-8", "replace") or "{}")
+                    except Exception as bex:
+                        t_res = {"ok": False, "error": f"GeckoView RPC error: {bex}"}
+                else:
+                    t_res = execute_tool(mapped, t_args)
                 self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": json.dumps(t_res, ensure_ascii=False)}], "structuredContent": t_res}})
                 return
             self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unsupported MCP method: {meth}"}})
             return
         if path == "/api/agy/run":
+            if body.get("browser_rpc_url"):
+                STATE.browser_rpc_url = str(body.get("browser_rpc_url") or "")
+            if body.get("browser_rpc_token"):
+                STATE.browser_rpc_token = str(body.get("browser_rpc_token") or "")
             extra_m = body.get("mcp_sync_entries") if isinstance(body.get("mcp_sync_entries"), list) else None
             srv_port = int(self.server.server_address[1]) if hasattr(self.server, "server_address") else 18765
             sync_agy_mcp_config(extra_mcps=extra_m, bridge_url=f"http://127.0.0.1:{srv_port}/mcp")

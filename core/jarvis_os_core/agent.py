@@ -466,7 +466,8 @@ class JarvisAgent:
                 "video", "image", "photo", "audio", "voice", "watermark", "mcp", "skill", "plugin", "install",
                 "social", "insta", "youtube", "schedule", "kaggle", "colab", "upload", "download", "script",
                 "list", "read", "open", "save", "sync", "export", "clone", "fetch", "crawl", "scrape", "deploy",
-                "bana", "banao", "kar", "karo", "dekho", "kholo", "laga",
+                "publish", "flow", "google", "login", "account", "click", "website", "switch",
+                "profile", "bana", "banao", "kar", "karo", "dekho", "dekh", "kholo", "laga",
             ))
         )
         auto_caps = self._auto_activate_relevant_capabilities(user_text) if wants_tools_now else {"skills": [], "mcps": []}

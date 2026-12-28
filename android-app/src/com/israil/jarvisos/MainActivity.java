@@ -101,6 +101,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private volatile java.net.ServerSocket activeBridgeSetupSocket = null;
     private volatile java.net.ServerSocket activeMediaSocket = null;
     private volatile int localMediaPort = 0;
+    private final String localBrowserRpcToken = UUID.randomUUID().toString().replace("-", "");
     private View fullscreenCustomView = null;
     private WebChromeClient.CustomViewCallback fullscreenCallback = null;
     private FrameLayout fullscreenContainer = null;
@@ -933,6 +934,16 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         return geckoBrowser.runBrowserAction(op, url, ref, text, script);
     }
 
+    @Override
+    public String getLocalRpcUrl() {
+        return localMediaPort > 0 ? ("http://127.0.0.1:" + localMediaPort + "/api/browser/action") : "";
+    }
+
+    @Override
+    public String getLocalRpcToken() {
+        return localBrowserRpcToken;
+    }
+
     private void bringAppAndNotifyAuth(String prov, boolean ok, String msg) {
         try {
             Intent bringBack = new Intent(MainActivity.this, MainActivity.class);
@@ -1284,6 +1295,22 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             new Thread(() -> {
                 JSONObject res = engine.probeAndPruneAll();
                 mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAllProbed && window.onAllProbed(" + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void verifyProviderKeysAsync(String providerId) {
+            new Thread(() -> {
+                JSONObject res = engine.verifyProviderKeysJson(providerId, true);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onProviderKeysVerified && window.onProviderKeysVerified(" + JSONObject.quote(providerId) + "," + res.toString() + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void verifyAllProviderKeysAsync() {
+            new Thread(() -> {
+                JSONObject res = engine.verifyAllProviderKeysJson(true);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAllKeysVerified && window.onAllKeysVerified(" + res.toString() + ");", null));
             }).start();
         }
 
@@ -3675,6 +3702,44 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
             String reqLine = br.readLine();
             if (reqLine == null || reqLine.isEmpty()) return;
+            if (reqLine.startsWith("POST /api/browser/action")) {
+                int contentLen = 0;
+                String authTok = "";
+                String hLine;
+                while ((hLine = br.readLine()) != null && !hLine.isEmpty()) {
+                    String hl = hLine.toLowerCase(Locale.US);
+                    if (hl.startsWith("content-length:")) {
+                        try { contentLen = Integer.parseInt(hLine.substring(15).trim()); } catch (Exception ignored) {}
+                    } else if (hl.startsWith("x-jarvis-token:")) {
+                        authTok = hLine.substring(15).trim();
+                    }
+                }
+                if (!localBrowserRpcToken.equals(authTok)) {
+                    sock.getOutputStream().write("HTTP/1.1 403 Forbidden\r\nContent-Length: 26\r\n\r\n{\"ok\":false,\"error\":\"403\"}".getBytes("UTF-8"));
+                    return;
+                }
+                char[] cbuf = new char[Math.min(65536, Math.max(0, contentLen))];
+                int readN = 0;
+                while (readN < cbuf.length) {
+                    int r = br.read(cbuf, readN, cbuf.length - readN);
+                    if (r <= 0) break;
+                    readN += r;
+                }
+                String bodyStr = new String(cbuf, 0, readN);
+                JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
+                String outJson = runBrowserAction(
+                        reqJson.optString("op", "snapshot"),
+                        reqJson.optString("url", ""),
+                        reqJson.optString("ref", ""),
+                        reqJson.optString("text", ""),
+                        reqJson.optString("script", "")
+                );
+                byte[] outBytes = outJson.getBytes("UTF-8");
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + outBytes.length + "\r\nConnection: close\r\n\r\n";
+                sock.getOutputStream().write(hdr.getBytes("UTF-8"));
+                sock.getOutputStream().write(outBytes);
+                return;
+            }
             String[] parts = reqLine.split(" ");
             if (parts.length < 2) return;
             String method = parts[0].toUpperCase(Locale.US);

@@ -640,7 +640,7 @@
       <button class="btn-ghost" id="btnToggleBrVis" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="toggleBrowserPreview()">Hide</button>
       <button class="btn-ind" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="saveBrowserSessionNow()">🔒 Save Session (Bg)</button>
       <button class="btn-ind" style="min-height:36px;padding:6px 12px;font-size:12px;background:linear-gradient(135deg,#10B981,#0EA5E9)" onclick="openBrowserExtensionsSheet()">🧩 Extensions</button>
-      <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
+      <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openBrowserSavedSitesSheet()">👤 Flow &amp; Sites</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="openCurrentInExternalBrowser()">Chrome</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="snapshotBrowserToChat()">Read DOM</button>
       <button class="btn-ghost" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="showBrowserLogsModal()">Logs</button>
@@ -655,7 +655,7 @@
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
         <button class="btn-ind" onclick="toggleBrowserPreview(true)">Show Preview</button>
         <button class="btn-ghost" onclick="openBrowserExtensionsSheet()">🧩 Extensions &amp; Scripts</button>
-        <button class="btn-ghost" onclick="openBrowserSavedSitesSheet()">Saved Sites</button>
+        <button class="btn-ghost" onclick="openBrowserSavedSitesSheet()">👤 Flow &amp; Sites</button>
       </div>
     </div>
   </section>
@@ -2626,7 +2626,7 @@ function connectProviderFromPicker(pid, pname) {
   switchView("setting-detail");
   openDetail("providers", "Providers & Models Hub");
   setTimeout(() => {
-    const inp = document.getElementById("catSearch");
+    const inp = document.getElementById("provCatalogSearch");
     if (inp) { inp.value = pname || pid; filterProvidersCatalog(inp.value); }
     const box = document.getElementById("pinl-" + pid);
     if (box) box.style.display = "block";
@@ -3027,6 +3027,7 @@ function openDetail(id, title) {
         <b>${st.providers}+ Providers • ${st.models.toLocaleString()}+ Models Listed</b>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button class="btn-ghost" onclick="syncDeviceVaultUi()">Sync Saved APIs</button>
+          <button class="btn-ghost" onclick="verifyAllWorkingKeys()" id="btnVerifyAllKeys">🧹 Keep Working Keys Only</button>
           <button class="btn-ind" onclick="runProbePruneAll()" id="btnPruneAll">Probe &amp; Remove Dead Models</button>
         </div>
       </div>
@@ -3411,7 +3412,7 @@ function openDetail(id, title) {
     try { savedSites = JSON.parse(callBridge("listBrowserSavedSites") || "[]"); } catch (e) {}
     html += `<div class="sub-card">
       <b>🔒 Browser Persistent Cookie Vault (1-Time Sign In → Background Run)</b>
-      <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Sign in once inside Built-In Browser and tap <b>Save Session (Bg)</b>. Jarvis reuses saved cookies in background headless calls across restarts. <i>Note: Google Flow (labs.google/fx) blocks WebView Google login (403 disallowed_useragent); use Chrome OAuth / Pollinations / PixVerse instead.</i></div>
+      <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Sign in once inside Built-In GeckoView Browser and tap <b>Save Session (Bg)</b> or save multiple accounts under <b>👤 Flow &amp; Sites</b>. Jarvis reuses saved HttpOnly cookies in background headless calls (and sees the UI via DOM + Screenshot vision).</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
         <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://platform.pixverse.ai/')">Sign In PixVerse</button>
         <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px" onclick="openUrlInBrowser('https://enter.pollinations.ai/')">Sign In Pollinations</button>
@@ -4705,6 +4706,7 @@ function renderProviderCatalogList(query) {
     ${(p.keys_masked && p.keys_masked.length) ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">${p.keys_masked.map((km, ki) => `<span style="font-size:11px;background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.28);color:#A7F3D0;padding:2px 7px;border-radius:8px;display:inline-flex;align-items:center;gap:5px">Key #${ki+1}: ${esc(km)} <b style="cursor:pointer;color:#FDA4AF" onclick="removeProvKeyUi('${esc(p.id)}',${ki})">&times;</b></span>`).join("")}</div>` : ""}
     <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
       <button class="btn-ghost" onclick="testProv('${p.id}')">Test</button>
+      <button class="btn-ghost" onclick="verifyProvKeys('${p.id}')">Keep Working</button>
       <button class="btn-ghost" onclick="loadProvModels('${p.id}')">Sync Live</button>
       <button class="btn-ghost" onclick="showProvModelsModal('${p.id}')">View ${(p.models_count || (p.models||[]).length)} Models</button>
       ${p.connected ? `<button class="btn-ghost" onclick="reconnectProvUi('${p.id}','${esc(p.auth_type||"")}')">Reconnect</button>` : ""}
@@ -4777,6 +4779,31 @@ function saveCustomProv() {
   boot(); openDetail("providers", "Providers & Models Hub");
 }
 function testProv(pid) { document.getElementById("pst-" + pid).textContent = "Testing..."; callBridge("testProviderAsync", pid); }
+function verifyProvKeys(pid) {
+  const el = document.getElementById("pst-" + pid);
+  if (el) el.textContent = "Verifying working keys...";
+  callBridge("verifyProviderKeysAsync", pid);
+}
+function verifyAllWorkingKeys() {
+  const el = document.getElementById("pruneStatus");
+  if (el) el.textContent = "Verifying every key & keeping working/active keys only (removing dead 401/403 keys)...";
+  showToast("Verifying keys across providers...");
+  callBridge("verifyAllProviderKeysAsync");
+}
+window.onProviderKeysVerified = function(pid, res) {
+  const r = typeof res === "string" ? JSON.parse(res || "{}") : (res || {});
+  const el = document.getElementById("pst-" + pid);
+  if (el) el.textContent = r.ok ? `Kept ${r.kept || 0} working (${r.working || 0} live, ${r.rate_limited || 0} rate-limited) • Removed ${r.removed || 0} dead` : ("Error: " + (r.error || "Verify failed"));
+  showToast(`${pid}: Kept ${r.kept || 0} working, removed ${r.removed || 0} dead`);
+  const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); }
+};
+window.onAllKeysVerified = function(res) {
+  const r = typeof res === "string" ? JSON.parse(res || "{}") : (res || {});
+  const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); openDetail("providers","Providers & Models Hub"); }
+  const el = document.getElementById("pruneStatus");
+  if (el) el.textContent = `Verified all keys: ${r.kept || 0} active kept • ${r.removed || 0} dead keys removed!`;
+  showToast(`Kept ${r.kept || 0} working keys • Removed ${r.removed || 0} dead`);
+};
 function loadProvModels(pid) { document.getElementById("pst-" + pid).textContent = "Loading /models..."; callBridge("loadModelsAsync", pid); }
 window.onProviderTested = function(pid, res) {
   const el = document.getElementById("pst-" + pid);
@@ -4861,10 +4888,33 @@ function clearBrowserSiteCookiesUi(dom) {
 }
 function openBrowserSavedSitesSheet() {
   let sites = [];
+  let profData = { active_id: "", profiles: [] };
   try { sites = JSON.parse(callBridge("listBrowserSavedSites") || "[]"); } catch (e) {}
-  document.getElementById("sheetTitle").textContent = "GeckoView Headless Sessions & Cookie Vault";
+  try { profData = JSON.parse(callBridge("browserExec", "list_profiles", "", "", "", "") || "{}"); } catch (e) {}
+  const profs = Array.isArray(profData.profiles) ? profData.profiles : [];
+  const activeId = profData.active_id || "";
+  document.getElementById("sheetTitle").textContent = "Google Flow Accounts & GeckoView Sessions";
   document.getElementById("sheetBody").innerHTML = `
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Powered by <b>Mozilla GeckoView 130</b> + Offscreen <code>1280&times;720</code> Headless Session + <code>browser.cookies</code> HttpOnly Vault. Sign in once here (Google Login / Flow / PixVerse / IG / YT), tap <b>Save Session (Bg)</b>, and Jarvis automates silently without opening a visible browser!</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Powered by <b>Mozilla GeckoView 130</b> + Offscreen <code>1280&times;720</code> Headless Session + HttpOnly Cookie Switcher. Switch multiple Google Flow accounts in 1 tap (or let Jarvis switch via Brain+Eyes):</div>
+    <div class="sub-card" style="padding:10px;margin-bottom:8px">
+      <div style="font-size:12px;font-weight:700;margin-bottom:6px">👤 Google Flow Accounts (Multi-Account Switcher)</div>
+      <input id="flowProfNameInput" class="field" placeholder="Optional label (e.g. Flow Account #1 or email)" style="margin-bottom:6px" />
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="saveCurrentFlowProfileUi()">💾 Save Current Account</button>
+        <button class="btn-ghost" style="font-size:11.5px;padding:6px 10px;border-color:rgba(34,211,238,.45);color:#67E8F9" onclick="newFlowProfileLoginUi()">➕ Login New Account</button>
+      </div>
+      ${profs.length ? profs.map(p => {
+        const isAct = activeId && activeId === p.id;
+        return `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:7px 8px;border:1px solid ${isAct ? 'rgba(34,211,238,.55)' : 'var(--border)'};border-radius:10px;margin-top:6px">
+          <div style="min-width:0;flex:1">
+            <div style="font-size:12.5px;font-weight:700">${esc(p.name || p.id)} ${isAct ? '<span style="color:#34D399;font-size:11px">● Active</span>' : ''}</div>
+            <div style="font-size:11px;color:var(--muted)">${p.cookies_count || 0} cookies</div>
+          </div>
+          <button class="btn-ind" style="padding:5px 9px;font-size:11px" onclick="switchFlowProfileUi('${esc(p.id)}')">Switch</button>
+          <button class="btn-ghost" style="padding:5px 9px;font-size:11px;color:#FDA4AF" onclick="deleteFlowProfileUi('${esc(p.id)}')">Del</button>
+        </div>`;
+      }).join("") : '<div class="muted" style="font-size:11.5px">No Flow accounts saved yet. Sign in to labs.google/fx/tools/flow and tap <b>Save Current Account</b>.</div>'}
+    </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
       <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://labs.google/fx/tools/flow')">Google Flow</button>
       <button class="btn-ind" style="font-size:11.5px;padding:6px 10px" onclick="document.getElementById('bottomSheet').classList.remove('open');openUrlInBrowser('https://platform.pixverse.ai/')">PixVerse</button>
@@ -4886,6 +4936,34 @@ function openBrowserSavedSitesSheet() {
     </div>`).join("") : `<div class="sub-card" style="color:var(--muted)">No saved sites yet. Tap a site above, sign in once, and tap 🔒 Save Session (Bg).</div>`}
     ${sites.length ? `<button class="btn-ghost" style="width:100%;margin-top:8px;color:#FDA4AF" onclick="clearBrowserSiteCookiesUi('');openBrowserSavedSitesSheet()">Clear All Saved Cookies</button>` : ""}`;
   document.getElementById("bottomSheet").classList.add("open");
+}
+function saveCurrentFlowProfileUi() {
+  const inp = document.getElementById("flowProfNameInput");
+  const name = inp ? inp.value.trim() : "";
+  const curUrl = (document.getElementById("brUrl") && document.getElementById("brUrl").value.trim()) || "https://labs.google/fx/tools/flow";
+  let res = {};
+  try { res = JSON.parse(callBridge("browserExec", "save_profile", curUrl, "", name, "") || "{}"); } catch (e) {}
+  showToast(res.ok ? ("Saved " + (res.profile && res.profile.name ? res.profile.name : "Flow profile") + " (" + (res.profile && res.profile.cookies_count || 0) + " cookies)") : (res.error || "Save failed"));
+  openBrowserSavedSitesSheet();
+}
+function newFlowProfileLoginUi() {
+  const inp = document.getElementById("flowProfNameInput");
+  const name = inp ? inp.value.trim() : "";
+  try { callBridge("browserExec", "new_profile", "https://labs.google/fx/tools/flow", "", name, ""); } catch (e) {}
+  document.getElementById("bottomSheet").classList.remove("open");
+  openUrlInBrowser("https://labs.google/fx/tools/flow");
+  showToast("Current Flow session backed up! Sign into your next Google account.");
+}
+function switchFlowProfileUi(pid) {
+  let res = {};
+  try { res = JSON.parse(callBridge("browserExec", "switch_profile", "https://labs.google/fx/tools/flow", "", pid, "") || "{}"); } catch (e) {}
+  showToast(res.ok ? ("Switched to " + (res.profile && res.profile.name ? res.profile.name : pid)) : (res.error || "Switch failed"));
+  openBrowserSavedSitesSheet();
+}
+function deleteFlowProfileUi(pid) {
+  try { callBridge("browserExec", "delete_profile", "", "", pid, ""); } catch (e) {}
+  showToast("Removed profile");
+  openBrowserSavedSitesSheet();
 }
 function importBrowserCookiesUi() {
   const u = (document.getElementById("brUrl").value || "https://labs.google/fx/tools/flow").trim();

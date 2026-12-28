@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 19;
+    private static final int DB_VERSION = 20;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -56,7 +56,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE IF NOT EXISTS threads (" +
                 "id TEXT PRIMARY KEY, title TEXT NOT NULL, project_name TEXT NOT NULL DEFAULT 'default'," +
                 "backend_source TEXT NOT NULL DEFAULT 'jarvis_os', active_provider TEXT NOT NULL DEFAULT 'gemini'," +
-                "active_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash', created_at REAL NOT NULL, updated_at REAL NOT NULL)");
+                "active_model TEXT NOT NULL DEFAULT 'gemini-flash-lite-latest', created_at REAL NOT NULL, updated_at REAL NOT NULL)");
 
         db.execSQL("CREATE TABLE IF NOT EXISTS messages (" +
                 "id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL," +
@@ -232,6 +232,42 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 db.execSQL("UPDATE providers SET models_json='[]' WHERE is_custom=0 AND (last_status='untested' OR last_status='') AND id IN ('gemini','google_oauth','openrouter','groq','anthropic','openai','deepseek','mistral')");
             } catch (Exception ignored) {}
         }
+        if (oldVersion < 20) {
+            try {
+                cachedCatalog = null;
+                String[][] fixes = {
+                        {"gemini", "gemini-flash-lite-latest", "[\"gemini-flash-lite-latest\",\"gemini-3.5-flash-lite\",\"gemini-3.5-flash\",\"gemini-flash-latest\",\"gemini-3.1-pro-preview\"]"},
+                        {"google_oauth", "gemini-flash-lite-latest", "[\"gemini-flash-lite-latest\",\"gemini-3.5-flash\",\"gemini-flash-latest\",\"gemini-3.1-pro-preview\"]"},
+                        {"groq", "openai/gpt-oss-20b", "[\"openai/gpt-oss-20b\",\"openai/gpt-oss-120b\",\"qwen/qwen3.8-27b\",\"qwen/qwen3-32b\",\"llama-3.1-8b-instant\"]"},
+                        {"openrouter", "openrouter/free", "[\"openrouter/free\",\"recursive/flint-v1.1:free\",\"liquid/lfm-3-1.7b:free\",\"nvidia/nemotron-3.5-lightning:free\",\"google/gemma-4-26b-a4b-it:free\"]"},
+                        {"nvidia", "qwen/qwen4-35b-a3b", "[\"qwen/qwen4-35b-a3b\",\"nvidia/nemotron-3.5-lightning-30b-a3b\",\"nvidia/nemotron-3.5-super-vl-120b-a12b\",\"moonshotai/kimi-k3.1-pro\"]"}
+                };
+                for (String[] fx : fixes) {
+                    try (android.database.Cursor c = db.rawQuery("SELECT config_json FROM providers WHERE id=?", new String[]{fx[0]})) {
+                        if (c.moveToFirst()) {
+                            String cfgStr = c.getString(0);
+                            org.json.JSONObject cfg = new org.json.JSONObject(cfgStr != null ? cfgStr : "{}");
+                            cfg.put("default_model", fx[1]);
+                            org.json.JSONArray marr = new org.json.JSONArray();
+                            org.json.JSONArray idsArr = new org.json.JSONArray(fx[2]);
+                            for (int i = 0; i < idsArr.length(); i++) {
+                                String mid = idsArr.getString(i);
+                                marr.put(new org.json.JSONObject().put("id", mid).put("name", mid)
+                                        .put("context", "groq".equals(fx[0]) ? 131072 : 1048576)
+                                        .put("tools", true)
+                                        .put("vision", !"groq".equals(fx[0]) || mid.contains("qwen3.8")));
+                            }
+                            android.content.ContentValues cv = new android.content.ContentValues();
+                            cv.put("config_json", cfg.toString());
+                            cv.put("models_json", marr.toString());
+                            db.update("providers", cv, "id=?", new String[]{fx[0]});
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                db.execSQL("UPDATE threads SET active_model='auto' WHERE active_model IN ('gemini-2.5-flash','gemini-2.5-pro','gemini-2.5-flash-lite','llama-3.3-70b-versatile','deepseek/deepseek-chat-v3-0324:free','gemini-2.5-flash-preview-tts','meta-llama/llama-prompt-guard-2-86m')");
+                db.execSQL("UPDATE settings SET value='auto' WHERE key='active_model' AND value IN ('gemini-2.5-flash','gemini-2.5-pro','gemini-2.5-flash-lite','llama-3.3-70b-versatile','deepseek/deepseek-chat-v3-0324:free')");
+            } catch (Exception ignored) {}
+        }
     }
 
     private void seedDefaults() {
@@ -273,26 +309,26 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             seedProvider(db, "gemini", "Google Gemini (AI Studio)", "Gemini", "#4285F4", "gemini", "api_key_or_oauth",
                     "https://generativelanguage.googleapis.com/v1beta",
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    "gemini-2.5-flash", 1,
-                    new String[]{"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"});
+                    "gemini-flash-lite-latest", 1,
+                    new String[]{"gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.1-pro-preview"});
 
             seedProvider(db, "google_oauth", "Google Account OAuth", "Google OAuth", "#0F9D58", "gemini_oauth", "oauth",
                     "https://generativelanguage.googleapis.com/v1beta",
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    "gemini-2.5-flash", 2,
-                    new String[]{"gemini-2.5-flash", "gemini-2.5-pro"});
+                    "gemini-flash-lite-latest", 2,
+                    new String[]{"gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.1-pro-preview"});
 
             seedProvider(db, "groq", "Groq Cloud (Ultra-Fast)", "Groq", "#F55036", "openai", "api_key",
                     "https://api.groq.com/openai/v1",
                     "https://api.groq.com/openai/v1/models",
-                    "llama-3.3-70b-versatile", 3,
-                    new String[]{"llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"});
+                    "openai/gpt-oss-20b", 3,
+                    new String[]{"openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "qwen/qwen3-32b", "llama-3.1-8b-instant"});
 
             seedProvider(db, "openrouter", "OpenRouter (Free & Pro)", "OpenRouter", "#6366F1", "openai", "api_key",
                     "https://openrouter.ai/api/v1",
                     "https://openrouter.ai/api/v1/models",
-                    "deepseek/deepseek-chat-v3-0324:free", 4,
-                    new String[]{"deepseek/deepseek-chat-v3-0324:free", "deepseek/deepseek-r1:free", "qwen/qwen-2.5-coder-32b-instruct:free"});
+                    "openrouter/free", 4,
+                    new String[]{"openrouter/free", "recursive/flint-v1.1:free", "liquid/lfm-3-1.7b:free", "nvidia/nemotron-3.5-lightning:free", "google/gemma-4-26b-a4b-it:free"});
 
             seedProvider(db, "github_oauth", "GitHub Models / OAuth", "GitHub", "#24292F", "openai", "oauth",
                     "https://models.inference.ai.azure.com",
@@ -497,16 +533,32 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     public static List<String> parseMultiApiKeys(String raw) {
         List<String> out = new ArrayList<>();
         if (raw == null || raw.trim().isEmpty()) return out;
+        java.util.HashSet<String> labelWords = new java.util.HashSet<>(java.util.Arrays.asList(
+                "key", "api", "apikey", "api_key", "token", "backup", "primary",
+                "gemini", "groq", "openrouter", "nvidia", "huggingface", "kaggle",
+                "openai", "anthropic", "claude", "mistral", "deepseek", "xai"
+        ));
         StringBuilder cleaned = new StringBuilder();
         for (String line : raw.replace("\r", "\n").split("\n")) {
-            String s = line.replaceAll("^\\s*(?:\\d+[.)\\]\\-:]|[-*•])\\s+", "").trim();
+            // Strip numbered bullets even when attached without spaces (e.g. 1.gsk_... or 2)AIza...)
+            String s = line.replaceAll("^\\s*(?:\\d{1,3}[.)\\]\\-:]|[-*•])\\s*", "")
+                    .replaceAll("^(?:[a-zA-Z_]{2,18}(?:\\s*\\d+)?\\s*[:=]\\s*)", "")
+                    .trim();
             if (!s.isEmpty()) {
                 if (cleaned.length() > 0) cleaned.append(',');
                 cleaned.append(s);
             }
         }
-        for (String part : cleaned.toString().split("[,;\\s]+")) {
-            String trimmed = part.replaceAll("^[\"']+|[\"']+$", "").trim();
+        String[] rawParts = cleaned.toString().split("[,;\\s]+");
+        for (String part : rawParts) {
+            String trimmed = part.replaceAll("^[\"']+|[\"']+$", "")
+                    .replaceFirst("^\\d{1,3}[.)\\]:\\-](?=[A-Za-z_])", "")
+                    .trim();
+            if (trimmed.isEmpty() || trimmed.endsWith(":")) continue;
+            String low = trimmed.toLowerCase(Locale.US).replaceAll("[:=]+$", "");
+            if (labelWords.contains(low) || low.matches("^(?:key|api|token|backup)\\d*$")) continue;
+            trimmed = trimmed.replaceFirst("^(?:[a-zA-Z_]{2,16}\\d*[:=])(?=[A-Za-z0-9_\\-])", "");
+            if (rawParts.length > 1 && trimmed.length() < 10) continue;
             if (trimmed.length() >= 4 && !out.contains(trimmed)) out.add(trimmed);
         }
         return out;
@@ -738,7 +790,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 src.optString("project_name", "default"),
                 src.optString("backend_source", "jarvis_os"),
                 src.optString("active_provider", "gemini"),
-                src.optString("active_model", "gemini-2.5-flash")
+                src.optString("active_model", "gemini-flash-lite-latest")
         );
         String newTid = forked.getString("id");
         JSONArray msgs = getMessages(srcTid);

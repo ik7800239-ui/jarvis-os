@@ -19,6 +19,8 @@
     "testProviderAsync",
     "loadModelsAsync",
     "probeAndPruneAllAsync",
+    "verifyProviderKeysAsync",
+    "verifyAllProviderKeysAsync",
     "saveSetting",
     "savePlatformToken",
     "toggleMcpServer",

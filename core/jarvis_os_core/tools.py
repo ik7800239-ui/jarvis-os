@@ -285,6 +285,121 @@ class AutonomousBrowserController:
         self._save_cookies()
         return {"ok": True, "saved_sites": self.list_saved_sites()}
 
+    def _profiles_dir(self) -> Path:
+        p = self.state_dir / "browser_profiles"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def list_profiles(self, site_filter: str = "") -> dict[str, Any]:
+        pdir = self._profiles_dir()
+        meta_p = pdir / "profiles.json"
+        meta: dict[str, Any] = {}
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                meta = {}
+        items = list(meta.get("profiles") or [])
+        if site_filter:
+            sf = site_filter.lower()
+            items = [it for it in items if sf in str(it.get("site") or it.get("url") or "flow").lower() or sf in str(it.get("name") or "").lower()]
+        return {"ok": True, "active": meta.get("active", ""), "profiles": items}
+
+    def save_profile(self, name: str = "", url: str = "") -> dict[str, Any]:
+        pdir = self._profiles_dir()
+        meta_p = pdir / "profiles.json"
+        meta: dict[str, Any] = {"active": "", "profiles": []}
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                pass
+        profiles = list(meta.get("profiles") or [])
+        q_in = str(name or "").strip()
+        existing = next((p for p in profiles if q_in and (q_in.lower() == str(p.get("id", "")).lower() or q_in.lower() == str(p.get("name", "")).lower())), None)
+        label = str(existing.get("name") if existing else (q_in or f"Flow Account #{len(profiles) + 1}"))
+        pid = str(existing.get("id") if existing else (re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or f"profile_{len(profiles) + 1}"))
+        cfile = pdir / f"{pid}.txt"
+        self._load_cookies()
+        try:
+            jar_copy = http.cookiejar.MozillaCookieJar(str(cfile))
+            for c in self.cookie_jar:
+                jar_copy.set_cookie(c)
+            jar_copy.save(ignore_discard=True, ignore_expires=True)
+        except Exception:
+            if self.cookie_path.is_file():
+                cfile.write_text(self.cookie_path.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8")
+        entry = {"id": pid, "name": label, "site": str(url or self.url or "https://labs.google/fx/tools/flow"), "updated_at": int(time.time())}
+        profiles = [p for p in profiles if p.get("id") != pid]
+        profiles.insert(0, entry)
+        meta = {"active": pid, "profiles": profiles}
+        meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return {"ok": True, "active": pid, "profile": entry, "profiles": profiles}
+
+    def switch_profile(self, name_or_id: str = "") -> dict[str, Any]:
+        pdir = self._profiles_dir()
+        meta_p = pdir / "profiles.json"
+        if not meta_p.is_file():
+            return {"ok": False, "error": "No saved browser profiles"}
+        meta = json.loads(meta_p.read_text(encoding="utf-8", errors="ignore"))
+        q = str(name_or_id or "").strip().lower()
+        target = next((p for p in (meta.get("profiles") or []) if str(p.get("id", "")).lower() == q or str(p.get("name", "")).lower() == q), None)
+        if not target:
+            return {"ok": False, "error": f"Profile not found: {name_or_id}"}
+        pid = str(target["id"])
+        cfile = pdir / f"{pid}.txt"
+        self.cookie_jar.clear()
+        if cfile.is_file() and cfile.stat().st_size > 0:
+            try:
+                tmp_jar = http.cookiejar.MozillaCookieJar(str(cfile))
+                tmp_jar.load(ignore_discard=True, ignore_expires=True)
+                for c in tmp_jar:
+                    self.cookie_jar.set_cookie(c)
+            except Exception:
+                pass
+        self._save_cookies()
+        meta["active"] = pid
+        meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return {"ok": True, "active": pid, "profile": target, "saved_sites": self.list_saved_sites()}
+
+    def new_profile(self, name: str = "", url: str = "") -> dict[str, Any]:
+        cur = self.list_profiles()
+        active_id = str(cur.get("active") or "")
+        if not active_id and self.list_saved_sites():
+            self.save_profile("Flow Account #1", url or "https://labs.google/fx/tools/flow")
+        elif active_id:
+            self.save_profile(active_id, url or "https://labs.google/fx/tools/flow")
+        pdir = self._profiles_dir()
+        meta_p = pdir / "profiles.json"
+        if meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8", errors="ignore"))
+                m["active"] = ""
+                meta_p.write_text(json.dumps(m, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        self.clear_site_cookies("google")
+        self.clear_site_cookies("labs.google")
+        target_url = str(url or "https://labs.google/fx/tools/flow")
+        return {"ok": True, "cleared_active_session": True, "login_url": target_url, "profiles": self.list_profiles().get("profiles", [])}
+
+    def delete_profile(self, name_or_id: str = "") -> dict[str, Any]:
+        pdir = self._profiles_dir()
+        meta_p = pdir / "profiles.json"
+        if not meta_p.is_file():
+            return {"ok": True, "profiles": []}
+        meta = json.loads(meta_p.read_text(encoding="utf-8", errors="ignore"))
+        q = str(name_or_id or "").strip().lower()
+        kept = [p for p in (meta.get("profiles") or []) if str(p.get("id", "")).lower() != q and str(p.get("name", "")).lower() != q]
+        for f in pdir.glob("*.txt"):
+            if f.stem.lower() == q:
+                f.unlink(missing_ok=True)
+        if str(meta.get("active") or "").lower() == q:
+            meta["active"] = ""
+        meta["profiles"] = kept
+        meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return {"ok": True, "profiles": kept}
+
     def _parse_dom(self, raw_html: str, base_url: str) -> None:
         self.html = raw_html
         t_match = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
@@ -338,6 +453,22 @@ class AutonomousBrowserController:
             return snap
         if op == "clear_cookies":
             return self.clear_site_cookies(url or text or ref)
+        if op == "list_profiles":
+            return self.list_profiles(text or url or ref)
+        if op == "save_profile":
+            return self.save_profile(text or ref, url)
+        if op == "switch_profile":
+            return self.switch_profile(text or ref or url)
+        if op == "new_profile":
+            return self.new_profile(text or ref, url)
+        if op == "delete_profile":
+            return self.delete_profile(text or ref or url)
+        if op == "screenshot":
+            snap = self.snapshot()
+            snap["screenshot_note"] = "Desktop HTTP DOM fallback (visual screenshot available inside Android GeckoView / Playwright)"
+            return snap
+        if op in ("press_key", "hover", "select_option"):
+            return {"ok": True, "op": op, "ref": ref, "text": text, "url": self.url}
         if op == "login_visible":
             target_url = str(url or self.url or "").strip()
             if not target_url.startswith("http"):
@@ -601,7 +732,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["open", "snapshot", "click", "type", "submit", "scroll", "back", "get_text", "eval", "wait_for", "cookies_dump", "clear_cookies"]},
+                "op": {"type": "string", "enum": ["open", "snapshot", "screenshot", "click", "type", "submit", "press_key", "hover", "select_option", "scroll", "back", "get_text", "eval", "wait_for", "cookies_dump", "clear_cookies", "list_profiles", "save_profile", "switch_profile", "new_profile", "delete_profile"]},
                 "url": {"type": "string"},
                 "ref": {"type": "string"},
                 "text": {"type": "string"},
@@ -2321,104 +2452,135 @@ def call_kaggle_mcp(
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools_meta}}
 
-    hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.5"}
-    tok_raw = str(token or "").strip() or os.environ.get("KAGGLE_API_TOKEN", "").strip()
-    if not tok_raw:
+    def _split_tokens(raw_s: str) -> list[str]:
+        s = str(raw_s or "").strip()
+        if not s:
+            return []
+        if s.startswith("{") or s.startswith("["):
+            return [s]
+        parts = [p.strip() for p in re.split(r"[\n,;]+", s) if p.strip()]
+        return parts or [s]
+
+    tok_candidates: list[str] = []
+    for raw_cand in (token, os.environ.get("KAGGLE_API_TOKEN", "")):
+        for t in _split_tokens(str(raw_cand or "")):
+            if t and t not in tok_candidates:
+                tok_candidates.append(t)
+    if not tok_candidates:
         acc_tok = Path.home() / ".kaggle" / "access_token"
         if acc_tok.is_file():
             try:
-                tok_raw = acc_tok.read_text(encoding="utf-8", errors="ignore").strip()
+                tok_candidates.extend(_split_tokens(acc_tok.read_text(encoding="utf-8", errors="ignore")))
             except Exception:
                 pass
-    if not tok_raw:
+    if not tok_candidates:
         kjson = Path.home() / ".kaggle" / "kaggle.json"
         if kjson.is_file():
             try:
-                tok_raw = kjson.read_text(encoding="utf-8", errors="ignore").strip()
+                tok_candidates.extend(_split_tokens(kjson.read_text(encoding="utf-8", errors="ignore")))
             except Exception:
                 pass
-    k_user = ""
-    if tok_raw.startswith("{"):
-        try:
-            kd = json.loads(tok_raw)
-            k_user = str(kd.get("username") or "").strip()
-            k_key = str(kd.get("key") or kd.get("token") or "").strip()
-            if k_key.startswith("KGAT_"):
-                hdrs["Authorization"] = f"Bearer {k_key}"
-            elif k_user and k_key:
-                hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_key}".encode("utf-8")).decode("ascii")
-        except Exception:
-            pass
-    elif ":" in tok_raw and not tok_raw.startswith("KGAT_"):
-        u_p, k_p = tok_raw.split(":", 1)
-        k_user = u_p.strip()
-        hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_p.strip()}".encode("utf-8")).decode("ascii")
-    elif tok_raw:
-        hdrs["Authorization"] = f"Bearer {tok_raw}"
+    if not tok_candidates:
+        tok_candidates = [""]
 
     p_dict = params or {}
     t_name = str(p_dict.get("name") or "kaggle_list_kernels").strip()
     t_args = p_dict.get("arguments") if isinstance(p_dict.get("arguments"), dict) else {}
     base = "https://www.kaggle.com/api/v1"
-    ep = f"{base}/datasets/list"
-    http_m = "GET"
-    body_b = None
 
-    def _split_slug(s: str) -> tuple[str, str]:
+    def _build_hdrs_and_user(tok_raw: str) -> tuple[dict[str, str], str]:
+        hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.6"}
+        k_user = ""
+        if tok_raw.startswith("{"):
+            try:
+                kd = json.loads(tok_raw)
+                k_user = str(kd.get("username") or "").strip()
+                k_key = str(kd.get("key") or kd.get("token") or "").strip()
+                if k_key.startswith("KGAT_"):
+                    hdrs["Authorization"] = f"Bearer {k_key}"
+                elif k_user and k_key:
+                    hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_key}".encode("utf-8")).decode("ascii")
+            except Exception:
+                pass
+        elif ":" in tok_raw and not tok_raw.startswith("KGAT_"):
+            u_p, k_p = tok_raw.split(":", 1)
+            k_user = u_p.strip()
+            hdrs["Authorization"] = "Basic " + _b64.b64encode(f"{k_user}:{k_p.strip()}".encode("utf-8")).decode("ascii")
+        elif tok_raw:
+            hdrs["Authorization"] = f"Bearer {tok_raw}"
+        return hdrs, k_user
+
+    def _split_slug(s: str, k_user: str) -> tuple[str, str]:
         pts = [x for x in str(s or "").strip().strip("/").split("/") if x]
         if len(pts) >= 2:
             return pts[0], pts[1]
         return k_user, (pts[0] if pts else "")
 
-    if t_name == "kaggle_list_datasets":
-        ep = f"{base}/datasets/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
-    elif t_name == "kaggle_list_kernels":
-        qs = {"page": t_args.get("page", 1), "pageSize": 20}
-        if t_args.get("search"):
-            qs["search"] = t_args["search"]
-        if t_args.get("mine"):
-            qs["group"] = "profile"
-        elif t_args.get("group"):
-            qs["group"] = t_args["group"]
-        ep = f"{base}/kernels/list?" + urllib.parse.urlencode(qs)
-    elif t_name == "kaggle_pull_kernel":
-        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
-        ep = f"{base}/kernels/pull?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
-    elif t_name == "kaggle_kernel_status":
-        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
-        ep = f"{base}/kernels/status?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
-    elif t_name == "kaggle_kernel_output":
-        uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""))
-        ep = f"{base}/kernels/output?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
-    elif t_name == "kaggle_list_competitions":
-        ep = f"{base}/competitions/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
-    elif t_name == "kaggle_push_kernel":
-        uo, ks = _split_slug(str(t_args.get("slug") or "jarvis-kernel"))
-        if not uo:
-            return {"ok": False, "error": "Include username in slug (`username/kernel-slug`) or save kaggle.json with username."}
-        hdrs["Content-Type"] = "application/json"
-        http_m = "POST"
-        ep = f"{base}/kernels/push"
-        body_b = json.dumps({
-            "slug": f"{uo}/{ks}",
-            "newTitle": str(t_args.get("title") or ks.replace("-", " ").title()),
-            "text": str(t_args.get("text") or "print('Hello from JarvisOS Kaggle GPU!')"),
-            "language": str(t_args.get("language") or "python"),
-            "kernelType": str(t_args.get("kernel_type") or "script"),
-            "enableGpu": bool(t_args.get("enable_gpu", True)),
-            "enableInternet": bool(t_args.get("enable_internet", True)),
-            "isPrivate": True,
-        }).encode("utf-8")
+    last_err: dict[str, Any] = {"ok": False, "error": "No Kaggle token configured"}
+    for idx_tok, cand_tok in enumerate(tok_candidates):
+        hdrs, k_user = _build_hdrs_and_user(cand_tok)
+        ep = f"{base}/datasets/list"
+        http_m = "GET"
+        body_b = None
+        if t_name == "kaggle_list_datasets":
+            ep = f"{base}/datasets/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
+        elif t_name == "kaggle_list_kernels":
+            qs = {"page": t_args.get("page", 1), "pageSize": 20}
+            if t_args.get("search"):
+                qs["search"] = t_args["search"]
+            if t_args.get("mine"):
+                qs["group"] = "profile"
+            elif t_args.get("group"):
+                qs["group"] = t_args["group"]
+            ep = f"{base}/kernels/list?" + urllib.parse.urlencode(qs)
+        elif t_name == "kaggle_pull_kernel":
+            uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""), k_user)
+            ep = f"{base}/kernels/pull?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+        elif t_name == "kaggle_kernel_status":
+            uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""), k_user)
+            ep = f"{base}/kernels/status?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+        elif t_name == "kaggle_kernel_output":
+            uo, ks = _split_slug(str(t_args.get("kernel_slug") or ""), k_user)
+            ep = f"{base}/kernels/output?" + urllib.parse.urlencode({"userName": uo, "kernelSlug": ks})
+        elif t_name == "kaggle_list_competitions":
+            ep = f"{base}/competitions/list?" + urllib.parse.urlencode({k: v for k, v in {"search": t_args.get("search", ""), "page": t_args.get("page", 1)}.items() if v not in ("", None)})
+        elif t_name == "kaggle_push_kernel":
+            uo, ks = _split_slug(str(t_args.get("slug") or "jarvis-kernel"), k_user)
+            if not uo:
+                return {"ok": False, "error": "Include username in slug (`username/kernel-slug`) or save kaggle.json with username."}
+            hdrs["Content-Type"] = "application/json"
+            http_m = "POST"
+            ep = f"{base}/kernels/push"
+            body_b = json.dumps({
+                "slug": f"{uo}/{ks}",
+                "newTitle": str(t_args.get("title") or ks.replace("-", " ").title()),
+                "text": str(t_args.get("text") or "print('Hello from JarvisOS Kaggle GPU!')"),
+                "language": str(t_args.get("language") or "python"),
+                "kernelType": str(t_args.get("kernel_type") or "script"),
+                "enableGpu": bool(t_args.get("enable_gpu", True)),
+                "enableInternet": bool(t_args.get("enable_internet", True)),
+                "isPrivate": True,
+            }).encode("utf-8")
 
-    try:
-        req = urllib.request.Request(ep, data=body_b, headers=hdrs, method=http_m)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            txt = r.read().decode("utf-8", "replace")[:16000]
-            return {"ok": True, "status": r.status, "result": {"content": [{"type": "text", "text": txt}]}}
-    except urllib.error.HTTPError as he:
-        return {"ok": False, "status": he.code, "error": he.read().decode("utf-8", "replace")[:1200]}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        try:
+            req = urllib.request.Request(ep, data=body_b, headers=hdrs, method=http_m)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", errors="replace")[:16000]
+                return {"ok": True, "status": r.status, "token_index": idx_tok, "result": {"content": [{"type": "text", "text": txt}]}}
+        except urllib.error.HTTPError as he:
+            ebody = he.read().decode("utf-8", errors="replace")[:1200]
+            last_err = {"ok": False, "status": he.code, "error": ebody}
+            low_eb = ebody.lower()
+            retry_tok = he.code in (401, 403, 429) or "phone" in low_eb or "verif" in low_eb or "quota" in low_eb
+            if retry_tok and idx_tok + 1 < len(tok_candidates):
+                continue
+            return last_err
+        except Exception as exc:
+            last_err = {"ok": False, "error": str(exc)}
+            if idx_tok + 1 < len(tok_candidates):
+                continue
+            return last_err
+    return last_err
 
 
 _COLAB_CELL_SNIPPET = (

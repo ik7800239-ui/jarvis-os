@@ -1,11 +1,13 @@
 package com.israil.jarvisos;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.net.Uri;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Base64;
 import android.view.Surface;
 import android.view.View;
 import android.webkit.CookieManager;
@@ -200,6 +202,7 @@ public class GeckoBrowserEngine {
                     .usePrivateMode(false)
                     .allowJavascript(true)
                     .suspendMediaWhenInactive(false)
+                    .userAgentOverride("Mozilla/5.0 (Android 14; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0")
                     .build();
             visibleSession = createConfiguredSession(visSettings, true);
             visibleSession.open(sRuntime);
@@ -209,6 +212,7 @@ public class GeckoBrowserEngine {
                     .usePrivateMode(false)
                     .allowJavascript(true)
                     .suspendMediaWhenInactive(false)
+                    .userAgentOverride("Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0")
                     .build();
             headlessSession = createConfiguredSession(headSettings, false);
             headlessSession.open(sRuntime);
@@ -451,6 +455,305 @@ public class GeckoBrowserEngine {
         }
     }
 
+    private static final String[] FLOW_COOKIE_DOMAINS = new String[]{
+            "labs.google", "accounts.google.com", "google.com", "googleusercontent.com", "youtube.com"
+    };
+
+    private String captureScreenshotJson() {
+        try {
+            if (!ensureInitializedSync(8000)) {
+                return "{\"ok\":false,\"error\":\"GeckoView engine not ready\"}";
+            }
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Bitmap> bmpRef = new AtomicReference<>();
+            AtomicReference<String> errRef = new AtomicReference<>("");
+            mainHandler.post(() -> {
+                try {
+                    GeckoResult<Bitmap> res = null;
+                    if (isVisibleShown && geckoView != null && geckoView.getVisibility() == View.VISIBLE && visibleSession != null) {
+                        res = geckoView.capturePixels();
+                    } else if (headlessDisplay != null) {
+                        res = headlessDisplay.capturePixels();
+                    }
+                    if (res == null) {
+                        errRef.set("No active GeckoView surface to capture");
+                        latch.countDown();
+                        return;
+                    }
+                    res.accept(bmp -> {
+                        bmpRef.set(bmp);
+                        latch.countDown();
+                    }, err -> {
+                        errRef.set(err != null ? String.valueOf(err) : "capturePixels failed");
+                        latch.countDown();
+                    });
+                } catch (Throwable t) {
+                    errRef.set(String.valueOf(t.getMessage()));
+                    latch.countDown();
+                }
+            });
+            latch.await(5, TimeUnit.SECONDS);
+            Bitmap bmp = bmpRef.get();
+            if (bmp != null) {
+                Bitmap scaled = bmp;
+                int w = bmp.getWidth();
+                int h = bmp.getHeight();
+                if (w > 960 && h > 0) {
+                    int nh = Math.max(1, (int) ((960.0 / w) * h));
+                    scaled = Bitmap.createScaledBitmap(bmp, 960, nh, true);
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                scaled.compress(Bitmap.CompressFormat.JPEG, 74, baos);
+                int outW = scaled.getWidth();
+                int outH = scaled.getHeight();
+                if (scaled != bmp) scaled.recycle();
+                bmp.recycle();
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("mime", "image/jpeg")
+                        .put("image_base64", b64)
+                        .put("width", outW)
+                        .put("height", outH)
+                        .put("url", getCurrentUrl())
+                        .put("note", "Screenshot captured; use vision or xy:x,y / ref clicks to interact.")
+                        .toString();
+            }
+            // Fallback via WebExtension captureVisibleTab
+            JSONObject extShot = callExtPort(new JSONObject().put("cmd", "screenshot"), 6000);
+            if (extShot != null && extShot.optBoolean("ok", false) && !extShot.optString("image_base64", "").isEmpty()) {
+                extShot.put("url", getCurrentUrl());
+                return extShot.toString();
+            }
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("error", errRef.get().isEmpty() ? "Screenshot unavailable on blank page" : errRef.get())
+                    .toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"Screenshot failed: " + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+        }
+    }
+
+    private JSONArray dumpGoogleFlowCookiesArray() throws Exception {
+        JSONObject dump = callExtPort(new JSONObject().put("cmd", "get_cookies"), 8000);
+        JSONArray all = dump != null ? dump.optJSONArray("cookies") : null;
+        JSONArray out = new JSONArray();
+        if (all == null) return out;
+        String curHost = "";
+        try {
+            String cu = getCurrentUrl();
+            if (cu != null && cu.startsWith("http")) curHost = Uri.parse(cu).getHost();
+        } catch (Throwable ignored) {}
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject c = all.optJSONObject(i);
+            if (c == null) continue;
+            String dom = c.optString("domain", "").toLowerCase(Locale.US);
+            boolean keep = false;
+            for (String fd : FLOW_COOKIE_DOMAINS) {
+                if (dom.contains(fd)) { keep = true; break; }
+            }
+            if (!keep && curHost != null && !curHost.isEmpty()) {
+                String cleanD = dom.startsWith(".") ? dom.substring(1) : dom;
+                if (curHost.toLowerCase(Locale.US).endsWith(cleanD)) keep = true;
+            }
+            if (keep) out.put(c);
+        }
+        return out;
+    }
+
+    private void clearGoogleFlowSessionCookies(String extraUrl) {
+        try {
+            for (String fd : FLOW_COOKIE_DOMAINS) {
+                try {
+                    callExtPort(new JSONObject().put("cmd", "clear_cookies").put("domain", fd), 5000);
+                } catch (Throwable ignored) {}
+            }
+            if (extraUrl != null && extraUrl.startsWith("http")) {
+                String h = Uri.parse(extraUrl).getHost();
+                if (h != null && !h.isEmpty()) {
+                    callExtPort(new JSONObject().put("cmd", "clear_cookies").put("domain", h), 5000);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public String listBrowserProfilesJson() {
+        try {
+            JSONArray arr = new JSONArray(db.getSetting("browser_profiles_json", "[]"));
+            String active = db.getSetting("browser_active_profile", "");
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("active_id", active)
+                    .put("profiles", arr)
+                    .toString();
+        } catch (Throwable t) {
+            return "{\"ok\":true,\"active_id\":\"\",\"profiles\":[]}";
+        }
+    }
+
+    public JSONObject saveBrowserProfile(String profileName, String siteUrl) {
+        JSONObject res = new JSONObject();
+        try {
+            ensureInitializedSync(8000);
+            JSONArray cookies = dumpGoogleFlowCookiesArray();
+            JSONArray arr = new JSONArray(db.getSetting("browser_profiles_json", "[]"));
+            String rawName = profileName != null ? profileName.trim() : "";
+            String pid = "";
+            if (!rawName.isEmpty()) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject it = arr.optJSONObject(i);
+                    if (it != null && (rawName.equalsIgnoreCase(it.optString("id")) || rawName.equalsIgnoreCase(it.optString("name")))) {
+                        pid = it.optString("id");
+                        rawName = it.optString("name");
+                        break;
+                    }
+                }
+            }
+            if (rawName.isEmpty()) {
+                rawName = "Flow Account #" + (arr.length() + 1);
+            }
+            if (pid.isEmpty()) {
+                String slug = rawName.toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "_").replaceAll("^_|_$", "");
+                if (slug.isEmpty()) slug = "flow_" + (System.currentTimeMillis() / 1000L);
+                pid = slug + "_" + (System.currentTimeMillis() % 10000L);
+            }
+            db.setSecret("browser_profile_cookies:" + pid, cookies.toString());
+            String useUrl = (siteUrl != null && siteUrl.startsWith("http")) ? siteUrl : "https://labs.google/fx/tools/flow";
+            JSONObject entry = new JSONObject()
+                    .put("id", pid)
+                    .put("name", rawName)
+                    .put("site", useUrl)
+                    .put("cookies_count", cookies.length())
+                    .put("updated_at", System.currentTimeMillis() / 1000L);
+            JSONArray next = new JSONArray();
+            next.put(entry);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject it = arr.optJSONObject(i);
+                if (it != null && !pid.equals(it.optString("id"))) next.put(it);
+            }
+            db.setSetting("browser_profiles_json", next.toString());
+            db.setSetting("browser_active_profile", pid);
+            if (listener != null) listener.onSavedSitesChanged(db.getSetting("browser_saved_sites", "[]"));
+            res.put("ok", true).put("active_id", pid).put("profile", entry).put("profiles", next);
+        } catch (Throwable t) {
+            try { res.put("ok", false).put("error", String.valueOf(t.getMessage())); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
+    public JSONObject switchBrowserProfile(String profileIdOrName, String targetUrl) {
+        JSONObject res = new JSONObject();
+        try {
+            ensureInitializedSync(8000);
+            JSONArray arr = new JSONArray(db.getSetting("browser_profiles_json", "[]"));
+            String q = profileIdOrName != null ? profileIdOrName.trim() : "";
+            JSONObject found = null;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject it = arr.optJSONObject(i);
+                if (it != null && (q.equalsIgnoreCase(it.optString("id")) || q.equalsIgnoreCase(it.optString("name")))) {
+                    found = it;
+                    break;
+                }
+            }
+            if (found == null) {
+                return res.put("ok", false).put("error", "Profile not found: " + q);
+            }
+            String targetId = found.optString("id");
+            String activeId = db.getSetting("browser_active_profile", "");
+            // Auto-backup active profile cookies before swapping away
+            if (!activeId.isEmpty() && !activeId.equals(targetId)) {
+                try {
+                    JSONArray curCks = dumpGoogleFlowCookiesArray();
+                    if (curCks.length() > 0) db.setSecret("browser_profile_cookies:" + activeId, curCks.toString());
+                } catch (Throwable ignored) {}
+            }
+            String savedRaw = db.getSecret("browser_profile_cookies:" + targetId);
+            if (savedRaw == null || savedRaw.trim().isEmpty()) {
+                return res.put("ok", false).put("error", "No cookies stored in profile " + found.optString("name"));
+            }
+            JSONArray targetCks = new JSONArray(savedRaw);
+            String openUrl = (targetUrl != null && targetUrl.startsWith("http"))
+                    ? targetUrl
+                    : found.optString("site", "https://labs.google/fx/tools/flow");
+            clearGoogleFlowSessionCookies(openUrl);
+            callExtPort(new JSONObject().put("cmd", "set_cookies").put("url", openUrl).put("cookies", targetCks), 8000);
+            db.setSetting("browser_active_profile", targetId);
+            if (isVisibleShown && visibleSession != null) {
+                mainHandler.post(() -> visibleSession.loadUri(openUrl));
+            }
+            if (headlessSession != null) {
+                mainHandler.post(() -> headlessSession.loadUri(openUrl));
+            }
+            res.put("ok", true)
+                    .put("active_id", targetId)
+                    .put("profile", found)
+                    .put("restored_cookies", targetCks.length())
+                    .put("url", openUrl);
+        } catch (Throwable t) {
+            try { res.put("ok", false).put("error", String.valueOf(t.getMessage())); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
+    public JSONObject startNewBrowserProfile(String newName, String targetUrl) {
+        JSONObject res = new JSONObject();
+        try {
+            ensureInitializedSync(8000);
+            JSONArray curCks = dumpGoogleFlowCookiesArray();
+            String activeId = db.getSetting("browser_active_profile", "");
+            if (curCks.length() > 0) {
+                saveBrowserProfile(activeId.isEmpty() ? "" : activeId, targetUrl);
+            }
+            String openUrl = (targetUrl != null && targetUrl.startsWith("http"))
+                    ? targetUrl
+                    : "https://labs.google/fx/tools/flow";
+            clearGoogleFlowSessionCookies(openUrl);
+            db.setSetting("browser_active_profile", "");
+            if (newName != null && !newName.trim().isEmpty()) {
+                db.setSetting("browser_pending_profile_name", newName.trim());
+            }
+            mainHandler.post(() -> {
+                if (visibleSession != null) visibleSession.loadUri(openUrl);
+                if (headlessSession != null) headlessSession.loadUri(openUrl);
+            });
+            res.put("ok", true)
+                    .put("cleared_active_session", true)
+                    .put("login_url", openUrl)
+                    .put("profiles", new JSONArray(db.getSetting("browser_profiles_json", "[]")));
+        } catch (Throwable t) {
+            try { res.put("ok", false).put("error", String.valueOf(t.getMessage())); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
+    public JSONObject deleteBrowserProfile(String profileIdOrName) {
+        JSONObject res = new JSONObject();
+        try {
+            JSONArray arr = new JSONArray(db.getSetting("browser_profiles_json", "[]"));
+            String q = profileIdOrName != null ? profileIdOrName.trim() : "";
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject it = arr.optJSONObject(i);
+                if (it == null) continue;
+                String id = it.optString("id");
+                String nm = it.optString("name");
+                if (q.equalsIgnoreCase(id) || q.equalsIgnoreCase(nm)) {
+                    db.setSecret("browser_profile_cookies:" + id, "");
+                    if (id.equals(db.getSetting("browser_active_profile", ""))) {
+                        db.setSetting("browser_active_profile", "");
+                    }
+                    continue;
+                }
+                next.put(it);
+            }
+            db.setSetting("browser_profiles_json", next.toString());
+            res.put("ok", true).put("profiles", next);
+        } catch (Throwable t) {
+            try { res.put("ok", false).put("error", String.valueOf(t.getMessage())); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
     public String runBrowserAction(String op, String url, String ref, String text, String script) {
         try {
             ensureInitializedSync(8000);
@@ -515,6 +818,24 @@ public class GeckoBrowserEngine {
                 return res.toString();
             }
 
+            if ("screenshot".equals(op)) {
+                return captureScreenshotJson();
+            }
+            if ("list_profiles".equals(op)) {
+                return listBrowserProfilesJson();
+            }
+            if ("save_profile".equals(op)) {
+                return saveBrowserProfile(text != null && !text.trim().isEmpty() ? text : ref, url).toString();
+            }
+            if ("switch_profile".equals(op)) {
+                return switchBrowserProfile(text != null && !text.trim().isEmpty() ? text : ref, url).toString();
+            }
+            if ("new_profile".equals(op)) {
+                return startNewBrowserProfile(text != null && !text.trim().isEmpty() ? text : ref, url).toString();
+            }
+            if ("delete_profile".equals(op)) {
+                return deleteBrowserProfile(text != null && !text.trim().isEmpty() ? text : ref).toString();
+            }
             if ("clear_cookies".equals(op)) {
                 return clearSiteCookies(url != null && !url.isEmpty() ? url : text).toString();
             }

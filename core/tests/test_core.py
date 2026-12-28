@@ -2569,7 +2569,7 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
         manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
         self.assertIn("READ_MEDIA_IMAGES", manifest)
         self.assertIn("READ_MEDIA_VIDEO", manifest)
-        self.assertIn('versionName="8.4.5"', manifest)
+        self.assertRegex(manifest, r'versionName="8\.4\.[56]"')
         ui_html = (root / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Paste KGAT / Token", ui_html)
         self.assertIn("removeProvKeyUi", ui_html)
@@ -2577,6 +2577,146 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
         self.assertIn("getBootstrapMcpSummaryJson", db_java)
         self.assertIn("searchMcpCatalogJson", db_java)
         self.assertIn("parseMultiApiKeys", db_java)
+
+
+class V846WorkingKeysFlowBrainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_v846_label_key_parsing_nonchat_filter_and_verify_keep_working(self) -> None:
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.providers import FailoverRouter, ProviderClient, ProviderError, _is_dead_model_error
+        from jarvis_os_core.vault import SecretVault
+
+        raw_blob = (
+            "1.gsk_alpha111111111111\n"
+            "Gemini: AIzaSyDeadKey1234567890abcd\n"
+            "Key2=nvapi-WorkingNvidia999999\n"
+            "Backup:\n"
+            "sk-or-v1-abc123456789012345678901234"
+        )
+        parsed = SecretVault.parse_api_keys(raw_blob)
+        self.assertEqual(parsed, [
+            "gsk_alpha111111111111",
+            "AIzaSyDeadKey1234567890abcd",
+            "nvapi-WorkingNvidia999999",
+            "sk-or-v1-abc123456789012345678901234",
+        ])
+
+        self.assertFalse(_is_dead_model_error(ProviderError("HTTP 400 API_KEY_INVALID", 400)))
+        self.assertTrue(_is_dead_model_error(ProviderError("gemini-2.5-flash is no longer available", 404)))
+
+        db = JarvisDatabase(self.root / "j.db")
+        vault = SecretVault(self.root / "vault.json")
+        client = ProviderClient(db, vault)
+        router = FailoverRouter(db, vault, client)
+
+        vault.set_provider_keys("gemini", ["AQ.dead403", "AQ.limit429", "AQ.work200"])
+        vault.set_provider_keys("openrouter", ["sk-or-v1-test123456789012345678901"])
+
+        def fake_fetch(prov, ak, tok):
+            pid = prov["id"]
+            if pid == "gemini":
+                return [
+                    {"id": "gemini-2.5-flash-preview-tts", "name": "TTS", "context": 8192, "tools": False},
+                    {"id": "imagen-4.0-generate-001", "name": "Imagen", "context": 8192, "tools": False},
+                    {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "context": 1048576, "tools": True},
+                    {"id": "gemini-flash-lite-latest", "name": "Gemini Flash-Lite Latest", "context": 1048576, "tools": True},
+                ], 25
+            return [
+                {"id": "anthropic/claude-opus-5.6", "name": "Paid", "context": 1000000, "tools": True},
+                {"id": "recursive/flint-v1.1:free", "name": "Flint", "context": 131072, "tools": True},
+                {"id": "openrouter/free", "name": "Free Router", "context": 200000, "tools": True},
+            ], 30
+
+        client._fetch_models_once = fake_fetch  # type: ignore[method-assign]
+        gem_m = client.fetch_models("gemini")
+        gem_ids = [m["id"] for m in gem_m["models"]]
+        self.assertEqual(gem_ids[0], "gemini-flash-lite-latest")
+        self.assertNotIn("gemini-2.5-flash-preview-tts", gem_ids)
+        self.assertNotIn("imagen-4.0-generate-001", gem_ids)
+
+        or_m = client.fetch_models("openrouter")
+        or_ids = [m["id"] for m in or_m["models"]]
+        self.assertEqual(or_ids[0], "openrouter/free")
+        self.assertTrue(or_ids.index("recursive/flint-v1.1:free") < or_ids.index("anthropic/claude-opus-5.6"))
+
+        def fake_gemini_call(base, tok, is_oauth, mid, msgs, sys_p, ts, tl):
+            if tok == "AQ.dead403":
+                raise ProviderError("Permission denied", status_code=403)
+            if tok == "AQ.limit429":
+                raise ProviderError("Quota exceeded", status_code=429)
+            return {"content": "ok", "tool_calls": [], "tokens_in": 2, "tokens_out": 1, "latency_ms": 15}
+
+        client._call_gemini = fake_gemini_call  # type: ignore[method-assign]
+        res = client.verify_provider_keys("gemini", prune_dead=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["kept"], 2)
+        self.assertEqual(res["working"], 1)
+        self.assertEqual(res["rate_limited"], 1)
+        self.assertEqual(res["removed"], 1)
+        # Working key ranked first, rate-limited kept, dead removed
+        self.assertEqual(vault.get_provider_keys("gemini"), ["AQ.work200", "AQ.limit429"])
+
+        # chat_once rotates cleanly from invalid/429 key to working key
+        vault.set_provider_keys("gemini", ["AQ.dead403", "AQ.work200"])
+        chat_res = client.chat_once("gemini", "gemini-flash-lite-latest", [{"role": "user", "content": "hi"}], "", [], token_diet=False)
+        self.assertEqual(chat_res["content"], "ok")
+        self.assertGreaterEqual(len(router.verify_all_keys(prune_dead=True)["providers"]), 1)
+
+    def test_v846_flow_profiles_kaggle_failover_and_android_parity(self) -> None:
+        from jarvis_os_core.tools import AutonomousBrowserController, call_kaggle_mcp
+
+        br = AutonomousBrowserController(self.root / "br_state")
+        br.save_session_cookies("https://labs.google/fx/tools/flow", "SID=acct1_sid; SAPISID=a1")
+        s1 = br.action("save_profile", url="https://labs.google/fx/tools/flow", text="Flow Account #1")
+        self.assertTrue(s1["ok"])
+        n1 = br.action("new_profile", url="https://labs.google/fx/tools/flow")
+        self.assertTrue(n1["cleared_active_session"])
+        br.save_session_cookies("https://labs.google/fx/tools/flow", "SID=acct2_sid; SAPISID=a2")
+        br.action("save_profile", url="https://labs.google/fx/tools/flow", text="Flow Account #2")
+        sw = br.action("switch_profile", text="Flow Account #1")
+        self.assertTrue(sw["ok"])
+        vals = {c.name: c.value for c in br.cookie_jar}
+        self.assertEqual(vals.get("SID"), "acct1_sid")
+
+        seen_auth: list[str] = []
+        class _FakeResp:
+            def __init__(self, body: str, status: int = 200) -> None:
+                self._b = body.encode("utf-8")
+                self.status = status
+            def read(self) -> bytes:
+                return self._b
+            def __enter__(self) -> "_FakeResp":
+                return self
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+        def fake_urlopen(req, timeout=25):  # type: ignore[no-untyped-def]
+            auth = req.headers.get("Authorization", "")
+            seen_auth.append(auth)
+            if "unverified" in auth:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"Phone verification required"))
+            return _FakeResp('[{"ref":"israil/vid-gen"}]')
+
+        import urllib.request, urllib.error, io
+        from unittest.mock import patch
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            kres = call_kaggle_mcp("tools/call", {"name": "kaggle_list_kernels", "arguments": {"mine": True}}, token="KGAT_unverified_1\nKGAT_verified_2")
+        self.assertTrue(kres["ok"])
+        self.assertEqual(kres["token_index"], 1)
+        self.assertEqual(seen_auth, ["Bearer KGAT_unverified_1", "Bearer KGAT_verified_2"])
+
+        repo = Path(__file__).resolve().parents[2]
+        self.assertIn('android:versionName="8.4.6"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        self.assertIn("jarvis_browser_action", (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8"))
+        self.assertIn("captureScreenshotJson", (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8"))
+        self.assertIn("window.__JARVIS_CS_V846__", (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8"))
+        self.assertIn("verifyAllWorkingKeys", (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

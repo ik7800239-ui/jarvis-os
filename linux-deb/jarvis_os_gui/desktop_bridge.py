@@ -180,6 +180,9 @@ class JarvisDesktopBridge:
             "testProviderAsync": self.test_provider_async,
             "loadModelsAsync": self.load_models_async,
             "probeAndPruneAllAsync": self.probe_and_prune_all_async,
+            "verifyProviderKeysAsync": self.verify_provider_keys_async,
+            "verifyAllProviderKeysAsync": self.verify_all_provider_keys_async,
+            "runBrowserAction": self.run_browser_action,
             "saveSetting": self.save_setting,
             "savePlatformToken": self.save_platform_token,
             "toggleMcpServer": self.toggle_mcp_server,
@@ -833,6 +836,18 @@ class JarvisDesktopBridge:
         def _worker() -> None:
             res = self.agent.router.probe_and_prune_all()
             self.emit_callback("onAllProbed", res)
+        self._run_bg(_worker)
+
+    def verify_provider_keys_async(self, provider_id: str = "") -> None:
+        def _worker() -> None:
+            res = self.agent.client.verify_provider_keys(str(provider_id), prune_dead=True)
+            self.emit_callback("onProviderKeysVerified", str(provider_id), res)
+        self._run_bg(_worker)
+
+    def verify_all_provider_keys_async(self) -> None:
+        def _worker() -> None:
+            res = self.agent.router.verify_all_keys(prune_dead=True)
+            self.emit_callback("onAllKeysVerified", res)
         self._run_bg(_worker)
 
     # --- 6. Settings, Vault, MCP, Skills, Slash, Memory, Notes, Checkpoints ---
@@ -1716,6 +1731,10 @@ class JarvisDesktopBridge:
 
     def clear_browser_site_cookies(self, host_or_url: str = "") -> str:
         return json.dumps(self.agent.tools.browser.clear_site_cookies(str(host_or_url or "")), ensure_ascii=False)
+
+    def run_browser_action(self, op: str = "", url: str = "", ref: str = "", text: str = "", script: str = "") -> str:
+        res = self.agent.tools.browser.action(op=str(op or ""), url=str(url or ""), ref=str(ref or ""), text=str(text or ""), script=str(script or ""))
+        return json.dumps(res, ensure_ascii=False)
 
     def _ext_store_path(self) -> Path:
         return self.db.db_path.parent / "browser_extensions.json"

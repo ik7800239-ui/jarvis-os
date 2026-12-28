@@ -53,7 +53,7 @@ class JarvisDatabase:
                     project_name TEXT NOT NULL DEFAULT 'default',
                     backend_source TEXT NOT NULL DEFAULT 'jarvis_os',
                     active_provider TEXT NOT NULL DEFAULT 'gemini',
-                    active_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+                    active_model TEXT NOT NULL DEFAULT 'gemini-flash-lite-latest',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -377,7 +377,7 @@ class JarvisDatabase:
         now = time.time()
         tid = thread_id or uuid.uuid4().hex[:16]
         prov = provider or self.get_setting("active_provider", "gemini")
-        mod = model or self.get_setting("active_model", "gemini-2.5-flash")
+        mod = model or self.get_setting("active_model", "gemini-flash-lite-latest")
         with self._connect() as conn:
             conn.execute(
                 """

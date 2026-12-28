@@ -66,6 +66,8 @@ public class AgentNativeEngine {
 
     public interface BrowserBridge {
         String runBrowserAction(String op, String url, String ref, String text, String script);
+        default String getLocalRpcUrl() { return ""; }
+        default String getLocalRpcToken() { return ""; }
     }
 
     public interface TurnProgressListener {
@@ -269,7 +271,11 @@ public class AgentNativeEngine {
     }
 
     HttpResp httpCall(String urlStr, String method, String bodyJson, Map<String, String> headers, int timeoutMs) throws Exception {
-        if (cancelled) throw new IllegalStateException("Stopped by user");
+        return httpCallRaw(urlStr, method, bodyJson, headers, timeoutMs, true);
+    }
+
+    HttpResp httpCallRaw(String urlStr, String method, String bodyJson, Map<String, String> headers, int timeoutMs, boolean honorCancel) throws Exception {
+        if (honorCancel && cancelled) throw new IllegalStateException("Stopped by user");
         long t0 = System.currentTimeMillis();
         URL url = new URL(urlStr);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -388,7 +394,7 @@ public class AgentNativeEngine {
                 }
                 HttpResp hr;
                 try {
-                    hr = httpCall(modelsUrl, "GET", null, hdrs, 15000);
+                    hr = httpCallRaw(modelsUrl, "GET", null, hdrs, 15000, false);
                 } catch (Exception netEx) {
                     String em = netEx.getMessage() != null ? netEx.getMessage() : netEx.getClass().getSimpleName();
                     lastErr = "Key #" + (ki + 1) + " timeout/network: " + em;
@@ -415,7 +421,7 @@ public class AgentNativeEngine {
                         for (int i = 0; i < raw.length(); i++) {
                             JSONObject m = raw.getJSONObject(i);
                             String id = m.optString("name", "").replace("models/", "");
-                            if (!id.isEmpty()) {
+                            if (!id.isEmpty() && !isNonChatModelId(id)) {
                                 parsed.put(new JSONObject().put("id", id).put("name", m.optString("displayName", id))
                                         .put("context", m.optInt("inputTokenLimit", 1048576)).put("tools", true));
                             }
@@ -426,7 +432,7 @@ public class AgentNativeEngine {
                     if (raw != null) {
                         for (int i = 0; i < raw.length(); i++) {
                             String id = raw.getJSONObject(i).optString("name", "");
-                            parsed.put(new JSONObject().put("id", id).put("name", id).put("context", 32768).put("tools", true));
+                            if (!id.isEmpty()) parsed.put(new JSONObject().put("id", id).put("name", id).put("context", 32768).put("tools", true));
                         }
                     }
                 } else {
@@ -435,7 +441,7 @@ public class AgentNativeEngine {
                         for (int i = 0; i < raw.length(); i++) {
                             JSONObject m = raw.getJSONObject(i);
                             String id = m.optString("id", "");
-                            if (!id.isEmpty()) {
+                            if (!id.isEmpty() && !isNonChatModelId(id)) {
                                 parsed.put(new JSONObject().put("id", id).put("name", m.optString("name", id))
                                         .put("context", m.optInt("context_length", 131072)).put("tools", true));
                             }
@@ -444,7 +450,7 @@ public class AgentNativeEngine {
                 }
                 if (parsed.length() == 0) parsed = prov.optJSONArray("models");
                 JSONArray dead = db.getDeadModels(providerId);
-                JSONArray clean = new JSONArray();
+                List<JSONObject> cleanList = new ArrayList<>();
                 if (parsed != null) {
                     for (int i = 0; i < parsed.length(); i++) {
                         JSONObject m = parsed.getJSONObject(i);
@@ -453,9 +459,27 @@ public class AgentNativeEngine {
                         for (int j = 0; j < dead.length(); j++) {
                             if (mid.equals(dead.optString(j))) { isDead = true; break; }
                         }
-                        if (!isDead && !mid.isEmpty()) clean.put(m);
+                        if (!isDead && !mid.isEmpty() && !isNonChatModelId(mid)) cleanList.add(m);
                     }
                 }
+                cleanList.sort((a, b) -> {
+                    String ia = a.optString("id", "");
+                    String ib = b.optString("id", "");
+                    if ("openrouter".equals(providerId)) {
+                        int ra = "openrouter/free".equals(ia) ? 0 : (ia.contains(":free") ? 1 : 2);
+                        int rb = "openrouter/free".equals(ib) ? 0 : (ib.contains(":free") ? 1 : 2);
+                        if (ra != rb) return Integer.compare(ra, rb);
+                    }
+                    int pa = ("gemini-flash-lite-latest".equals(ia) || "openai/gpt-oss-20b".equals(ia) || "qwen/qwen4-35b-a3b".equals(ia)) ? 0
+                            : (("gemini-3.5-flash-lite".equals(ia) || "openai/gpt-oss-120b".equals(ia) || "nvidia/nemotron-3.5-lightning-30b-a3b".equals(ia)) ? 1
+                            : (("gemini-3.5-flash".equals(ia) || "qwen/qwen3.8-27b".equals(ia)) ? 2 : 9));
+                    int pb = ("gemini-flash-lite-latest".equals(ib) || "openai/gpt-oss-20b".equals(ib) || "qwen/qwen4-35b-a3b".equals(ib)) ? 0
+                            : (("gemini-3.5-flash-lite".equals(ib) || "openai/gpt-oss-120b".equals(ib) || "nvidia/nemotron-3.5-lightning-30b-a3b".equals(ib)) ? 1
+                            : (("gemini-3.5-flash".equals(ib) || "qwen/qwen3.8-27b".equals(ib)) ? 2 : 9));
+                    return Integer.compare(pa, pb);
+                });
+                JSONArray clean = new JSONArray();
+                for (JSONObject m : cleanList) clean.put(m);
                 db.updateProviderModels(providerId, clean, "connected", hr.latencyMs);
                 return out.put("ok", true).put("latency_ms", hr.latencyMs).put("models_count", clean.length()).put("models", clean)
                         .put("message", "Connected cleanly (" + clean.length() + " models, Key #" + (ki + 1) + ")");
@@ -470,6 +494,127 @@ public class AgentNativeEngine {
             } catch (Exception ignored) {
                 return out;
             }
+        }
+    }
+
+    private static boolean isNonChatModelId(String modelId) {
+        if (modelId == null) return true;
+        String low = modelId.toLowerCase(Locale.US).trim();
+        if (low.isEmpty()) return true;
+        String[] bad = {
+            "-tts", "prompt-guard", "orpheus", "whisper", "embed", "imagen-", "veo-",
+            "lyria-", "robotics-", "computer-use", "aqa", "speaker-detection",
+            "studiovoice", "synthetic-video-detector", "flux_2", "qwen-image"
+        };
+        for (String b : bad) {
+            if (low.contains(b)) return true;
+        }
+        return false;
+    }
+
+    public JSONObject verifyProviderKeysJson(String providerId, boolean pruneDead) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject prov = db.getProvider(providerId);
+            if (prov == null) {
+                return out.put("ok", false).put("error", "Unknown provider: " + providerId).put("kept", 0).put("removed", 0);
+            }
+            List<String> keys = db.getProviderKeys(providerId);
+            if (keys.isEmpty()) {
+                return out.put("ok", true).put("provider_id", providerId).put("kept", 0).put("working", 0).put("rate_limited", 0).put("removed", 0).put("details", new JSONArray());
+            }
+            String probeModel = prov.optString("default_model", "");
+            JSONArray ms = prov.optJSONArray("models");
+            if (ms != null) {
+                for (int i = 0; i < ms.length(); i++) {
+                    String mid = ms.getJSONObject(i).optString("id", "");
+                    if (!mid.isEmpty() && !isNonChatModelId(mid) && (probeModel.isEmpty() || isNonChatModelId(probeModel))) {
+                        probeModel = mid;
+                        break;
+                    }
+                }
+            }
+            if ("openrouter".equals(providerId) && (probeModel.isEmpty() || !probeModel.contains(":free"))) {
+                probeModel = "openrouter/free";
+            }
+            if (probeModel.isEmpty()) {
+                String proto = prov.optString("protocol", "openai");
+                probeModel = ("gemini".equals(proto) || "gemini_oauth".equals(proto)) ? "gemini-flash-lite-latest" : "gpt-4o-mini";
+            }
+            JSONArray probeMsgs = new JSONArray().put(new JSONObject().put("role", "user").put("content", "ok"));
+            List<String> working = new ArrayList<>();
+            List<String> limited = new ArrayList<>();
+            List<String> dead = new ArrayList<>();
+            JSONArray details = new JSONArray();
+            for (String key : keys) {
+                String status = "working";
+                String note = "HTTP 200 OK";
+                try {
+                    callProviderWithAuth(prov, probeModel, probeMsgs, "", false, "", null, "KEY:" + key);
+                } catch (Exception ex) {
+                    String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+                    note = msg.length() > 140 ? msg.substring(0, 140) : msg;
+                    String low = msg.toLowerCase(Locale.US);
+                    if (low.contains("http 401") || low.contains("http 403")
+                            || low.contains("api_key_invalid") || low.contains("api key not valid") || low.contains("invalid api key")) {
+                        status = "dead";
+                    } else if (low.contains("http 402") || low.contains("http 429") || low.contains("rate") || low.contains("quota") || low.contains("limit")) {
+                        status = "rate_limited";
+                    } else if (isDeadModelMsg(msg)) {
+                        status = "working";
+                    } else {
+                        status = "rate_limited";
+                    }
+                }
+                String masked = key.length() > 10 ? (key.substring(0, 6) + "..." + key.substring(key.length() - 4)) : "***";
+                details.put(new JSONObject().put("masked", masked).put("status", status).put("note", note));
+                if ("dead".equals(status)) dead.add(key);
+                else if ("working".equals(status)) working.add(key);
+                else limited.add(key);
+            }
+            List<String> kept = new ArrayList<>();
+            if (pruneDead) {
+                kept.addAll(working);
+                kept.addAll(limited);
+                db.setProviderKeys(providerId, kept);
+            } else {
+                kept.addAll(keys);
+            }
+            if (!kept.isEmpty()) {
+                try { fetchModels(providerId); } catch (Exception ignored) {}
+            } else {
+                db.updateProviderModels(providerId, null, "unconfigured", 0);
+            }
+            return out.put("ok", true)
+                    .put("provider_id", providerId)
+                    .put("kept", kept.size())
+                    .put("working", working.size())
+                    .put("rate_limited", limited.size())
+                    .put("removed", pruneDead ? dead.size() : 0)
+                    .put("details", details);
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", e.getMessage()); } catch (Exception ignored) { return out; }
+        }
+    }
+
+    public JSONObject verifyAllProviderKeysJson(boolean pruneDead) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONArray all = db.listProviders();
+            JSONArray provs = new JSONArray();
+            int totalKept = 0;
+            int totalRemoved = 0;
+            for (int i = 0; i < all.length(); i++) {
+                String pid = all.getJSONObject(i).optString("id", "");
+                if (pid.isEmpty() || db.getProviderKeys(pid).isEmpty()) continue;
+                JSONObject r = verifyProviderKeysJson(pid, pruneDead);
+                provs.put(r);
+                totalKept += r.optInt("kept", 0);
+                totalRemoved += r.optInt("removed", 0);
+            }
+            return out.put("ok", true).put("kept", totalKept).put("removed", totalRemoved).put("providers", provs);
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", e.getMessage()); } catch (Exception ignored) { return out; }
         }
     }
 
@@ -1106,7 +1251,7 @@ public class AgentNativeEngine {
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
                 "Voice personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n" +
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is active for automatic use whenever relevant. " +
-                "For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/wait_for/scroll/get_text/eval/cookies_dump) — runs headless via GeckoView even without visible browser! " +
+                "For browser tasks, autonomously chain browser_action (open -> snapshot -> screenshot to SEE UI visuals -> type/click using e1 ref OR xy:x,y coordinates -> press_key/hover/select_option/wait_for/scroll/get_text/eval/cookies_dump). Never ask the user to manually click. For Google Flow (labs.google) or switching multiple Google accounts in-app, use op='list_profiles', 'save_profile', 'switch_profile', 'new_profile', or 'delete_profile'. Runs invisibly in GeckoView without opening visible browser unless login is needed! " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
                 "When the user shares ANY YouTube/video/website link, short clip, image, or small code/text snippet and says 'iski tarah bana' / 'copy this', deeply inspect its extracted transcript/description/palette/layout/headings/frames and autonomously build or recreate a complete original version.\n" +
                 taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
@@ -1148,10 +1293,14 @@ public class AgentNativeEngine {
     private boolean isDeadModelMsg(String err) {
         if (err == null) return false;
         String low = err.toLowerCase();
+        if (low.contains("api_key_invalid") || low.contains("api key not valid") || low.contains("invalid api key")) {
+            return false;
+        }
         return low.contains("http 404") || low.contains("model_not_found") || low.contains("model not found")
                 || low.contains("does not exist") || low.contains("decommissioned")
                 || low.contains("deprecated") || low.contains("not supported")
-                || low.contains("unknown model") || low.contains("invalid model");
+                || low.contains("unknown model") || low.contains("invalid model")
+                || low.contains("no longer available");
     }
 
     private boolean needsActionTools(String userText, boolean hasAttachments) {
@@ -1166,7 +1315,8 @@ public class AgentNativeEngine {
             "mcp", "skill", "plugin", "install", "social", "insta", "youtube", "schedule", "kaggle", "colab",
             "upload", "download", "script", "code", "repo", "file", "folder", "read", "list", "open", "save",
             "sync", "export", "clone", "fetch", "crawl", "scrape", "deploy", "publish",
-            "bana", "banao", "kar", "karo", "dekho", "kholo", "laga"
+            "flow", "google", "login", "account", "click", "website", "switch", "profile",
+            "bana", "banao", "kar", "karo", "dekho", "dekh", "kholo", "laga"
         };
         for (String t : triggers) {
             if (low.contains(t)) return true;
@@ -1341,7 +1491,7 @@ public class AgentNativeEngine {
                 "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list, status, send_input, kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
                 "{\"name\":\"search_web\",\"description\":\"Live multi-engine web search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
                 "{\"name\":\"fetch_url\",\"description\":\"Fetch full webpage text or raw JSON from URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
-                "{\"name\":\"browser_action\",\"description\":\"Autonomous headless GeckoView browser (works invisible without opening visible screen): open, snapshot, click, type, submit, wait_for, scroll, back, get_text, eval, cookies_dump, clear_cookies\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"browser_action\",\"description\":\"Autonomous Brain+Eyes GeckoView browser (works invisible without opening screen; use screenshot to SEE UI and click xy:x,y or ref, plus Google Flow Multi-Account profile switchers): open, snapshot, screenshot, click, type, submit, press_key, hover, select_option, scroll, back, get_text, eval, wait_for, cookies_dump, clear_cookies, list_profiles, save_profile, switch_profile, new_profile, delete_profile\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag Publisher API v5\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"mcp_call\",\"description\":\"Search & invoke ANY of 11,038+ MCP servers without needing manual enable first (disabled MCPs auto-enable on demand! server_id='search' & method='search' & tool_name='query', or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
@@ -1389,15 +1539,25 @@ public class AgentNativeEngine {
                 String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 String low = msg.toLowerCase();
                 if (isDeadModelMsg(msg)) throw ex;
-                boolean keyIssue = low.contains("http 401") || low.contains("http 403") || low.contains("http 429")
+                boolean keyIssue = low.contains("http 401") || low.contains("http 402") || low.contains("http 403")
+                        || low.contains("http 429") || low.contains("api_key_invalid")
+                        || low.contains("api key not valid") || low.contains("invalid api key")
+                        || low.contains("insufficient") || low.contains("credit")
                         || low.contains("timeout") || low.contains("timed out") || low.contains("connect")
                         || low.contains("rate") || low.contains("quota") || low.contains("limit");
                 if (auth.startsWith("KEY:") && !rawTok.isEmpty() && keyIssue) {
-                    long cdMs = (low.contains("401") || low.contains("403")) ? 300_000L : 90_000L;
+                    long cdMs = (low.contains("401") || low.contains("403") || low.contains("api_key_invalid")) ? 300_000L : 90_000L;
                     cooldowns.put(pid + ":" + rawTok, System.currentTimeMillis() + cdMs);
                     if (ki + 1 < candidates.size() && progressListener != null && threadId != null && !threadId.isEmpty()) {
                         emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
                                 .put("text", pid + " Key #" + (ki + 1) + " failed/timeout — rotating to Key #" + (ki + 2) + "..."));
+                    }
+                    continue;
+                }
+                if (auth.startsWith("OAUTH:") && (low.contains("http 401") || low.contains("http 403") || low.contains("unauth") || low.contains("timeout") || low.contains("rate") || low.contains("quota"))) {
+                    if (ki + 1 < candidates.size() && progressListener != null && threadId != null && !threadId.isEmpty()) {
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
+                                .put("text", pid + " OAuth unavailable — rotating to backup API key..."));
                     }
                     continue;
                 }
@@ -2438,7 +2598,30 @@ public class AgentNativeEngine {
             }
             if ("browser_action".equals(name)) {
                 if (browserBridge != null) {
-                    return browserBridge.runBrowserAction(args.optString("op"), args.optString("url"), args.optString("ref"), args.optString("text"), args.optString("script"));
+                    String bOp = args.optString("op");
+                    String rawOut = browserBridge.runBrowserAction(bOp, args.optString("url"), args.optString("ref"), args.optString("text"), args.optString("script"));
+                    if ("screenshot".equals(bOp) && rawOut != null && rawOut.contains("image_base64")) {
+                        try {
+                            JSONObject bj = new JSONObject(rawOut);
+                            String b64 = bj.optString("image_base64", "");
+                            if (!b64.isEmpty()) {
+                                List<JSONObject> nextMedia = new ArrayList<>();
+                                for (JSONObject m : this.activeTurnMedia) {
+                                    if (m != null && !m.optBoolean("from_screenshot", false)) nextMedia.add(m);
+                                }
+                                nextMedia.add(new JSONObject()
+                                        .put("kind", "image")
+                                        .put("mime", bj.optString("mime", "image/jpeg"))
+                                        .put("data", b64)
+                                        .put("from_screenshot", true));
+                                this.activeTurnMedia = nextMedia;
+                                bj.remove("image_base64");
+                                bj.put("screenshot_attached_to_vision", true);
+                                return bj.toString();
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    return rawOut;
                 }
                 return "{\"ok\":false,\"error\":\"Headless browser engine not initialized\"}";
             }
@@ -5295,6 +5478,12 @@ public class AgentNativeEngine {
                         .put("effort", thinkLevelToAgyEffort(db.getSetting("thinking_level", "extra_high"), effectiveModelForEffort))
                         .put("conversation_id", savedConvId)
                         .put("mcp_sync_entries", mcpSyncEntries);
+                if (browserBridge != null) {
+                    String bUrl = browserBridge.getLocalRpcUrl();
+                    String bTok = browserBridge.getLocalRpcToken();
+                    if (bUrl != null && !bUrl.isEmpty()) startReq.put("browser_rpc_url", bUrl);
+                    if (bTok != null && !bTok.isEmpty()) startReq.put("browser_rpc_token", bTok);
+                }
                 JSONObject startRes = bridgePostAt(jobBridgeUrl, "/api/agy/run", startReq, 8000);
                 String jobId = startRes.optString("job_id", "");
                 if (!startRes.optBoolean("ok", false) || jobId.isEmpty()) {

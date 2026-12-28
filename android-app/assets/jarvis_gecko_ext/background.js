@@ -67,10 +67,18 @@
       return await runInPage(tab.id, `function(){ return {ok:true, url:location.href, title:document.title, text:(document.body?document.body.innerText:'').slice(0,12000)}; }`);
     }
     if (op === "scroll") {
-      const dy = String(msg.text || "").toLowerCase() === "up" ? -640 : 640;
+      const dir = String(msg.text || msg.ref || "down").toLowerCase();
+      if (dir === "top" || dir === "bottom" || dir === "up" || dir === "down") {
+        return await browser.tabs.sendMessage(tab.id, {
+          jarvis_dom_op: "scroll",
+          ref: String(msg.ref || ""),
+          text: String(msg.text || ""),
+        });
+      }
+      const dy = Number(dir) || 640;
       return await runInPage(tab.id, `function(){ window.scrollBy(0,${dy}); return {ok:true, url:location.href, title:document.title, scrollY:window.scrollY}; }`);
     }
-    if (op === "click" || op === "type" || op === "submit" || op === "wait_for" || op === "snapshot") {
+    if (op === "click" || op === "type" || op === "submit" || op === "wait_for" || op === "snapshot" || op === "get_text" || op === "press_key" || op === "hover" || op === "select_option") {
       const resp = await browser.tabs.sendMessage(tab.id, {
         jarvis_dom_op: op,
         ref: String(msg.ref || ""),
@@ -121,19 +129,22 @@
     if (Array.isArray(msg.cookies)) {
       for (const c of msg.cookies) {
         if (!c || !c.name) continue;
+        const isHostCookie = String(c.name || "").startsWith("__Host-");
+        const isSecureCookie = isHostCookie || String(c.name || "").startsWith("__Secure-") || Boolean(c.secure);
         const dom = String(c.domain || "").replace(/^\./, "");
-        const u = (c.url) || (`http${c.secure ? "s" : ""}://${dom || new URL(targetUrl).hostname}${c.path || "/"}`);
+        const u = (c.url) || (`http${isSecureCookie ? "s" : ""}://${dom || new URL(targetUrl).hostname}${isHostCookie ? "/" : (c.path || "/")}`);
         try {
-          await browser.cookies.set({
+          const setObj = {
             url: u,
             name: String(c.name),
             value: String(c.value || ""),
-            domain: c.domain || undefined,
-            path: c.path || "/",
-            secure: Boolean(c.secure),
+            path: isHostCookie ? "/" : (c.path || "/"),
+            secure: isSecureCookie,
             httpOnly: Boolean(c.httpOnly),
             expirationDate: c.expirationDate || (Math.floor(Date.now() / 1000) + 86400 * 30),
-          });
+          };
+          if (!isHostCookie && c.domain) setObj.domain = c.domain;
+          await browser.cookies.set(setObj);
           imported++;
         } catch (_e) {}
       }
@@ -222,6 +233,14 @@
       const cmd = String(msg.cmd || "");
       if (cmd === "ping") {
         postBack(reqId, { ok: true, engine: "geckoview-ext" });
+      } else if (cmd === "screenshot") {
+        try {
+          const dataUrl = await browser.tabs.captureVisibleTab(null, { format: "jpeg", quality: 72 });
+          const b64 = String(dataUrl || "").replace(/^data:image\/[^;]+;base64,/, "");
+          postBack(reqId, { ok: !!b64, image_base64: b64, mime: "image/jpeg" });
+        } catch (se) {
+          postBack(reqId, { ok: false, error: String(se && se.message || se) });
+        }
       } else if (cmd === "dom_op") {
         postBack(reqId, await handleDomOp(msg));
       } else if (cmd === "get_cookies") {
