@@ -1021,6 +1021,17 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         return localBrowserRpcToken;
     }
 
+    @Override
+    public String getLocalMcpUrl() {
+        return localMediaPort > 0 ? ("http://127.0.0.1:" + localMediaPort + "/mcp") : "";
+    }
+
+    @Override
+    public String generateGoogleFlowVideoJson(String prompt, int aspectMode, String outMp4Path) {
+        if (geckoBrowser == null) return "{\"ok\":false,\"error\":\"GeckoView browser not initialized\"}";
+        return geckoBrowser.generateGoogleFlowVideo(prompt, aspectMode, new File(outMp4Path)).toString();
+    }
+
     private void bringAppAndNotifyAuth(String prov, boolean ok, String msg) {
         try {
             Intent bringBack = new Intent(MainActivity.this, MainActivity.class);
@@ -1082,6 +1093,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     if (grantedScope.isEmpty() || grantedScope.contains("analytics")) db.setSecret("mcp_token:google_analytics", acc);
                     if (!ref.isEmpty()) db.setSecret("oauth_refresh:google_oauth", ref);
                     db.ensureCatalogProviderInDb("google_oauth");
+                    if (engine != null && grantedScope != null && (grantedScope.contains("generative-language") || grantedScope.contains("cloud-platform"))) {
+                        engine.clearBrokenProviderAndCooldowns("google_oauth");
+                    }
                     String email = "";
                     String name = "Google User";
                     try {
@@ -1177,7 +1191,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
 
         @JavascriptInterface
         public void switchThreadModel(String threadId, String providerId, String modelId) {
+            if (engine != null) engine.clearBrokenProviderAndCooldowns(providerId);
             db.switchThreadModel(threadId, providerId, modelId);
+        }
+
+        @JavascriptInterface
+        public void clearProviderQuarantine(String providerId) {
+            if (engine != null) engine.clearBrokenProviderAndCooldowns(providerId);
         }
 
         @JavascriptInterface
@@ -1258,10 +1278,26 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void launchPhotoPicker() {
             mainHandler.post(() -> {
                 try {
-                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    i.addCategory(Intent.CATEGORY_OPENABLE);
-                    i.setType("image/*");
-                    startActivityForResult(i, REQ_PHOTO);
+                    boolean canPhotoPicker = Build.VERSION.SDK_INT >= 33
+                            || (Build.VERSION.SDK_INT >= 30 && android.os.ext.SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2);
+                    if (canPhotoPicker) {
+                        Intent pp = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                        pp.setType("image/*");
+                        if (pp.resolveActivity(getPackageManager()) != null) {
+                            startActivityForResult(pp, REQ_PHOTO);
+                            return;
+                        }
+                    }
+                    Intent pick = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+                    pick.setType("image/*");
+                    if (pick.resolveActivity(getPackageManager()) != null) {
+                        startActivityForResult(pick, REQ_PHOTO);
+                        return;
+                    }
+                    Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                    fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                    fallback.setType("image/*");
+                    startActivityForResult(fallback, REQ_PHOTO);
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, "Photo picker unavailable", Toast.LENGTH_SHORT).show();
                 }
@@ -1272,10 +1308,26 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         public void launchVideoPicker() {
             mainHandler.post(() -> {
                 try {
-                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    i.addCategory(Intent.CATEGORY_OPENABLE);
-                    i.setType("video/*");
-                    startActivityForResult(i, REQ_VIDEO);
+                    boolean canPhotoPicker = Build.VERSION.SDK_INT >= 33
+                            || (Build.VERSION.SDK_INT >= 30 && android.os.ext.SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2);
+                    if (canPhotoPicker) {
+                        Intent pp = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                        pp.setType("video/*");
+                        if (pp.resolveActivity(getPackageManager()) != null) {
+                            startActivityForResult(pp, REQ_VIDEO);
+                            return;
+                        }
+                    }
+                    Intent pick = new Intent(Intent.ACTION_PICK, MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
+                    pick.setType("video/*");
+                    if (pick.resolveActivity(getPackageManager()) != null) {
+                        startActivityForResult(pick, REQ_VIDEO);
+                        return;
+                    }
+                    Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                    fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                    fallback.setType("video/*");
+                    startActivityForResult(fallback, REQ_VIDEO);
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, "Video picker unavailable", Toast.LENGTH_SHORT).show();
                 }
@@ -1324,6 +1376,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         @JavascriptInterface
         public void saveProviderKeys(String providerId, String rawKeys) {
             db.addProviderKey(providerId, rawKeys);
+            if (engine != null) engine.clearBrokenProviderAndCooldowns(providerId);
         }
 
         @JavascriptInterface
@@ -2467,9 +2520,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             Intent ri = new Intent();
                             ri.setClassName("com.termux", "com.termux.app.RunCommandService");
                             ri.setAction("com.termux.RUN_COMMAND");
-                            ri.putExtra("com.termux.RUN_COMMAND.PATH", "/data/data/com.termux/files/usr/bin/bash");
-                            ri.putExtra("com.termux.RUN_COMMAND.ARGUMENTS", new String[]{"-lc", cmd});
-                            ri.putExtra("com.termux.RUN_COMMAND.BACKGROUND", true);
+                            ri.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
+                            ri.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{"-lc", cmd});
+                            ri.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home");
+                            ri.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
                             if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
                             else startService(ri);
                             String j = new JSONObject().put("ok", true).put("mode", "termux_run_command")
@@ -3454,8 +3508,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 out.put("schedule_time", db.getSetting("social_schedule_time", "19:00"));
                 out.put("default_platforms", db.getSetting("social_default_platforms", "instagram,youtube"));
                 out.put("next_alarm", db.getSetting("social_next_alarm", ""));
+                out.put("upload_providers", JarvisSocialEngine.getUploadProvidersJson(MainActivity.this, db));
                 out.put("stats", db.getSocialStatsJson());
-                out.put("queue", db.listSocialQueue("all", 200));
+                out.put("queue", db.listSocialQueue("all", 250));
                 return out.toString();
             } catch (Exception e) {
                 return "{\"ok\":false,\"queue\":[]}";
@@ -3607,7 +3662,136 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             if (dailyTime != null && !dailyTime.isEmpty()) db.setSetting("social_schedule_time", dailyTime.trim());
             if (platforms != null && !platforms.isEmpty()) db.setSetting("social_default_platforms", platforms.trim());
             JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+            JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(MainActivity.this, db);
             dispatchSocialUpdatedToUi();
+        }
+
+        @JavascriptInterface
+        public String editSocialPost(String postId, String fieldsJson) {
+            try {
+                JSONObject fields = new JSONObject(fieldsJson == null || fieldsJson.isEmpty() ? "{}" : fieldsJson);
+                JSONObject res = db.editSocialPostJson(postId, fields);
+                JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+                JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(MainActivity.this, db);
+                dispatchSocialUpdatedToUi();
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public String bulkUpdateSocialPosts(String filterStatus, String fieldsJson) {
+            try {
+                JSONObject fields = new JSONObject(fieldsJson == null || fieldsJson.isEmpty() ? "{}" : fieldsJson);
+                int cnt = db.bulkUpdateSocialPosts(filterStatus, fields);
+                JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+                JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(MainActivity.this, db);
+                dispatchSocialUpdatedToUi();
+                return new JSONObject().put("ok", true).put("updated_count", cnt).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public String spreadSocialDraftsDaily(String startDate, String dailyTime, String platforms) {
+            try {
+                int cnt = db.bulkSpreadSocialPosts("", startDate, dailyTime, platforms);
+                if (cnt > 0) db.setSetting("social_schedule_enabled", "1");
+                JarvisDailyReceiver.rescheduleDailyAlarm(MainActivity.this, db);
+                dispatchSocialUpdatedToUi();
+                return new JSONObject().put("ok", true).put("spread_count", cnt).put("stats", db.getSocialStatsJson()).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
+        }
+
+        @JavascriptInterface
+        public void regenerateSocialVideoAsync(String postId, String promptOverride, String voicePersona, String videoEngine) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                host.beginBackgroundJob("JarvisOS Video Studio", "Re-rendering Studio video...");
+                try {
+                    JSONObject cur = db.getSocialPost(postId);
+                    if (cur == null) throw new IllegalStateException("Post not found");
+                    String topic = (promptOverride != null && !promptOverride.trim().isEmpty())
+                            ? promptOverride.trim() : cur.optString("topic", cur.optString("title", "JarvisOS Short"));
+                    String prevVp = db.getSetting("video_provider", "auto_cascade");
+                    JarvisSocialEngine.applyVoiceAndVideoOverrides(db, voicePersona, videoEngine, topic);
+                    JSONObject rr = JarvisSocialEngine.renderSingleStyledVideo(MainActivity.this, db, engine, topic,
+                            cur.optString("source_ref", ""), cur.optInt("aspect", 0), cur.optInt("duration_sec", 16), "", "", false);
+                    db.setSetting("video_provider", prevVp);
+                    if (rr.optBoolean("ok", false)) {
+                        android.content.ContentValues cv = new android.content.ContentValues();
+                        cv.put("video_path", rr.optString("video_path", ""));
+                        cv.put("video_uri", rr.optString("video_uri", ""));
+                        cv.put("thumb_uri", rr.optString("thumb_uri", ""));
+                        cv.put("topic", topic);
+                        if (!rr.optString("title", "").isEmpty() && promptOverride != null && !promptOverride.trim().isEmpty()) {
+                            cv.put("title", rr.optString("title"));
+                        }
+                        if (!rr.optString("caption", "").isEmpty()) cv.put("caption", rr.optString("caption"));
+                        cv.put("status", cur.optString("scheduled_date", "").trim().isEmpty() ? "DRAFT" : "RENDERED");
+                        db.updateSocialPost(postId, cv);
+                    }
+                    final String rs = rr.toString();
+                    mainHandler.post(() -> {
+                        uiWeb.evaluateJavascript("window.onSocialBatchReady && window.onSocialBatchReady(" + rs + ");", null);
+                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
+                    });
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSocialUploadDone && window.onSocialUploadDone(" + err + ");", null));
+                } finally {
+                    host.endBackgroundJob("Ready");
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void openProviderBrowserSignIn(String providerId) {
+            if (geckoBrowser == null) return;
+            String p = providerId == null ? "" : providerId.trim().toLowerCase(java.util.Locale.US);
+            String targetUrl = "https://studio.youtube.com/";
+            if ("instagram".equals(p) || "ig".equals(p)) targetUrl = "https://www.instagram.com/accounts/login/";
+            else if ("facebook".equals(p) || "fb".equals(p)) targetUrl = "https://www.facebook.com/";
+            else if ("google_flow".equals(p) || "flow".equals(p)) targetUrl = "https://labs.google/fx/tools/flow";
+            geckoBrowser.showVisibleBrowser(true, targetUrl);
+            mainHandler.post(() -> Toast.makeText(MainActivity.this,
+                    "Sign in inside Jarvis Browser, then close browser or tap Sync Cookies in Studio.", Toast.LENGTH_LONG).show());
+        }
+
+        @JavascriptInterface
+        public String syncBrowserProviderCookies(String providerId) {
+            try {
+                if (geckoBrowser == null) return "{\"ok\":false,\"error\":\"Browser engine unavailable\"}";
+                JSONObject res = geckoBrowser.dumpAndPersistCookiesForUrl("");
+                if (GeckoBrowserEngine.hasCookieInVault(db, "instagram.com", "sessionid")) {
+                    String raw = db.getSecret("gecko_cookies_vault");
+                    JSONObject vo = new JSONObject(raw);
+                    JSONArray names = vo.names();
+                    if (names != null) {
+                        for (int i = 0; i < names.length(); i++) {
+                            String dom = names.getString(i);
+                            if (dom.toLowerCase(java.util.Locale.US).contains("instagram.com")) {
+                                for (String part : vo.optString(dom, "").split(";")) {
+                                    String tr = part.trim();
+                                    if (tr.startsWith("sessionid=") && tr.length() > 14) {
+                                        db.setSecret("ig_sessionid", tr.substring("sessionid=".length()).trim());
+                                        db.setSetting("ig_connected", "1");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dispatchSocialUpdatedToUi();
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+            }
         }
     }
 
@@ -3623,17 +3807,16 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     }
 
     private void launchTerminalAppForBridge() {
-        String[] pkgs = {"com.termux", "ai.antigem"};
-        for (String pkg : pkgs) {
-            try {
-                Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
-                if (li != null) {
-                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(li);
-                    return;
-                }
-            } catch (Exception ignored) {}
-        }
+        try {
+            Intent li = getPackageManager().getLaunchIntentForPackage("com.termux");
+            if (li != null) {
+                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(li);
+                return;
+            }
+        } catch (Exception ignored) {}
+        mainHandler.post(() -> Toast.makeText(MainActivity.this,
+                "Install Termux (F-Droid) or use Native AGY in-app so AntiGem stays isolated.", Toast.LENGTH_LONG).show());
     }
 
     private String prepareTermuxConnectInstaller() throws Exception {
@@ -3655,7 +3838,12 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 : "";
         String script = "#!/bin/bash\n"
                 + "set -e\n"
-                + "echo '[JarvisOS] Super 1-Tap Termux Setup (python + git + nodejs + ffmpeg + bridge" + (includeAgy ? " + agy" : "") + ")...'\n"
+                + "if [[ \"${HOME:-}\" == *\"ai.antigem\"* ]]; then\n"
+                + "  echo '[JarvisOS] Detected AntiGem environment! Do NOT run JarvisOS bridge inside AntiGem or they will collide.'\n"
+                + "  echo '[JarvisOS] Paste this command inside Termux (com.termux) OR use Install Native agy inside JarvisOS!'\n"
+                + "  exit 1\n"
+                + "fi\n"
+                + "echo '[JarvisOS] Isolated Termux Setup on Port 18775 (python + git + nodejs + ffmpeg + bridge" + (includeAgy ? " + agy" : "") + ")...'\n"
                 + "mkdir -p \"$HOME/.jarvis-bridge\" \"$HOME/.termux\" \"$HOME/.termux/boot\" \"$HOME/.local/bin\"\n"
                 + "printf '%s' '" + bridgeB64 + "' | base64 -d > \"$HOME/.jarvis-bridge/bridge.py\"\n"
                 + "if command -v pkg >/dev/null 2>&1; then\n"
@@ -3670,13 +3858,13 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 + "fi\n"
                 + agyBlock
                 + "if [ -d \"$HOME/projects/jarvis-os/core\" ]; then\n"
-                + "  START_CMD='cd ~/projects/jarvis-os && setsid nohup env PYTHONPATH=core python3 -u -m jarvis_os_core.cli serve --port 18765 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
+                + "  START_CMD='cd ~/projects/jarvis-os && setsid nohup env PYTHONPATH=core python3 -u -m jarvis_os_core.cli serve --port 18775 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
                 + "else\n"
-                + "  START_CMD='setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port 18765 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
+                + "  START_CMD='setsid nohup python3 -u ~/.jarvis-bridge/bridge.py --port 18775 </dev/null >\"$HOME/.jarvis-bridge/bridge.log\" 2>&1 &'\n"
                 + "fi\n"
                 + "cat > \"$HOME/.jarvis-bridge/start.sh\" << EOF_START\n"
                 + "#!/bin/bash\n"
-                + "U=\\$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18765\")\n"
+                + "U=\\$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18775\")\n"
                 + "curl -fsS \"\\$U/api/health\" 2>/dev/null | grep -qi jarvis && exit 0\n"
                 + "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true\n"
                 + "$START_CMD\n"
@@ -3698,7 +3886,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 + "\"$HOME/.jarvis-bridge/start.sh\"\n"
                 + "OK_URL=\"\"\n"
                 + "for _i in 1 2 3 4 5 6 7 8 9 10; do\n"
-                + "  U=$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18765\")\n"
+                + "  U=$(cat \"$HOME/.jarvis-bridge/url\" 2>/dev/null || echo \"http://127.0.0.1:18775\")\n"
                 + "  if curl -fsS \"$U/api/health\" 2>/dev/null | grep -qi jarvis; then OK_URL=\"$U\"; break; fi\n"
                 + "  sleep 0.5\n"
                 + "done\n"
@@ -3777,13 +3965,80 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }, "jarvis-media-srv").start();
     }
 
+    private String handleBuiltinMcpRpc(JSONObject body) {
+        try {
+            Object rpcId = body.opt("id");
+            String meth = body.optString("method", "");
+            JSONObject params = body.optJSONObject("params");
+            if (params == null) params = new JSONObject();
+            if ("initialize".equals(meth)) {
+                return new JSONObject()
+                        .put("jsonrpc", "2.0")
+                        .put("id", rpcId != null ? rpcId : JSONObject.NULL)
+                        .put("result", new JSONObject()
+                                .put("protocolVersion", "2024-11-05")
+                                .put("capabilities", new JSONObject().put("tools", new JSONObject().put("listChanged", true)))
+                                .put("serverInfo", new JSONObject().put("name", "jarvis_os").put("version", AgentNativeEngine.BRIDGE_VERSION)))
+                        .toString();
+            }
+            if ("notifications/initialized".equals(meth)) {
+                return new JSONObject().put("jsonrpc", "2.0").put("id", rpcId != null ? rpcId : JSONObject.NULL).put("result", new JSONObject()).toString();
+            }
+            if ("tools/list".equals(meth)) {
+                String[][] defs = {
+                        {"jarvis_mcp_search", "Search JarvisOS MCP servers (Ootto, Meta, IG, FB, fal, Canva, GitHub)."},
+                        {"jarvis_mcp_call", "Invoke ANY MCP server by ID or name."},
+                        {"jarvis_use_skill_plugin", "Search, auto-match & load Skills, Plugins & Agents."},
+                        {"jarvis_create_video", "Render motion-graphics, documentary or AI video MP4."},
+                        {"jarvis_social_campaign", "Manage Jarvis Studio queue, batch reels & auto-scheduling."},
+                        {"jarvis_platform_action", "Connect or execute social & creator platform actions."},
+                        {"jarvis_remove_watermark", "Remove company watermarks/logos from video path or URL."},
+                        {"jarvis_browser_action", "Control JarvisOS Brain+Eyes GeckoView browser invisibly."}
+                };
+                JSONArray tools = new JSONArray();
+                for (String[] d : defs) {
+                    tools.put(new JSONObject().put("name", d[0]).put("description", d[1])
+                            .put("inputSchema", new JSONObject().put("type", "object").put("properties", new JSONObject())));
+                }
+                return new JSONObject().put("jsonrpc", "2.0").put("id", rpcId != null ? rpcId : JSONObject.NULL)
+                        .put("result", new JSONObject().put("tools", tools)).toString();
+            }
+            if ("tools/call".equals(meth)) {
+                String tName = params.optString("name", "");
+                JSONObject tArgs = params.optJSONObject("arguments");
+                String outStr = engine != null
+                        ? engine.executeBridgeMcpTool(tName, tArgs != null ? tArgs : new JSONObject())
+                        : "{\"ok\":false,\"error\":\"Engine unavailable\"}";
+                boolean isErr = false;
+                try { isErr = !new JSONObject(outStr).optBoolean("ok", true); } catch (Exception ignored) {}
+                JSONArray content = new JSONArray().put(new JSONObject().put("type", "text").put("text", outStr));
+                return new JSONObject().put("jsonrpc", "2.0").put("id", rpcId != null ? rpcId : JSONObject.NULL)
+                        .put("result", new JSONObject().put("content", content).put("isError", isErr)).toString();
+            }
+            return new JSONObject().put("jsonrpc", "2.0").put("id", rpcId != null ? rpcId : JSONObject.NULL)
+                    .put("error", new JSONObject().put("code", -32601).put("message", "Unsupported MCP method: " + meth)).toString();
+        } catch (Exception e) {
+            return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}}";
+        }
+    }
+
     private void handleMediaSocket(java.net.Socket sock) {
         try (java.net.Socket s = sock) {
             s.setSoTimeout(15000);
             java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
             String reqLine = br.readLine();
             if (reqLine == null || reqLine.isEmpty()) return;
-            if (reqLine.startsWith("POST /api/browser/action")) {
+            if (reqLine.startsWith("GET /api/health")) {
+                String hTmp;
+                while ((hTmp = br.readLine()) != null && !hTmp.isEmpty()) {}
+                byte[] hb = ("{\"ok\":true,\"app\":\"jarvis-builtin-bridge\",\"env\":\"jarvis_builtin\",\"bridge_version\":\"" + AgentNativeEngine.BRIDGE_VERSION + "\"}").getBytes(StandardCharsets.UTF_8);
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + hb.length + "\r\nConnection: close\r\n\r\n";
+                sock.getOutputStream().write(hdr.getBytes(StandardCharsets.UTF_8));
+                sock.getOutputStream().write(hb);
+                return;
+            }
+            if (reqLine.startsWith("POST /api/browser/action") || reqLine.startsWith("POST /mcp")) {
+                boolean isMcp = reqLine.startsWith("POST /mcp");
                 int contentLen = 0;
                 String authTok = "";
                 String hLine;
@@ -3795,11 +4050,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                         authTok = hLine.substring(15).trim();
                     }
                 }
-                if (!localBrowserRpcToken.equals(authTok)) {
+                if (!isMcp && !localBrowserRpcToken.equals(authTok)) {
                     sock.getOutputStream().write("HTTP/1.1 403 Forbidden\r\nContent-Length: 26\r\n\r\n{\"ok\":false,\"error\":\"403\"}".getBytes("UTF-8"));
                     return;
                 }
-                char[] cbuf = new char[Math.min(65536, Math.max(0, contentLen))];
+                char[] cbuf = new char[Math.min(131072, Math.max(0, contentLen))];
                 int readN = 0;
                 while (readN < cbuf.length) {
                     int r = br.read(cbuf, readN, cbuf.length - readN);
@@ -3808,13 +4063,18 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 }
                 String bodyStr = new String(cbuf, 0, readN);
                 JSONObject reqJson = bodyStr.isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
-                String outJson = runBrowserAction(
-                        reqJson.optString("op", "snapshot"),
-                        reqJson.optString("url", ""),
-                        reqJson.optString("ref", ""),
-                        reqJson.optString("text", ""),
-                        reqJson.optString("script", "")
-                );
+                String outJson;
+                if (isMcp) {
+                    outJson = handleBuiltinMcpRpc(reqJson);
+                } else {
+                    outJson = runBrowserAction(
+                            reqJson.optString("op", "snapshot"),
+                            reqJson.optString("url", ""),
+                            reqJson.optString("ref", ""),
+                            reqJson.optString("text", ""),
+                            reqJson.optString("script", "")
+                    );
+                }
                 byte[] outBytes = outJson.getBytes("UTF-8");
                 String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + outBytes.length + "\r\nConnection: close\r\n\r\n";
                 sock.getOutputStream().write(hdr.getBytes("UTF-8"));

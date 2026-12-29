@@ -89,7 +89,14 @@ public class JarvisFloatingService extends Service {
                 } catch (Exception ignored) {
                 } finally {
                     JarvisDailyReceiver.rescheduleDailyAlarm(JarvisFloatingService.this, db);
-                    try { engine.releaseBridgeWakeLockIfIdle(); } catch (Throwable ignored) {}
+                    JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(JarvisFloatingService.this, db);
+                    try {
+                        String activeP = db.getSetting("active_provider", "");
+                        if (!"antigravity".equals(activeP) && !"agy".equals(activeP)
+                                && !"1".equals(db.getSetting("auto_wake_termux", "0"))) {
+                            engine.releaseBridgeWakeLockIfIdle();
+                        }
+                    } catch (Throwable ignored) {}
                     host.endBackgroundJob("Daily upload finished");
                     stopSelfIfIdle();
                 }

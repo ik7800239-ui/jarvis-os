@@ -999,8 +999,8 @@ class FailoverRouter:
             return True
         if pid == "google_oauth":
             oauth = self.vault.get_oauth_token("google_oauth") or {}
-            sc = str(oauth.get("scope") or "")
-            if sc and "generative-language" not in sc and "cloud-platform" not in sc:
+            sc = str(oauth.get("scope") or "").strip()
+            if (not sc or ("generative-language" not in sc and "cloud-platform" not in sc)) and not self.vault.get_provider_keys("google_oauth"):
                 return True
         try:
             raw = json.loads(self.db.get_setting("broken_providers_json", "{}") or "{}")
@@ -1024,6 +1024,35 @@ class FailoverRouter:
         except Exception:
             pass
 
+    def _get_fail_streak(self, pid: str) -> int:
+        try:
+            raw = json.loads(self.db.get_setting("provider_fail_streaks_json", "{}") or "{}")
+            return int(raw.get(pid) or 0)
+        except Exception:
+            return 0
+
+    def _bump_fail_streak(self, pid: str, delta: int = 1) -> int:
+        if not pid:
+            return 0
+        try:
+            raw = json.loads(self.db.get_setting("provider_fail_streaks_json", "{}") or "{}")
+            nxt = max(0, int(raw.get(pid) or 0) + delta)
+            raw[pid] = nxt
+            self.db.set_setting("provider_fail_streaks_json", json.dumps(raw))
+            return nxt
+        except Exception:
+            return 0
+
+    def clear_provider_quarantine(self, pid: str) -> None:
+        self._clear_broken_provider(pid)
+        try:
+            raw = json.loads(self.db.get_setting("provider_fail_streaks_json", "{}") or "{}")
+            if pid in raw:
+                raw.pop(pid, None)
+                self.db.set_setting("provider_fail_streaks_json", json.dumps(raw))
+        except Exception:
+            pass
+
     def _clear_broken_provider(self, pid: str) -> None:
         if not pid:
             return
@@ -1032,6 +1061,10 @@ class FailoverRouter:
             if pid in raw:
                 raw.pop(pid, None)
                 self.db.set_setting("broken_providers_json", json.dumps(raw))
+            sraw = json.loads(self.db.get_setting("provider_fail_streaks_json", "{}") or "{}")
+            if pid in sraw:
+                sraw.pop(pid, None)
+                self.db.set_setting("provider_fail_streaks_json", json.dumps(sraw))
         except Exception:
             pass
 
@@ -1066,9 +1099,12 @@ class FailoverRouter:
             if cand.get("enabled") and self._is_connected(cand)
             and (not self._is_provider_auto_excluded(cand) or (not auto_mode and cand.get("id") == primary_provider))
         ]
-        # Put explicitly chosen provider's other models first if not in pure auto mode
-        if not auto_mode and primary_provider in by_id:
-            connected_provs.sort(key=lambda x: (0 if x["id"] == primary_provider else 1, x.get("priority", 50)))
+        # Put explicitly chosen provider first, and prioritize real keyed/OAuth providers before free no-auth/local fallbacks
+        connected_provs.sort(key=lambda x: (
+            0 if (not auto_mode and x["id"] == primary_provider) else 1,
+            1 if x.get("auth_type") in ("none", "local") else 0,
+            x.get("priority", 50),
+        ))
 
         # In Auto mode, rank powerful/pro models alongside fast reliable models one after another across providers
         for cand in connected_provs:
@@ -1101,11 +1137,13 @@ class FailoverRouter:
         is_auto = (not preferred_provider or preferred_provider == "auto" or not preferred_model or preferred_model == "auto")
         pref_prov_obj = next((p for p in self.db.list_providers() if p.get("id") == preferred_provider), None)
         pref_connected = bool(pref_prov_obj and self._is_connected(pref_prov_obj))
+        pref_unusable = bool(not is_auto and pref_prov_obj and self._is_provider_auto_excluded(pref_prov_obj))
         chain = self._candidate_chain(preferred_provider, preferred_model)
         errors: list[str] = []
         pruned: list[str] = []
-        saw_auth_fail_on_pref = False
+        saw_auth_fail_on_pref = pref_unusable
         auth_failed_provs: set[str] = set()
+        hard_failed_provs: set[str] = set()
         failed_provs: set[str] = set()
 
         for pid, mid, ctx_limit in chain:
@@ -1123,8 +1161,20 @@ class FailoverRouter:
                     token_diet=token_diet, thinking_level=thinking_level,
                 )
                 self._clear_broken_provider(pid)
+                for fp in failed_provs:
+                    if fp == pid or fp in auth_failed_provs:
+                        continue
+                    if fp in hard_failed_provs:
+                        streak = self._bump_fail_streak(fp, 1)
+                        if streak >= 2:
+                            self._record_broken_provider(fp, 21600, "Repeated non-auth failures")
                 switched = (not is_auto and (pid != preferred_provider or mid != preferred_model))
-                if switched and (not pref_connected or saw_auth_fail_on_pref):
+                pref_broken = (
+                    not pref_connected
+                    or saw_auth_fail_on_pref
+                    or (preferred_provider in hard_failed_provs and self._get_fail_streak(preferred_provider) >= 2)
+                )
+                if switched and pref_broken and thread_id:
                     self.db.switch_thread_model(thread_id, pid, mid)
                 return {
                     **res,
@@ -1146,20 +1196,33 @@ class FailoverRouter:
                     or "credit" in low_err
                     or "insufficient" in low_err
                 )
+                is_transient = (
+                    e.status_code in (429, 502, 503, 504)
+                    or "timeout" in low_err
+                    or "timed out" in low_err
+                    or "rate" in low_err
+                    or "quota" in low_err
+                )
                 failed_provs.add(pid)
                 if is_auth_or_billing:
                     auth_failed_provs.add(pid)
                     if not _is_dead_model_error(e):
-                        self._record_broken_provider(pid, 21600, str(e))
+                        self._record_broken_provider(pid, 86400, str(e))
                     if not is_auto and pid == preferred_provider:
                         saw_auth_fail_on_pref = True
+                elif not is_transient and not _is_dead_model_error(e):
+                    hard_failed_provs.add(pid)
                 if _is_dead_model_error(e):
+                    hard_failed_provs.add(pid)
                     self.db.prune_dead_model(pid, mid, str(e))
                     pruned.append(f"{pid}/{mid}")
                     continue
         for fp in failed_provs:
             if fp not in auth_failed_provs:
-                self._record_broken_provider(fp, 90, "Transient timeout/429")
+                if fp in hard_failed_provs and self._bump_fail_streak(fp, 1) >= 2:
+                    self._record_broken_provider(fp, 21600, "Repeated provider failures")
+                else:
+                    self._record_broken_provider(fp, 90, "Transient timeout/429")
         raise ProviderError("All configured keys/providers failed:\n" + "\n".join(errors or ["No API key or OAuth connected yet"]))
 
     def probe_and_prune_all(self) -> dict[str, Any]:

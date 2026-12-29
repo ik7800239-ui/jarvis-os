@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 20;
+    private static final int DB_VERSION = 21;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -129,6 +129,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 "video_path TEXT NOT NULL DEFAULT '', video_uri TEXT NOT NULL DEFAULT ''," +
                 "thumb_uri TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'PENDING'," +
                 "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
+                "fb_status TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT ''," +
+                "retry_count INTEGER NOT NULL DEFAULT 0," +
                 "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
     }
@@ -268,6 +270,22 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 db.execSQL("UPDATE settings SET value='auto' WHERE key='active_model' AND value IN ('gemini-2.5-flash','gemini-2.5-pro','gemini-2.5-flash-lite','llama-3.3-70b-versatile','deepseek/deepseek-chat-v3-0324:free')");
             } catch (Exception ignored) {}
         }
+        if (oldVersion < 21) {
+            ensureSocialQueueColumns(db);
+        }
+    }
+
+    private void ensureSocialQueueColumns(SQLiteDatabase db) {
+        String[][] cols = {
+                {"fb_status", "TEXT NOT NULL DEFAULT ''"},
+                {"last_error", "TEXT NOT NULL DEFAULT ''"},
+                {"retry_count", "INTEGER NOT NULL DEFAULT 0"}
+        };
+        for (String[] col : cols) {
+            try {
+                db.execSQL("ALTER TABLE social_queue ADD COLUMN " + col[0] + " " + col[1]);
+            } catch (Exception ignored) {}
+        }
     }
 
     private void seedDefaults() {
@@ -300,8 +318,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 "video_path TEXT NOT NULL DEFAULT '', video_uri TEXT NOT NULL DEFAULT ''," +
                 "thumb_uri TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'PENDING'," +
                 "ig_status TEXT NOT NULL DEFAULT '', yt_status TEXT NOT NULL DEFAULT ''," +
+                "fb_status TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT ''," +
+                "retry_count INTEGER NOT NULL DEFAULT 0," +
                 "created_at REAL NOT NULL, updated_at REAL NOT NULL)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status)");
+        ensureSocialQueueColumns(db);
         seedMcpServers(db);
         seedSlashCommands(db);
         setDefaultSetting(db, "auto_queue_send", "1");
@@ -1069,7 +1090,11 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 cfg.put("oauth_connected", !oauthTok.isEmpty());
                 boolean isLocal = "local".equals(cfg.optString("auth_type"));
                 boolean isNoAuth = "none".equals(cfg.optString("auth_type"));
-                cfg.put("connected", !keys.isEmpty() || !oauthTok.isEmpty() || isNoAuth || (isLocal && "connected".equals(lastSt)));
+                boolean googleScopeOk = !"google_oauth".equals(pid) || !keys.isEmpty() || hasGoogleLlmScope();
+                boolean llmConn = !keys.isEmpty() || (googleScopeOk && !oauthTok.isEmpty()) || isNoAuth || (isLocal && "connected".equals(lastSt));
+                cfg.put("connected", llmConn);
+                cfg.put("llm_usable", llmConn);
+                attachQuarantineInfo(cfg, pid, keys, oauthTok, googleScopeOk);
                 arr.put(cfg);
             }
         }
@@ -1115,13 +1140,17 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 masked.put(k.length() > 10 ? (k.substring(0, 6) + "..." + k.substring(k.length() - 4)) : "****");
             }
             String oauthTok = getSecret("oauth_token:" + pid);
+            boolean googleScopeOk = !"google_oauth".equals(pid) || !keys.isEmpty() || hasGoogleLlmScope();
+            boolean llmConn = !keys.isEmpty() || (googleScopeOk && !oauthTok.isEmpty());
             copy.put("enabled", true);
             copy.put("is_custom", false);
             copy.put("last_status", "catalog");
             copy.put("keys_count", keys.size());
             copy.put("keys_masked", masked);
             copy.put("oauth_connected", !oauthTok.isEmpty());
-            copy.put("connected", !keys.isEmpty() || !oauthTok.isEmpty());
+            copy.put("connected", llmConn);
+            copy.put("llm_usable", llmConn);
+            attachQuarantineInfo(copy, pid, keys, oauthTok, googleScopeOk);
             copy.put("models_count", copy.optJSONArray("models") != null ? copy.optJSONArray("models").length() : 0);
             byId.put(pid, copy);
         }
@@ -1248,6 +1277,59 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         getWritableDatabase().update("providers", cv, "id=?", new String[]{pid});
         if (apiKey != null && !apiKey.trim().isEmpty()) addProviderKey(pid, apiKey);
         return getProvider(pid);
+    }
+
+    private boolean hasGoogleLlmScope() {
+        String sc = getSecret("oauth_scopes:google_oauth").trim();
+        return sc.contains("generative-language") || sc.contains("cloud-platform");
+    }
+
+    private void attachQuarantineInfo(JSONObject cfg, String pid, List<String> keys, String oauthTok, boolean googleScopeOk) {
+        try {
+            if ("google_oauth".equals(pid) && !oauthTok.isEmpty() && keys.isEmpty() && !googleScopeOk) {
+                cfg.put("quarantined", true);
+                cfg.put("quarantine_reason", "Google OAuth token is for YouTube/Drive only (missing generative-language scope)");
+                return;
+            }
+            JSONObject bm = new JSONObject(getSetting("broken_providers_json", "{}"));
+            JSONObject ent = bm.optJSONObject(pid);
+            long now = System.currentTimeMillis();
+            if (ent != null && ent.optLong("until", 0L) > now) {
+                cfg.put("quarantined", true);
+                cfg.put("quarantine_reason", ent.optString("reason", "Auth/quota failure"));
+                cfg.put("quarantine_until", ent.optLong("until", 0L));
+            } else {
+                cfg.put("quarantined", false);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public void clearProviderBreakState(String pid) {
+        if (pid == null || pid.trim().isEmpty()) return;
+        String cleanPid = pid.trim();
+        try {
+            JSONObject bm = new JSONObject(getSetting("broken_providers_json", "{}"));
+            if (bm.has(cleanPid)) {
+                bm.remove(cleanPid);
+                setSetting("broken_providers_json", bm.toString());
+            }
+            JSONObject sm = new JSONObject(getSetting("provider_fail_streaks_json", "{}"));
+            if (sm.has(cleanPid)) {
+                sm.remove(cleanPid);
+                setSetting("provider_fail_streaks_json", sm.toString());
+            }
+            JSONObject cd = new JSONObject(getSetting("key_cooldowns_json", "{}"));
+            List<String> rm = new ArrayList<>();
+            java.util.Iterator<String> it = cd.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (k.startsWith(cleanPid + ":")) rm.add(k);
+            }
+            if (!rm.isEmpty()) {
+                for (String k : rm) cd.remove(k);
+                setSetting("key_cooldowns_json", cd.toString());
+            }
+        } catch (Exception ignored) {}
     }
 
     public JSONObject deleteProvider(String pid) throws JSONException {
@@ -2718,6 +2800,9 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 cv.put("status", it.optString("status", it.optString("video_path", "").isEmpty() ? "PENDING" : "RENDERED"));
                 cv.put("ig_status", it.optString("ig_status", ""));
                 cv.put("yt_status", it.optString("yt_status", ""));
+                cv.put("fb_status", it.optString("fb_status", ""));
+                cv.put("last_error", it.optString("last_error", ""));
+                cv.put("retry_count", it.optInt("retry_count", 0));
                 cv.put("created_at", now + i * 0.001);
                 cv.put("updated_at", now);
                 db.insertWithOnConflict("social_queue", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
@@ -2733,19 +2818,192 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         return inserted;
     }
 
+    public JSONObject upsertSingleVideoToStudio(JSONObject rr) {
+        if (rr == null || !rr.optBoolean("ok", false)) return null;
+        try {
+            String vp = rr.optString("video_path", "").trim();
+            if (vp.isEmpty()) return null;
+            String id = rr.optString("studio_id", "").trim();
+            if (id.isEmpty()) {
+                try (Cursor c = getReadableDatabase().rawQuery("SELECT id FROM social_queue WHERE video_path=? LIMIT 1", new String[]{vp})) {
+                    if (c.moveToFirst()) id = c.getString(0);
+                }
+            }
+            if (id.isEmpty()) id = "sp_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            double now = System.currentTimeMillis() / 1000.0;
+            String title = rr.optString("title", "JarvisOS Short").trim();
+            String caption = rr.optString("caption", title + "\n#JarvisOS #Shorts #Reels").trim();
+            String dPlats = getSetting("social_default_platforms", "instagram,youtube");
+            String dTime = getSetting("social_schedule_time", "19:00");
+            ContentValues cv = new ContentValues();
+            cv.put("id", id);
+            cv.put("batch_id", rr.optString("batch_id", "single"));
+            cv.put("scheduled_date", rr.optString("scheduled_date", ""));
+            cv.put("schedule_time", rr.optString("schedule_time", dTime));
+            cv.put("platforms", rr.optString("platforms", dPlats));
+            cv.put("title", title.length() > 110 ? title.substring(0, 110) : title);
+            cv.put("caption", caption);
+            cv.put("topic", rr.optString("topic", title));
+            cv.put("source_ref", rr.optString("source_ref", ""));
+            cv.put("aspect", rr.optInt("aspect", 0));
+            cv.put("duration_sec", rr.optInt("duration_sec", 16));
+            cv.put("video_path", vp);
+            cv.put("video_uri", rr.optString("video_uri", ""));
+            cv.put("thumb_uri", rr.optString("thumb_uri", ""));
+            String schedDate = rr.optString("scheduled_date", "").trim();
+            cv.put("status", schedDate.isEmpty() ? "DRAFT" : "RENDERED");
+            cv.put("ig_status", "");
+            cv.put("yt_status", "");
+            cv.put("fb_status", "");
+            cv.put("last_error", "");
+            cv.put("retry_count", 0);
+            cv.put("created_at", now);
+            cv.put("updated_at", now);
+            getWritableDatabase().insertWithOnConflict("social_queue", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            return getSocialPost(id);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     public JSONArray listSocialQueue(String filterStatus, int limit) throws JSONException {
         JSONArray arr = new JSONArray();
         int lim = limit > 0 ? Math.min(limit, 500) : 250;
-        String sql = (filterStatus != null && !filterStatus.isEmpty() && !"all".equalsIgnoreCase(filterStatus))
-                ? "SELECT * FROM social_queue WHERE status=? ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?"
-                : "SELECT * FROM social_queue ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?";
-        String[] args = (filterStatus != null && !filterStatus.isEmpty() && !"all".equalsIgnoreCase(filterStatus))
-                ? new String[]{filterStatus.toUpperCase(), String.valueOf(lim)}
-                : new String[]{String.valueOf(lim)};
+        String fs = filterStatus == null ? "all" : filterStatus.trim().toLowerCase(java.util.Locale.US);
+        String orderBy = "ORDER BY CASE status WHEN 'WAITING_NET' THEN 0 WHEN 'UPLOADING' THEN 1 WHEN 'PENDING' THEN 2 WHEN 'RENDERED' THEN 3 WHEN 'DRAFT' THEN 4 WHEN 'PAUSED' THEN 5 WHEN 'FAILED' THEN 6 ELSE 7 END, " +
+                "CASE WHEN TRIM(COALESCE(scheduled_date,''))='' THEN 1 ELSE 0 END ASC, scheduled_date ASC, schedule_time ASC, created_at DESC LIMIT ?";
+        String where = "";
+        String[] args;
+        if ("scheduled".equals(fs)) {
+            where = "WHERE status IN ('PENDING','RENDERED') AND TRIM(COALESCE(scheduled_date,'')) != '' ";
+            args = new String[]{String.valueOf(lim)};
+        } else if ("waiting_net".equals(fs) || "waiting".equals(fs)) {
+            where = "WHERE status = 'WAITING_NET' ";
+            args = new String[]{String.valueOf(lim)};
+        } else if (!fs.isEmpty() && !"all".equals(fs)) {
+            where = "WHERE status = ? ";
+            args = new String[]{fs.toUpperCase(java.util.Locale.US), String.valueOf(lim)};
+        } else {
+            args = new String[]{String.valueOf(lim)};
+        }
+        String sql = "SELECT * FROM social_queue " + where + orderBy;
         try (Cursor c = getReadableDatabase().rawQuery(sql, args)) {
             while (c.moveToNext()) arr.put(cursorRowToJson(c));
         }
         return arr;
+    }
+
+    public JSONObject editSocialPostJson(String id, JSONObject fields) throws JSONException {
+        if (id == null || id.trim().isEmpty() || fields == null) {
+            return new JSONObject().put("ok", false).put("error", "Missing post_id");
+        }
+        JSONObject cur = getSocialPost(id.trim());
+        if (cur == null) return new JSONObject().put("ok", false).put("error", "Post not found: " + id);
+
+        ContentValues cv = new ContentValues();
+        if (fields.has("title")) cv.put("title", fields.optString("title", "").trim());
+        if (fields.has("caption") || fields.has("description")) {
+            String desc = fields.has("caption") ? fields.optString("caption", "") : fields.optString("description", "");
+            cv.put("caption", desc.trim());
+        }
+        if (fields.has("topic")) cv.put("topic", fields.optString("topic", "").trim());
+        String newDate = fields.has("scheduled_date") ? fields.optString("scheduled_date", "").trim() : cur.optString("scheduled_date", "");
+        if (fields.has("scheduled_date")) cv.put("scheduled_date", newDate);
+        if (fields.has("schedule_time")) {
+            String nt = fields.optString("schedule_time", "").trim();
+            if (!nt.isEmpty()) cv.put("schedule_time", nt);
+        }
+        if (fields.has("platforms")) {
+            String np = fields.optString("platforms", "").trim();
+            if (!np.isEmpty()) cv.put("platforms", np);
+        }
+        if (fields.has("status")) {
+            String st = fields.optString("status", "").trim().toUpperCase(java.util.Locale.US);
+            if ("SCHEDULED".equals(st)) {
+                if (newDate.isEmpty()) newDate = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+                cv.put("scheduled_date", newDate);
+                st = cur.optString("video_path", "").trim().isEmpty() ? "PENDING" : "RENDERED";
+            }
+            if (!st.isEmpty()) cv.put("status", st);
+            if ("PENDING".equals(st) || "RENDERED".equals(st) || "WAITING_NET".equals(st)) cv.put("last_error", "");
+        } else if (fields.has("scheduled_date") && !newDate.isEmpty()
+                && ("DRAFT".equalsIgnoreCase(cur.optString("status")) || "PAUSED".equalsIgnoreCase(cur.optString("status")))) {
+            cv.put("status", cur.optString("video_path", "").trim().isEmpty() ? "PENDING" : "RENDERED");
+            cv.put("last_error", "");
+        } else if (fields.has("scheduled_date") && newDate.isEmpty()) {
+            cv.put("status", "DRAFT");
+        }
+        if (cv.size() > 0) updateSocialPost(id.trim(), cv);
+        return new JSONObject().put("ok", true).put("post", getSocialPost(id.trim()));
+    }
+
+    public int bulkSpreadSocialPosts(String postIdsJson, String startDate, String dailyTime, String platforms) {
+        int updated = 0;
+        try {
+            java.util.List<String> targetIds = new java.util.ArrayList<>();
+            if (postIdsJson != null && postIdsJson.trim().startsWith("[")) {
+                JSONArray a = new JSONArray(postIdsJson);
+                for (int i = 0; i < a.length(); i++) {
+                    String pid = a.optString(i, "").trim();
+                    if (!pid.isEmpty()) targetIds.add(pid);
+                }
+            }
+            if (targetIds.isEmpty()) {
+                try (Cursor c = getReadableDatabase().rawQuery(
+                        "SELECT id FROM social_queue WHERE status IN ('DRAFT','PENDING','RENDERED','PAUSED','WAITING_NET') ORDER BY created_at ASC", null)) {
+                    while (c.moveToNext()) targetIds.add(c.getString(0));
+                }
+            }
+            if (targetIds.isEmpty()) return 0;
+            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US);
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            if (startDate != null && startDate.trim().matches("\\d{4}-\\d{2}-\\d{2}")) {
+                cal.setTime(sdf.parse(startDate.trim()));
+            }
+            String dTime = (dailyTime != null && dailyTime.trim().matches("\\d{1,2}:\\d{2}")) ? dailyTime.trim() : getSetting("social_schedule_time", "19:00");
+            String plats = (platforms != null && !platforms.trim().isEmpty()) ? platforms.trim() : getSetting("social_default_platforms", "instagram,youtube");
+            double now = System.currentTimeMillis() / 1000.0;
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (int i = 0; i < targetIds.size(); i++) {
+                    String dt = sdf.format(cal.getTime());
+                    String pid = targetIds.get(i);
+                    db.execSQL(
+                            "UPDATE social_queue SET scheduled_date=?, schedule_time=?, platforms=?, " +
+                                    "status = CASE WHEN TRIM(COALESCE(video_path,'')) != '' THEN 'RENDERED' ELSE 'PENDING' END, " +
+                                    "last_error='', updated_at=? WHERE id=? AND status != 'UPLOADED'",
+                            new Object[]{dt, dTime, plats, now, pid});
+                    cal.add(java.util.Calendar.DAY_OF_YEAR, 1);
+                    updated++;
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        } catch (Exception ignored) {}
+        return updated;
+    }
+
+    public int bulkUpdateSocialPosts(String filterStatus, JSONObject fields) {
+        if (fields == null) return 0;
+        int count = 0;
+        try {
+            JSONArray rows = listSocialQueue(filterStatus == null || filterStatus.isEmpty() ? "scheduled" : filterStatus, 500);
+            String appendTag = fields.optString("append_hashtags", fields.optString("append_caption", "")).trim();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject r = rows.getJSONObject(i);
+                if ("UPLOADED".equalsIgnoreCase(r.optString("status"))) continue;
+                JSONObject fCopy = new JSONObject(fields.toString());
+                if (!appendTag.isEmpty()) {
+                    String curCap = r.optString("caption", "").trim();
+                    if (!curCap.contains(appendTag)) fCopy.put("caption", (curCap + "\n" + appendTag).trim());
+                }
+                JSONObject er = editSocialPostJson(r.optString("id"), fCopy);
+                if (er.optBoolean("ok", false)) count++;
+            }
+        } catch (Exception ignored) {}
+        return count;
     }
 
     public JSONObject getSocialPost(String id) throws JSONException {
@@ -2780,8 +3038,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         cv.put("status", "UPLOADING");
         cv.put("updated_at", nowSec);
         String where = allowRetryFailed
-                ? "id=? AND status IN ('PENDING','RENDERED','FAILED')"
-                : "id=? AND status IN ('PENDING','RENDERED')";
+                ? "id=? AND status IN ('PENDING','RENDERED','WAITING_NET','FAILED','DRAFT','PAUSED')"
+                : "id=? AND status IN ('PENDING','RENDERED','WAITING_NET')";
         return db.update("social_queue", cv, where, new String[]{id}) == 1;
     }
 
@@ -2800,18 +3058,27 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     public JSONArray getDueSocialPosts(String todayDate, String nowHm) throws JSONException {
         JSONArray arr = new JSONArray();
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT * FROM social_queue WHERE status IN ('PENDING','RENDERED') AND " +
+                "SELECT * FROM social_queue WHERE status IN ('PENDING','RENDERED','WAITING_NET') AND TRIM(COALESCE(scheduled_date,'')) != '' AND " +
                         "(scheduled_date < ? OR (scheduled_date = ? AND schedule_time <= ?)) " +
-                        "ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 3",
+                        "ORDER BY CASE status WHEN 'WAITING_NET' THEN 0 ELSE 1 END, scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 6",
                 new String[]{todayDate, todayDate, nowHm})) {
             while (c.moveToNext()) arr.put(cursorRowToJson(c));
         }
         return arr;
     }
 
+    public boolean hasWaitingNetPosts() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM social_queue WHERE status = 'WAITING_NET' LIMIT 1", null)) {
+            return c.moveToFirst();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public JSONObject getSocialStatsJson() throws JSONException {
         JSONObject out = new JSONObject();
-        int total = 0, pending = 0, rendered = 0, uploading = 0, uploaded = 0, failed = 0;
+        int total = 0, pending = 0, rendered = 0, uploading = 0, uploaded = 0, failed = 0, waitingNet = 0, draft = 0, paused = 0;
         String nextDate = "", nextTitle = "";
         try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT status, COUNT(*) AS cnt FROM social_queue GROUP BY status", null)) {
@@ -2823,11 +3090,14 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                 else if ("RENDERED".equalsIgnoreCase(st)) rendered += cnt;
                 else if ("UPLOADING".equalsIgnoreCase(st)) uploading += cnt;
                 else if ("UPLOADED".equalsIgnoreCase(st)) uploaded += cnt;
+                else if ("WAITING_NET".equalsIgnoreCase(st)) waitingNet += cnt;
+                else if ("DRAFT".equalsIgnoreCase(st)) draft += cnt;
+                else if ("PAUSED".equalsIgnoreCase(st)) paused += cnt;
                 else if ("FAILED".equalsIgnoreCase(st)) failed += cnt;
             }
         }
         try (Cursor c2 = getReadableDatabase().rawQuery(
-                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED') " +
+                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED','WAITING_NET') AND TRIM(COALESCE(scheduled_date,'')) != '' " +
                         "ORDER BY scheduled_date ASC, schedule_time ASC LIMIT 1", null)) {
             if (c2.moveToFirst()) {
                 nextDate = c2.getString(0) + " " + c2.getString(1);
@@ -2836,6 +3106,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         }
         out.put("total", total).put("pending", pending).put("rendered", rendered)
                 .put("uploading", uploading).put("uploaded", uploaded).put("failed", failed)
+                .put("waiting_net", waitingNet).put("draft", draft).put("paused", paused)
+                .put("scheduled", pending + rendered)
                 .put("next_run", nextDate).put("next_title", nextTitle);
         return out;
     }

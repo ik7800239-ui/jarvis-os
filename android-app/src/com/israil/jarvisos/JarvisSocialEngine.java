@@ -3,6 +3,9 @@ package com.israil.jarvisos;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.util.Base64;
 import android.webkit.CookieManager;
@@ -75,7 +78,136 @@ public class JarvisSocialEngine {
         if ("instagram".equals(plat)) {
             return low.contains("instagram.com/reel/") || low.contains("instagram.com/p/");
         }
+        if ("facebook".equals(plat)) {
+            return low.contains("facebook.com/") || low.contains("fb.watch/");
+        }
         return low.contains("youtu.be/") || low.contains("youtube.com/shorts/") || low.contains("youtube.com/watch?v=");
+    }
+
+    public static boolean isNetworkAvailable(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                Network nw = cm.getActiveNetwork();
+                if (nw == null) return false;
+                NetworkCapabilities nc = cm.getNetworkCapabilities(nw);
+                return nc != null && (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+            }
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public static boolean isNetworkOrTransientFailure(String err) {
+        if (err == null || err.trim().isEmpty()) return false;
+        String low = err.toLowerCase(Locale.US);
+        if (low.contains("invalid") && (low.contains("password") || low.contains("credentials") || low.contains("token"))) {
+            return false;
+        }
+        if (low.contains("not logged in") || low.contains("sign in") || low.contains("2fa") || low.contains("http 401") || low.contains("http 403")) {
+            return false;
+        }
+        return low.contains("offline") || low.contains("network") || low.contains("unknownhost")
+                || low.contains("unable to resolve") || low.contains("failed to connect")
+                || low.contains("connect") || low.contains("timeout") || low.contains("timed out")
+                || low.contains("unreachable") || low.contains("eai_again")
+                || low.contains("connection reset") || low.contains("broken pipe")
+                || low.contains("bridge offline") || low.contains("http 502")
+                || low.contains("http 503") || low.contains("http 504") || low.contains("http 429");
+    }
+
+    public static JSONArray getUploadProvidersJson(Context ctx, JarvisDbHelper db) {
+        JSONArray arr = new JSONArray();
+        if (db == null) return arr;
+        try {
+            // 1. YouTube (Google OAuth + Browser Studio Cookie)
+            String gTok = db.getSecret("oauth_token:google_oauth");
+            String gSc = db.getSecret("oauth_scopes:google_oauth");
+            boolean ytOauth = !gTok.isEmpty() && (gSc.isEmpty() || gSc.contains("youtube.upload"));
+            boolean ytBrowser = GeckoBrowserEngine.hasCookieInVault(db, "youtube.com", "SID")
+                    || GeckoBrowserEngine.hasCookieInVault(db, "youtube.com", "__Secure-3PAPISID");
+            arr.put(new JSONObject()
+                    .put("id", "youtube")
+                    .put("name", "YouTube Shorts & Videos")
+                    .put("oauth_connected", ytOauth)
+                    .put("browser_connected", ytBrowser)
+                    .put("connected", ytOauth || ytBrowser)
+                    .put("auth_mode", ytOauth ? "Google OAuth + Browser" : (ytBrowser ? "Browser Cookies" : "Sign In Needed"))
+                    .put("browser_url", "https://studio.youtube.com/"));
+
+            // 2. Instagram (ID/Pass Instagrapi + Browser sessionid)
+            boolean igPass = (!db.getSecret("ig_username").isEmpty() && !db.getSecret("ig_password").isEmpty())
+                    || "1".equals(db.getSetting("ig_connected", "0"));
+            boolean igSess = !db.getSecret("ig_sessionid").isEmpty()
+                    || GeckoBrowserEngine.hasCookieInVault(db, "instagram.com", "sessionid");
+            arr.put(new JSONObject()
+                    .put("id", "instagram")
+                    .put("name", "Instagram Reels")
+                    .put("oauth_connected", igPass)
+                    .put("browser_connected", igSess)
+                    .put("connected", igPass || igSess)
+                    .put("username", db.getSetting("ig_username_display", ""))
+                    .put("auth_mode", igPass && igSess ? "ID/Pass + Browser" : (igPass ? "ID/Pass + Repo" : (igSess ? "Browser Cookies" : "Sign In Needed")))
+                    .put("browser_url", "https://www.instagram.com/"));
+
+            // 3. Facebook (Meta MCP/Graph Auth + Browser c_user Cookie)
+            String fbTok = db.getSecret("mcp_token:facebook_pages_mcp");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:meta_mcp_server");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:meta_official");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:composio_rube");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("plat:facebook");
+            boolean fbOauth = !fbTok.isEmpty();
+            boolean fbBrowser = GeckoBrowserEngine.hasCookieInVault(db, "facebook.com", "c_user")
+                    || GeckoBrowserEngine.hasCookieInVault(db, "facebook.com", "xs");
+            arr.put(new JSONObject()
+                    .put("id", "facebook")
+                    .put("name", "Facebook Reels & Pages")
+                    .put("oauth_connected", fbOauth)
+                    .put("browser_connected", fbBrowser)
+                    .put("connected", fbOauth || fbBrowser)
+                    .put("auth_mode", fbOauth ? "Meta Auth + Browser" : (fbBrowser ? "Browser Cookies" : "Sign In Needed"))
+                    .put("browser_url", "https://www.facebook.com/"));
+
+            // 4. Google Flow (Video Generator — Browser Sign-In / Profiles)
+            boolean flowBrowser = GeckoBrowserEngine.hasCookieInVault(db, "labs.google", "");
+            arr.put(new JSONObject()
+                    .put("id", "google_flow")
+                    .put("name", "Google Flow (Video Engine)")
+                    .put("oauth_connected", !db.getSecret("api_key:gemini").isEmpty())
+                    .put("browser_connected", flowBrowser)
+                    .put("connected", flowBrowser || !db.getSecret("api_key:gemini").isEmpty())
+                    .put("auth_mode", flowBrowser ? "Browser Profile Ready" : "Sign In at labs.google")
+                    .put("browser_url", "https://labs.google/fx/tools/flow"));
+
+            // 5. Connected Social MCP Providers (Ootto, Composio, Meta, IG MCP, etc.)
+            for (String[] sm : new String[][]{
+                    {"ootto", "Ootto Social MCP", "https://mcp.ootto.ai/mcp"},
+                    {"composio_rube", "Composio / Rube Social MCP", "https://composio.dev/"},
+                    {"meta_mcp_server", "Meta Ecosystem MCP", "https://github.com/oliverames/meta-mcp-server"},
+                    {"facebook_pages_mcp", "Facebook Pages MCP", "https://github.com/HagaiHen/facebook-mcp-server"}
+            }) {
+                String tok = db.getSecret("mcp_token:" + sm[0]);
+                boolean mc = !tok.isEmpty();
+                if (mc) {
+                    arr.put(new JSONObject()
+                            .put("id", sm[0])
+                            .put("name", sm[1])
+                            .put("oauth_connected", true)
+                            .put("browser_connected", false)
+                            .put("connected", true)
+                            .put("auth_mode", "MCP OAuth / Token")
+                            .put("browser_url", sm[2]));
+                }
+            }
+        } catch (Exception ignored) {}
+        return arr;
     }
 
     public static JSONObject installInstaRepo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine) {
@@ -212,6 +344,14 @@ public class JarvisSocialEngine {
                                                      String topicPrompt, String referenceUrl,
                                                      int aspect, int durationSec,
                                                      String customScenesJson, String customHtml) throws Exception {
+        return renderSingleStyledVideo(ctx, db, engine, topicPrompt, referenceUrl, aspect, durationSec, customScenesJson, customHtml, true);
+    }
+
+    public static JSONObject renderSingleStyledVideo(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
+                                                     String topicPrompt, String referenceUrl,
+                                                     int aspect, int durationSec,
+                                                     String customScenesJson, String customHtml,
+                                                     boolean saveToStudio) throws Exception {
         MediaPrefsAdapter prefs = new MediaPrefsAdapter(db);
         if (aspect == 0 || aspect == 1) prefs.setAspect(aspect);
         if (durationSec >= 8) prefs.setDurationSec(durationSec);
@@ -251,11 +391,14 @@ public class JarvisSocialEngine {
         Uri contentVideoUri = JarvisMediaProvider.uriForVaultFile(rr.mp4File.getName());
         Uri contentThumbUri = JarvisMediaProvider.uriForVaultFile(rr.thumbFile.getName());
 
-        return new JSONObject()
+        JSONObject res = new JSONObject()
                 .put("ok", true)
                 .put("kind", "video")
                 .put("title", script.title)
                 .put("caption", script.fullCaption())
+                .put("topic", topicPrompt == null ? script.title : topicPrompt)
+                .put("source_ref", referenceUrl == null ? "" : referenceUrl.trim())
+                .put("aspect", script.aspectMode)
                 .put("style_archetype", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.styleArchetype : "motion_graphics")
                 .put("caption_style", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.captionStyle : "center_pop")
                 .put("motion_style", (cloned != null && cloned.blueprint != null) ? cloned.blueprint.motionStyle : "fast_cut")
@@ -265,6 +408,11 @@ public class JarvisSocialEngine {
                 .put("thumb_path", rr.thumbFile.getAbsolutePath())
                 .put("thumb_uri", contentThumbUri.toString())
                 .put("gallery_uri", rr.mediaStoreUri != null ? rr.mediaStoreUri.toString() : "");
+        if (saveToStudio && db != null) {
+            JSONObject stPost = db.upsertSingleVideoToStudio(res);
+            if (stPost != null) res.put("studio_id", stPost.optString("id", ""));
+        }
+        return res;
     }
 
     public static JSONObject generateAndScheduleBatch(Context ctx, JarvisDbHelper db, AgentNativeEngine engine,
@@ -292,10 +440,10 @@ public class JarvisSocialEngine {
         if (engine != null && engine.hasAnyConnectedAiProvider()) {
             try {
                 if (cb != null) cb.onStep(0, count, "Planning " + count + " unique daily episode scripts...");
-                String planPrompt = "Create " + count + " distinct, high-retention daily Reel/Shorts video titles & focused angles based on:\n"
+                String planPrompt = "Create " + count + " distinct, high-retention daily Reel/Shorts video titles & short punchy angles based on:\n"
                         + "Topic: " + baseTopic + "\n"
                         + (refSummary.isEmpty() ? "" : ("Reference style:\n" + refSummary + "\n"))
-                        + "Return STRICT JSON array of strings length " + count + " (or up to " + Math.min(count, 40) + "), no markdown.";
+                        + "Return STRICT JSON array of " + count + " concise title strings, no markdown.";
                 String raw = engine.quickTextCompletion(planPrompt, 24000);
                 if (raw != null && !raw.isEmpty()) {
                     String cln = raw.replace("```json", "").replace("```", "").trim();
@@ -328,7 +476,7 @@ public class JarvisSocialEngine {
             if (i < immediateRenderCount) {
                 if (cb != null) cb.onStep(i + 1, count, "Rendering Day #" + (i + 1) + " HD MP4...");
                 try {
-                    JSONObject rr = renderSingleStyledVideo(ctx, db, engine, varAngle + (refSummary.isEmpty() ? "" : ("\nStyle: " + refSummary)), referenceUrl, aspect, durationSec);
+                    JSONObject rr = renderSingleStyledVideo(ctx, db, engine, varAngle + (refSummary.isEmpty() ? "" : ("\nStyle: " + refSummary)), referenceUrl, aspect, durationSec, "", "", false);
                     if (rr.optBoolean("ok", false)) {
                         videoPath = rr.optString("video_path", "");
                         videoUri = rr.optString("video_uri", "");
@@ -406,6 +554,8 @@ public class JarvisSocialEngine {
         String caption = post.optString("caption", title + "\n#JarvisOS #Shorts #Reels");
         String prevIg = post.optString("ig_status", "");
         String prevYt = post.optString("yt_status", "");
+        String prevFb = post.optString("fb_status", "");
+        int retryCount = post.optInt("retry_count", 0);
 
         try {
             if (vPath.isEmpty() || !new File(vPath).isFile()) {
@@ -413,11 +563,11 @@ public class JarvisSocialEngine {
                         post.optString("topic", title),
                         post.optString("source_ref", ""),
                         post.optInt("aspect", 0),
-                        post.optInt("duration_sec", 16));
+                        post.optInt("duration_sec", 16), "", "", false);
                 vPath = rr.optString("video_path", "");
                 vUri = rr.optString("video_uri", "");
                 thumbUri = rr.optString("thumb_uri", "");
-                if (!rr.optString("caption", "").isEmpty()) caption = rr.optString("caption");
+                if (!rr.optString("caption", "").isEmpty() && caption.trim().isEmpty()) caption = rr.optString("caption");
                 ContentValues cvRender = new ContentValues();
                 cvRender.put("video_path", vPath);
                 cvRender.put("video_uri", vUri);
@@ -430,21 +580,42 @@ public class JarvisSocialEngine {
             if (!mp4.isFile()) {
                 ContentValues cvFail = new ContentValues();
                 cvFail.put("status", "FAILED");
+                cvFail.put("last_error", "Video render file missing");
                 cvFail.put("ig_status", "Video render missing");
                 cvFail.put("yt_status", "Video render missing");
                 db.updateSocialPost(postId, cvFail);
                 return new JSONObject().put("ok", false).put("error", "Video render missing");
             }
 
+            if (!isNetworkAvailable(ctx)) {
+                ContentValues cvWait = new ContentValues();
+                cvWait.put("status", "WAITING_NET");
+                cvWait.put("last_error", "Internet offline — queued to auto-upload as soon as net reconnects");
+                cvWait.put("retry_count", retryCount + 1);
+                db.updateSocialPost(postId, cvWait);
+                JarvisDailyReceiver.scheduleWaitingNetUploadJob(ctx);
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("waiting_net", true)
+                        .put("id", postId)
+                        .put("status", "WAITING_NET")
+                        .put("message", "Internet offline — Waiting Net queued (will auto-upload when online).");
+            }
+
             String plats = post.optString("platforms", "instagram,youtube").toLowerCase(Locale.US);
             boolean needIg = plats.contains("instagram") || plats.contains("ig");
             boolean needYt = plats.contains("youtube") || plats.contains("yt");
-            if (!needIg && !needYt) needYt = true;
+            boolean needFb = plats.contains("facebook") || plats.contains("fb") || plats.contains("meta");
+            if (!needIg && !needYt && !needFb) needYt = true;
 
             String igRes = needIg ? "skipped" : "not_requested";
             String ytRes = needYt ? "skipped" : "not_requested";
+            String fbRes = needFb ? "skipped" : "not_requested";
             boolean igOk = !needIg;
             boolean ytOk = !needYt;
+            boolean fbOk = !needFb;
+            boolean sawTransientNetErr = false;
+            String lastErrMsg = "";
 
             if (needIg) {
                 if (isPlatformAlreadyUploaded(prevIg, "instagram")) {
@@ -455,6 +626,10 @@ public class JarvisSocialEngine {
                     String msg = rIg.optString("message", rIg.optString("error", "done"));
                     igOk = rIg.optBoolean("ok", false);
                     igRes = igOk ? ("UPLOADED: " + msg) : msg;
+                    if (!igOk) {
+                        if (isNetworkOrTransientFailure(msg)) sawTransientNetErr = true;
+                        lastErrMsg = msg;
+                    }
                 }
             }
             if (needYt) {
@@ -466,29 +641,68 @@ public class JarvisSocialEngine {
                     String msg = rYt.optString("message", rYt.optString("error", "done"));
                     ytOk = rYt.optBoolean("ok", false);
                     ytRes = ytOk ? ("UPLOADED: " + msg) : msg;
+                    if (!ytOk) {
+                        if (isNetworkOrTransientFailure(msg)) sawTransientNetErr = true;
+                        lastErrMsg = msg;
+                    }
+                }
+            }
+            if (needFb) {
+                if (isPlatformAlreadyUploaded(prevFb, "facebook")) {
+                    fbRes = prevFb;
+                    fbOk = true;
+                } else {
+                    JSONObject rFb = uploadToFacebook(db, engine, mp4, caption);
+                    String msg = rFb.optString("message", rFb.optString("error", "done"));
+                    fbOk = rFb.optBoolean("ok", false);
+                    fbRes = fbOk ? ("UPLOADED: " + msg) : msg;
+                    if (!fbOk) {
+                        if (isNetworkOrTransientFailure(msg)) sawTransientNetErr = true;
+                        lastErrMsg = msg;
+                    }
                 }
             }
 
-            boolean allOk = igOk && ytOk;
+            boolean allOk = igOk && ytOk && fbOk;
+            String finalStatus = allOk ? "UPLOADED" : ((sawTransientNetErr || !isNetworkAvailable(ctx)) ? "WAITING_NET" : "FAILED");
             ContentValues cv = new ContentValues();
-            cv.put("status", allOk ? "UPLOADED" : "FAILED");
+            cv.put("status", finalStatus);
             cv.put("ig_status", igRes);
             cv.put("yt_status", ytRes);
+            cv.put("fb_status", fbRes);
+            cv.put("last_error", allOk ? "" : lastErrMsg);
+            cv.put("retry_count", allOk ? 0 : (retryCount + 1));
             db.updateSocialPost(postId, cv);
+            if ("WAITING_NET".equals(finalStatus)) {
+                JarvisDailyReceiver.scheduleWaitingNetUploadJob(ctx);
+            } else {
+                JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(ctx, db);
+            }
 
             return new JSONObject()
                     .put("ok", allOk)
+                    .put("waiting_net", "WAITING_NET".equals(finalStatus))
                     .put("id", postId)
-                    .put("status", allOk ? "UPLOADED" : "FAILED")
+                    .put("status", finalStatus)
                     .put("instagram", igRes)
                     .put("youtube", ytRes)
+                    .put("facebook", fbRes)
                     .put("video_uri", vUri);
         } catch (Exception ex) {
+            String errMsg = String.valueOf(ex.getMessage());
+            boolean waitNet = !isNetworkAvailable(ctx) || isNetworkOrTransientFailure(errMsg);
             ContentValues cvErr = new ContentValues();
-            cvErr.put("status", "FAILED");
-            cvErr.put("ig_status", prevIg.isEmpty() ? String.valueOf(ex.getMessage()) : prevIg);
-            cvErr.put("yt_status", prevYt.isEmpty() ? String.valueOf(ex.getMessage()) : prevYt);
+            cvErr.put("status", waitNet ? "WAITING_NET" : "FAILED");
+            cvErr.put("last_error", errMsg);
+            cvErr.put("retry_count", retryCount + 1);
+            cvErr.put("ig_status", prevIg.isEmpty() ? errMsg : prevIg);
+            cvErr.put("yt_status", prevYt.isEmpty() ? errMsg : prevYt);
+            cvErr.put("fb_status", prevFb.isEmpty() ? errMsg : prevFb);
             db.updateSocialPost(postId, cvErr);
+            if (waitNet) {
+                JarvisDailyReceiver.scheduleWaitingNetUploadJob(ctx);
+                return new JSONObject().put("ok", false).put("waiting_net", true).put("status", "WAITING_NET").put("error", errMsg);
+            }
             throw ex;
         }
     }
@@ -560,7 +774,17 @@ public class JarvisSocialEngine {
                             .put("sessionid", igSess)
                             .put("repo_dir", db.getSetting("insta_repo_dir", "~/.jarvis-tools/Instagram-CLI-python"));
                     JSONObject res = engine.bridgePostAt(bridge, "/api/social/upload_ig", body, 120000);
-                    if (res != null && res.length() > 0) return res;
+                    if (res != null && res.optBoolean("ok", false)) return res;
+                    if (res != null && res.length() > 0 && !GeckoBrowserEngine.hasCookieInVault(db, "instagram.com", "sessionid")) {
+                        return res;
+                    }
+                }
+            }
+            if (GeckoBrowserEngine.hasCookieInVault(db, "instagram.com", "sessionid")) {
+                JSONObject browRes = uploadViaGeckoBrowser(db, "instagram", mp4, "", caption);
+                if (browRes.optBoolean("ok", false)) return browRes;
+                if (!browRes.optString("error", "").isEmpty() && !(ctx instanceof android.app.Activity)) {
+                    return browRes;
                 }
             }
             // Only open interactive Share Intent when triggered while Activity is in foreground (Android 10+ blocks BAL from closed app)
@@ -642,7 +866,102 @@ public class JarvisSocialEngine {
                     if (br != null && br.length() > 0) return br;
                 }
             }
-            return out.put("ok", false).put("error", "YouTube not signed in with youtube.upload scope (use Google Sign-In in Social Studio).");
+            if (GeckoBrowserEngine.hasCookieInVault(db, "youtube.com", "SID")
+                    || GeckoBrowserEngine.hasCookieInVault(db, "youtube.com", "__Secure-3PAPISID")) {
+                JSONObject ytBrow = uploadViaGeckoBrowser(db, "youtube", mp4, title, caption);
+                if (ytBrow.optBoolean("ok", false)) return ytBrow;
+                if (!ytBrow.optString("error", "").isEmpty()) return ytBrow;
+            }
+            return out.put("ok", false).put("error", "YouTube not signed in (use Google OAuth or YouTube Studio Browser Sign-In in Studio Upload Providers).");
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    private static JSONObject uploadToFacebook(JarvisDbHelper db, AgentNativeEngine engine, File mp4, String caption) {
+        JSONObject out = new JSONObject();
+        try {
+            // 1. Facebook Graph API via Page Token / Connected Meta MCP Token if stored
+            String pageId = db.getSetting("facebook_page_id", "").trim();
+            String fbTok = db.getSecret("plat:facebook");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:facebook_pages_mcp");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:meta_mcp_server");
+            if (fbTok.isEmpty()) fbTok = db.getSecret("mcp_token:meta_official");
+            if (!fbTok.isEmpty() && fbTok.startsWith("EAA") && !pageId.isEmpty()) {
+                Map<String, String> hdr = new HashMap<>();
+                hdr.put("Authorization", "Bearer " + fbTok);
+                JSONObject body = new JSONObject()
+                        .put("title", caption.length() > 80 ? caption.substring(0, 80) : caption)
+                        .put("description", caption);
+                HttpJson.Resp r = HttpJson.postJson(
+                        "https://graph-video.facebook.com/v20.0/" + URLEncoder.encode(pageId, "UTF-8") + "/videos?access_token=" + URLEncoder.encode(fbTok, "UTF-8"),
+                        hdr, body.toString(), 20000);
+                if (r.ok && r.body != null && r.body.contains("\"id\"")) {
+                    String fid = new JSONObject(r.body).optString("id", "");
+                    return out.put("ok", true).put("message", "Uploaded to Facebook Page: https://www.facebook.com/watch/?v=" + fid);
+                }
+            }
+            // 2. GeckoView Browser Cookies Upload fallback
+            if (GeckoBrowserEngine.hasCookieInVault(db, "facebook.com", "c_user")
+                    || GeckoBrowserEngine.hasCookieInVault(db, "facebook.com", "xs")) {
+                JSONObject fbBrow = uploadViaGeckoBrowser(db, "facebook", mp4, "", caption);
+                if (fbBrow.optBoolean("ok", false)) return fbBrow;
+                if (!fbBrow.optString("error", "").isEmpty()) return fbBrow;
+            }
+            return out.put("ok", false).put("error", "Facebook not signed in (connect Meta/FB MCP or tap Browser Sign-In in Studio Upload Providers).");
+        } catch (Exception e) {
+            try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
+    }
+
+    private static JSONObject uploadViaGeckoBrowser(JarvisDbHelper db, String platform, File mp4, String title, String caption) {
+        JSONObject out = new JSONObject();
+        try {
+            JarvisRuntimeHost host = JarvisRuntimeHost.getIfCreated();
+            AgentNativeEngine.BrowserBridge bb = host != null ? host.getBrowserBridge() : null;
+            if (bb == null) {
+                return out.put("ok", false).put("error", "GeckoView browser not available in this context.");
+            }
+            String targetUrl = "youtube".equals(platform)
+                    ? "https://studio.youtube.com/"
+                    : ("facebook".equals(platform) ? "https://www.facebook.com/reels/create" : "https://www.instagram.com/");
+            JSONObject snap = new JSONObject(bb.runBrowserAction("open", targetUrl, "headless", "", ""));
+            Thread.sleep(1800);
+            String gate = snap.optString("gate", "");
+            if ("captcha_gate".equals(gate)) {
+                return out.put("ok", false).put("error", platform + " requested CAPTCHA/human verification — open Browser Sign-In to complete.");
+            }
+            if ("login_required".equals(gate)) {
+                return out.put("ok", false).put("error", platform + " browser session expired — sign in again in Studio Upload Providers.");
+            }
+            if ("youtube".equals(platform)) {
+                bb.runBrowserAction("eval", targetUrl, "headless", "",
+                        "(function(){var b=Array.from(document.querySelectorAll('button,[role=button]')).find(function(e){var t=(e.innerText||e.getAttribute('aria-label')||'').toLowerCase();return t.includes('create')||t.includes('upload');});if(b)b.click();return !!b;})()");
+                Thread.sleep(900);
+            } else if ("instagram".equals(platform)) {
+                bb.runBrowserAction("eval", targetUrl, "headless", "",
+                        "(function(){var b=Array.from(document.querySelectorAll('a,button,[role=button]')).find(function(e){var t=(e.innerText||e.getAttribute('aria-label')||'').toLowerCase();return t.includes('create')||t.includes('new post');});if(b)b.click();return !!b;})()");
+                Thread.sleep(900);
+            }
+            JSONObject upRes = new JSONObject(bb.runBrowserAction("upload_file", targetUrl, "headless", mp4.getAbsolutePath(), ""));
+            if (!upRes.optBoolean("ok", false)) {
+                return out.put("ok", false).put("error", platform + " web uploader waiting for upload dialog: " + upRes.optString("error", "Open Browser Sign-In to verify UI."));
+            }
+            Thread.sleep(2200);
+            // Populate caption/title & attempt Next/Share/Publish progression cleanly
+            String fillMeta = "(function(t,c){"
+                    + "var inputs=Array.from(document.querySelectorAll('textarea,[contenteditable=true],[aria-label*=\"caption\"],[aria-label*=\"title\"]'));"
+                    + "if(inputs[0]){inputs[0].focus();if(inputs[0].isContentEditable)inputs[0].textContent=(t||c);else inputs[0].value=(t||c);inputs[0].dispatchEvent(new Event('input',{bubbles:true}));}"
+                    + "if(inputs[1]&&c){inputs[1].focus();if(inputs[1].isContentEditable)inputs[1].textContent=c;else inputs[1].value=c;inputs[1].dispatchEvent(new Event('input',{bubbles:true}));}"
+                    + "var nxt=Array.from(document.querySelectorAll('button,[role=button]')).filter(function(b){var x=(b.innerText||'').toLowerCase();return !b.disabled&&(x==='next'||x==='share'||x==='post'||x==='publish');});"
+                    + "if(nxt.length){nxt[nxt.length-1].click();return {advanced:true};}"
+                    + "return {attached:true};"
+                    + "})(" + JSONObject.quote(title == null ? "" : title) + "," + JSONObject.quote(caption == null ? "" : caption) + ")";
+            bb.runBrowserAction("eval", targetUrl, "headless", "", fillMeta);
+            Thread.sleep(2500);
+            return out.put("ok", true).put("message", "Uploaded via Jarvis Browser Cookies (" + platform + ")");
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }

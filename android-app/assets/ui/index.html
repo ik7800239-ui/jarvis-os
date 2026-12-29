@@ -734,6 +734,10 @@
         <span id="hdrWsIcon" style="display:inline-flex"></span>
         <span>jarvis-os</span>
       </div>
+      <button class="hdr-icon" id="btnStudioHdr" title="Jarvis Studio (Videos & Upload)" onclick="switchView('social')" style="position:relative">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
+        <span id="studioHdrBadge" style="display:none;position:absolute;top:2px;right:2px;min-width:14px;height:14px;border-radius:999px;background:#10B981;color:#052e16;font-size:9px;font-weight:800;align-items:center;justify-content:center;padding:0 3px">0</span>
+      </button>
       <button class="hdr-icon" id="btnShareChatHdr" title="Share & Sign In" onclick="openShareChatSheet()"></button>
       <button class="hdr-icon" id="btnNewChatHdr" title="New Session" onclick="createNewThread()"></button>
     </header>
@@ -963,44 +967,13 @@
   <section id="view-social" class="view">
     <div class="sub-header">
       <button class="hdr-icon" id="btnBackSocial" onclick="switchView('chat')"></button>
-      <h2>Social &amp; 100x Reels Studio</h2>
+      <h2>Jarvis Studio &amp; 100x Reels</h2>
       <button class="btn-ghost" style="min-height:36px;padding:6px 10px;font-size:12px" onclick="refreshSocialView()">Refresh</button>
     </div>
     <div class="scroll-pane">
       <div class="sub-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-          <div>
-            <b>Instagram GitHub Repo Automation</b>
-            <div style="font-size:11.5px;color:var(--muted)">Uses <code>geetxnshgoyal/Instagram-CLI-python</code> + <code>instagrapi</code> (no Dev API needed)</div>
-          </div>
-          <span id="badgeInstaRepo" class="badge-err">Setup</span>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-          <button class="btn-ind" style="flex:1" onclick="installInstaRepoUi()">Install Insta GitHub Repo</button>
-          <button class="btn-ghost" onclick="connectYtGoogleUi()">Sign In YouTube (Browser)</button>
-        </div>
-        <div id="instaRepoMsg" style="font-size:12px;color:var(--cyan);margin-bottom:8px"></div>
-        <div style="border-top:1px solid var(--border);padding-top:10px">
-          <div style="font-size:12px;font-weight:700;margin-bottom:6px">Instagram Login (Username &amp; Password — Auto-Saves Session)</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            <input id="igUserIn" class="field" style="margin-bottom:6px" placeholder="IG Username" />
-            <input id="igPassIn" class="field" style="margin-bottom:6px" type="password" placeholder="IG Password" />
-          </div>
-          <div id="igOtpWrap" style="display:none;margin-bottom:6px">
-            <input id="igOtpIn" class="field" style="margin:0" placeholder="Enter Instagram 2FA / Email OTP code..." />
-          </div>
-          <button class="btn-ind" style="width:100%" onclick="saveIgAuthUi()">Login Instagram (Username &amp; Password)</button>
-          <details style="margin-top:6px">
-            <summary style="font-size:11px;color:var(--muted);cursor:pointer">Optional advanced session fallback</summary>
-            <input id="igSessIn" class="field" style="margin-top:6px;margin-bottom:0" type="password" placeholder="Optional Browser sessionid cookie" />
-          </details>
-          <div id="igAuthStatusMsg" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
-        </div>
-      </div>
-
-      <div class="sub-card">
-        <b>Clone Reference Link / Create 1..100 Daily Videos</b>
-        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Paste ANY YouTube / Instagram Reel / Website URL or attach a clip in Chat — Jarvis inspects keyframes, colors, captions &amp; cut rhythm. Daily scheduler wakes strictly at the chosen time, uploads, releases Termux, and shuts down automatically.</div>
+        <b>Research &amp; Create Video / 1..100 Daily Campaign</b>
+        <div style="font-size:12px;color:var(--muted);margin:4px 0 8px">Every video you generate (in Chat or Batch) saves here with full Title, Description &amp; Edit Timing. Offline or interrupted posts enter <b>Waiting Net</b> and auto-upload the moment internet reconnects.</div>
         <input id="socRefUrl" class="field" placeholder="Optional reference link (https://youtube.com/... or instagram.com/reel/...)" />
         <input id="socTopic" class="field" placeholder="Video prompt / campaign theme (e.g. Daily AI Productivity Hacks)" />
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
@@ -1032,12 +1005,13 @@
             </select>
           </div>
         </div>
-        <div style="display:flex;gap:14px;margin-bottom:10px;font-size:13px">
-          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocIg" checked /> Instagram Reels</label>
-          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocYt" checked /> YouTube Shorts</label>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px;font-size:13px">
+          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocIg" checked onchange="window._socManualPlatTouched=true" /> Instagram</label>
+          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocYt" checked onchange="window._socManualPlatTouched=true" /> YouTube</label>
+          <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="chkSocFb" onchange="window._socManualPlatTouched=true" /> Facebook</label>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn-ghost" style="flex:1;border-color:rgba(56,189,248,0.45);color:#38BDF8" onclick="renderSingleVideoChatUi()">Render 1 in Chat</button>
+          <button class="btn-ghost" style="flex:1;border-color:rgba(56,189,248,0.45);color:#38BDF8" onclick="renderSingleVideoChatUi()">Render 1 in Chat &amp; Studio</button>
           <button class="btn-ind" style="flex:1" onclick="generateSocialBatchUi()">Generate &amp; Schedule 1/Day</button>
         </div>
         <div id="socGenMsg" style="font-size:12px;color:var(--cyan);margin-top:8px"></div>
@@ -1046,19 +1020,62 @@
       <div class="sub-card">
         <div class="s-row" style="padding:4px 0 10px">
           <div>
-            <div class="s-name">Daily Auto-Posting Alarm</div>
+            <div class="s-name">Daily Auto-Posting &amp; Offline Net-Retry</div>
             <div id="socStatsSub" style="font-size:12px;color:var(--muted)">Loading campaign stats...</div>
           </div>
           <label class="switch"><input type="checkbox" id="chkSocAuto" onchange="toggleSocAutoSchedule(this.checked)"><span class="slider"></span></label>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
-          <button class="btn-ind" style="flex:1" onclick="runDueSocialNowUi()">Run Due Posts Now</button>
-          <button class="btn-ghost" onclick="callBridge('clearSocialQueue','UPLOADED');refreshSocialView()">Clear Uploaded</button>
-          <button class="btn-ghost" style="color:#F87171" onclick="callBridge('clearSocialQueue','all');refreshSocialView()">Clear All</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+          <button class="btn-ind" style="flex:1;min-height:36px;padding:6px 10px;font-size:12px" onclick="runDueSocialNowUi()">Run Due / Waiting Net</button>
+          <button class="btn-ghost" style="min-height:36px;padding:6px 10px;font-size:12px;border-color:rgba(56,189,248,0.4);color:#7DD3FC" onclick="spreadSocialDraftsUi()">Auto-Spread 1/Day</button>
+          <button class="btn-ghost" style="min-height:36px;padding:6px 10px;font-size:12px" onclick="callBridge('clearSocialQueue','UPLOADED');refreshSocialView()">Clear Uploaded</button>
+          <button class="btn-ghost" style="min-height:36px;padding:6px 10px;font-size:12px;color:#F87171" onclick="callBridge('clearSocialQueue','all');refreshSocialView()">Clear All</button>
         </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px" id="socFilterBar">
+          <button class="social-count-pill active" onclick="setSocialFilterUi('all',this)">All</button>
+          <button class="social-count-pill" onclick="setSocialFilterUi('scheduled',this)">Scheduled</button>
+          <button class="social-count-pill" onclick="setSocialFilterUi('waiting_net',this)">Waiting Net</button>
+          <button class="social-count-pill" onclick="setSocialFilterUi('draft',this)">Drafts</button>
+          <button class="social-count-pill" onclick="setSocialFilterUi('uploaded',this)">Uploaded</button>
+          <button class="social-count-pill" onclick="setSocialFilterUi('paused',this)">Paused</button>
+        </div>
+        <input id="socSearchIn" class="field" style="margin:8px 0 0;padding:8px 12px;font-size:13px" placeholder="Search studio videos by title or description..." oninput="renderSocialQueueFromCache()" />
       </div>
 
       <div id="socQueueList"></div>
+
+      <!-- BOTTOM UPLOAD PROVIDERS DOCK (BOTH BROWSER/SIMPLE SIGN-IN & OAUTH/AUTH SUPPORTED) -->
+      <div class="sub-card" id="socProvidersCard" style="margin-top:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+          <div>
+            <b>Upload Providers (Sign-In &amp; OAuth Auth)</b>
+            <div style="font-size:11.5px;color:var(--muted)">Use either Simple Browser Sign-In (Cookies) or Official OAuth / ID-Pass. Connected platforms auto-select for uploads.</div>
+          </div>
+          <button class="btn-ghost" style="min-height:32px;padding:4px 9px;font-size:11.5px" onclick="syncAllBrowserCookiesUi()">Sync Cookies</button>
+        </div>
+        <div id="socProvidersDock"></div>
+        <details style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
+          <summary style="font-size:12.5px;font-weight:700;cursor:pointer;color:#A5B4FC">Instagram ID / Password &amp; GitHub Repo Login (Termux Bridge)</summary>
+          <div style="margin-top:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+              <span style="font-size:11.5px;color:var(--muted)">Uses <code>Instagram-CLI-python</code> + <code>instagrapi</code> for closed-app IG uploads</span>
+              <span id="badgeInstaRepo" class="badge-err">Setup</span>
+            </div>
+            <button class="btn-ghost" style="width:100%;margin-bottom:8px" onclick="installInstaRepoUi()">Install Insta GitHub Repo</button>
+            <div id="instaRepoMsg" style="font-size:12px;color:var(--cyan);margin-bottom:6px"></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <input id="igUserIn" class="field" style="margin-bottom:6px" placeholder="IG Username" />
+              <input id="igPassIn" class="field" style="margin-bottom:6px" type="password" placeholder="IG Password" />
+            </div>
+            <div id="igOtpWrap" style="display:none;margin-bottom:6px">
+              <input id="igOtpIn" class="field" style="margin:0" placeholder="Enter Instagram 2FA / Email OTP code..." />
+            </div>
+            <button class="btn-ind" style="width:100%" onclick="saveIgAuthUi()">Login Instagram (Username &amp; Password)</button>
+            <input id="igSessIn" class="field" style="margin-top:6px;margin-bottom:0" type="password" placeholder="Optional Browser sessionid cookie" />
+            <div id="igAuthStatusMsg" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+          </div>
+        </details>
+      </div>
     </div>
   </section>
 </div>
@@ -1528,7 +1545,10 @@ function switchView(name) {
   if (orbBtn) orbBtn.style.display = (name === "chat") ? "flex" : "none";
   callBridge("showEmbeddedBrowser", name === "browser", name === "browser" ? document.getElementById("brUrl").value : "");
   if (name === "files") browseDir("");
-  if (name === "social") refreshSocialView();
+  if (name === "social") {
+    try { callBridge("syncBrowserProviderCookies", ""); } catch (_e) {}
+    refreshSocialView();
+  }
   if (name === "terminal") {
     callBridge("probeTerminalCapsAsync");
     if (!activePtySid) restartPtyUi("");
@@ -2884,7 +2904,7 @@ function openAddToChatSheet() {
     </button>
     <button class="add-card" onclick="document.getElementById('bottomSheet').classList.remove('open');callBridge('launchPhotoPicker')">
       <span class="add-card-ic">${ico("photo", 20, "#CBD5E1")}</span>
-      <div><div class="add-card-title">Photo / Image</div><div class="add-card-sub">Attach images from gallery — model inspects visuals directly.</div></div>
+      <div><div class="add-card-title">Photo / Image</div><div class="add-card-sub">Photos &amp; Collections picker — model inspects visuals directly.</div></div>
     </button>
     <button class="add-card" onclick="document.getElementById('bottomSheet').classList.remove('open');callBridge('launchVideoPicker')">
       <span class="add-card-ic">${ico("video", 20, "#38BDF8")}</span>
@@ -3639,6 +3659,7 @@ function openDetail(id, title) {
           ["luma_video", "Luma Dream Machine (Ray 2)"],
           ["replicate_video", "Replicate Video (Wan2.2/LTX)"],
           ["gemini_veo", "Google Veo (Gemini Key)"],
+          ["google_flow", "Google Flow Web (labs.google)"],
           ["hf_video", "HuggingFace Wan2.1 Video"],
           ["hf_zerogpu", "Free HF ZeroGPU (LTX-Video / CogVideoX)"],
           ["pollinations_video", "Pollinations AI Video"],
@@ -5096,6 +5117,15 @@ function saveAgentTok(aid) {
   openDetail("agents", "Agents");
 }
 
+function clearProviderQuarantineUi(pid) {
+  if (!pid) return;
+  callBridge("clearProviderQuarantine", pid);
+  const raw = callBridge("bootstrap");
+  if (raw) { try { state.providers = JSON.parse(raw).providers; updateComposerHeader(); } catch(e) {} }
+  renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
+  showToast("Reset auto-switch quarantine for " + pid);
+}
+
 function renderProviderCatalogList(query) {
   const el = document.getElementById("provCatalogList");
   if (!el) return;
@@ -5113,7 +5143,8 @@ function renderProviderCatalogList(query) {
       ${providerSvg(p.id, 36)}
       <div style="flex:1;min-width:0">
         <b>${esc(p.name)}</b>
-        <div id="pst-${p.id}" style="font-size:12px;color:var(--muted)">${p.connected ? "Connected (" + (p.keys_count||1) + " key" + ((p.keys_count||1)>1?"s":"") + ")" : "Pre-Listed"} • ${(p.models_count || (p.models||[]).length)} models</div>
+        <div id="pst-${p.id}" style="font-size:12px;color:var(--muted)">${p.connected ? "Connected (" + (p.keys_count||1) + " key" + ((p.keys_count||1)>1?"s":"") + ")" : (p.oauth_connected ? "OAuth (MCP/Social Only)" : "Pre-Listed")} • ${(p.models_count || (p.models||[]).length)} models</div>
+        ${p.quarantined ? `<div style="font-size:11px;color:#FCA5A5;margin-top:2px">Auto-Excluded: ${esc(p.quarantine_reason || "Broken/Unscoped")}</div>` : ""}
       </div>
       <button class="btn-ind" onclick="document.getElementById('pinl-${p.id}').style.display='block'">API Key</button>
     </div>
@@ -5123,6 +5154,7 @@ function renderProviderCatalogList(query) {
       <button class="btn-ghost" onclick="verifyProvKeys('${p.id}')">Keep Working</button>
       <button class="btn-ghost" onclick="loadProvModels('${p.id}')">Sync Live</button>
       <button class="btn-ghost" onclick="showProvModelsModal('${p.id}')">View ${(p.models_count || (p.models||[]).length)} Models</button>
+      ${p.quarantined ? `<button class="btn-ghost" style="color:#FDE047;border-color:rgba(250,204,21,0.35)" onclick="clearProviderQuarantineUi('${esc(p.id)}')">Unblock</button>` : ""}
       ${p.connected ? `<button class="btn-ghost" onclick="reconnectProvUi('${p.id}','${esc(p.auth_type||"")}')">Reconnect</button>` : ""}
       <button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(244,63,94,0.35)" onclick="deleteProviderUi('${esc(p.id)}','${esc(p.name)}')">Delete</button>
       ${String(p.auth_type || "").includes("oauth") ? `<button class="btn-ind" onclick="launchExternalAuth('${p.id}')">Sign In (Default Browser)</button>` : ""}
@@ -5879,7 +5911,7 @@ function syncBridgePillUi() {
 
 function wakeAndSyncBridgeUi() {
   const msg = document.getElementById("bridgeCtrlMsg");
-  if (msg) msg.textContent = "Waking Termux Bridge & syncing latest v7.9.0 server + AGY status...";
+  if (msg) msg.textContent = "Waking Termux Bridge & syncing latest v8.5.0 server + AGY status...";
   const lbl = document.getElementById("lblBridgePill");
   if (lbl) lbl.textContent = "Bridge: Waking...";
   callBridge("wakeAndSyncBridgeAsync");
@@ -6239,17 +6271,147 @@ function esc(s) { return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;"
 
 /* --- SOCIAL & 100x REELS AUTOMATION UI --- */
 let _socBatchCount = 30;
+let _socFilter = "all";
+let _socLastState = null;
+
 function setSocBatchCount(n, btn) {
   _socBatchCount = Math.max(1, Math.min(100, Number(n) || 30));
   const inp = document.getElementById("socCountIn");
   if (inp) inp.value = String(_socBatchCount);
-  document.querySelectorAll(".social-count-pill").forEach(b => b.classList.toggle("active", b === btn));
+  document.querySelectorAll("#view-social .social-count-pill").forEach(b => {
+    if (!b.closest("#socFilterBar")) b.classList.toggle("active", b === btn);
+  });
 }
+
+function setSocialFilterUi(fKey, btn) {
+  _socFilter = fKey || "all";
+  const bar = document.getElementById("socFilterBar");
+  if (bar) bar.querySelectorAll(".social-count-pill").forEach(b => b.classList.toggle("active", b === btn));
+  renderSocialQueueFromCache();
+}
+
+function _formatStudioTimingLabel(it) {
+  const st = String(it.status || "").toUpperCase();
+  const sDate = String(it.scheduled_date || "").trim();
+  const sTime = String(it.schedule_time || "19:00").trim();
+  if (st === "UPLOADED") {
+    return { txt: "✅ Uploaded" + (sDate ? (" (" + sDate + " " + sTime + ")") : ""), color: "#34D399" };
+  }
+  if (st === "WAITING_NET") {
+    return { txt: "📡 Waiting Net — Net aate hi Auto Upload" + (sDate ? (" (" + sDate + " " + sTime + ")") : ""), color: "#FBBF24" };
+  }
+  if (st === "UPLOADING") {
+    return { txt: "⏫ Uploading Now...", color: "#38BDF8" };
+  }
+  if (st === "PAUSED") {
+    return { txt: "⏹ Paused" + (sDate ? (" · Was " + sDate + " " + sTime) : ""), color: "#94A3B8" };
+  }
+  if (st === "FAILED") {
+    return { txt: "⚠ Auth/Error" + (sDate ? (" · " + sDate + " " + sTime) : ""), color: "#F87171" };
+  }
+  if (!sDate || st === "DRAFT") {
+    return { txt: "⏸ Draft — Timing Set Nahi", color: "#A78BFA" };
+  }
+  return { txt: "📅 Scheduled: " + sDate + " at " + sTime, color: "#818CF8" };
+}
+
+function renderSocialQueueFromCache() {
+  const d = _socLastState;
+  const ql = document.getElementById("socQueueList");
+  if (!d || !ql) return;
+  const search = String((document.getElementById("socSearchIn") || {}).value || "").trim().toLowerCase();
+  const arr = (d.queue || []).filter(it => {
+    const st = String(it.status || "").toUpperCase();
+    if (_socFilter === "scheduled" && !(st === "PENDING" || st === "RENDERED")) return false;
+    if (_socFilter === "waiting_net" && st !== "WAITING_NET") return false;
+    if (_socFilter === "draft" && !(st === "DRAFT" || !String(it.scheduled_date || "").trim())) return false;
+    if (_socFilter === "uploaded" && st !== "UPLOADED") return false;
+    if (_socFilter === "paused" && st !== "PAUSED") return false;
+    if (search) {
+      const hay = (String(it.title || "") + " " + String(it.caption || "") + " " + String(it.topic || "")).toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  ql.innerHTML = arr.length ? arr.map((it, idx) => {
+    const st = String(it.status || "").toUpperCase();
+    const badgeCls = st === "UPLOADED" ? "badge-ok" : ((st === "FAILED") ? "badge-err" : "quota-pill");
+    const tInfo = _formatStudioTimingLabel(it);
+    const vSrc = it.video_uri || (it.video_path ? callBridge("getFileContentUri", it.video_path) : "");
+    const errLine = it.last_error ? `<div style="font-size:11px;color:#FBBF24;margin-bottom:6px">${esc(it.last_error)}</div>` : "";
+    return `<div class="sub-card" style="padding:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+        <span style="font-size:11.5px;color:${tInfo.color};font-weight:700">#${idx + 1} · ${esc(tInfo.txt)}</span>
+        <span class="${badgeCls}">${esc(st || "DRAFT")}</span>
+      </div>
+      <div style="font-size:14px;font-weight:700;margin-bottom:4px">${esc(it.title || it.topic)}</div>
+      <div style="font-size:12px;color:#CBD5E1;white-space:pre-line;max-height:76px;overflow-y:auto;margin-bottom:6px;line-height:1.45">${esc(it.caption || it.topic || "")}</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">Targets: ${esc(it.platforms || "instagram,youtube")}${it.ig_status ? (" • IG: " + esc(it.ig_status)) : ""}${it.yt_status ? (" • YT: " + esc(it.yt_status)) : ""}${it.fb_status ? (" • FB: " + esc(it.fb_status)) : ""}</div>
+      ${errLine}
+      ${vSrc ? `<video controls playsinline preload="metadata" style="width:100%;max-height:200px;border-radius:10px;background:#000;margin-bottom:8px" src="${esc(vSrc)}"></video>` : ""}
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn-ind" style="padding:5px 11px;min-height:34px;font-size:12px" onclick="openEditSocialPostSheet('${esc(it.id)}')">Edit / Timing</button>
+        <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;border-color:rgba(168,85,247,0.45);color:#D8B4FE" onclick="askAiEditSocialPost('${esc(it.id)}')">Ask AI</button>
+        <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;color:#34D399" onclick="callBridge('triggerSocialUploadNowAsync','${esc(it.id)}')">Post Now</button>
+        ${it.video_path ? `<button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px" onclick="${_regUiAction(() => callBridge('exportArtifactToDownloads', it.video_path))}">Save</button>` : ""}
+        <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;color:#F87171" onclick="callBridge('deleteSocialPost','${esc(it.id)}');refreshSocialView()">Delete</button>
+      </div>
+    </div>`;
+  }).join("") : `<div class="sub-card" style="color:var(--muted);font-size:13px">No videos in this view yet. Create one in Chat or schedule 1..100 videos above!</div>`;
+}
+
+function renderUploadProvidersDock(d) {
+  const dock = document.getElementById("socProvidersDock");
+  if (!dock) return;
+  const arr = Array.isArray(d.upload_providers) ? d.upload_providers : [];
+  if (!arr.length) {
+    dock.innerHTML = `<div style="font-size:12px;color:var(--muted)">Loading upload providers...</div>`;
+    return;
+  }
+  dock.innerHTML = arr.map(p => {
+    const pid = String(p.id || "");
+    const conn = !!p.connected;
+    const isFlow = pid === "google_flow";
+    const isMcp = !["youtube", "instagram", "facebook", "google_flow"].includes(pid);
+    return `<div style="border:1px solid ${conn ? 'rgba(16,185,129,0.35)' : 'var(--border)'};border-radius:12px;padding:10px;margin-bottom:8px;background:rgba(15,23,42,0.55)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+        <div>
+          <b style="font-size:13px">${esc(p.name)}</b>${p.username ? ` <span style="font-size:11.5px;color:#34D399">@${esc(p.username)}</span>` : ""}
+          <div style="font-size:11px;color:var(--muted)">${esc(p.auth_mode || "")} · Browser: <b>${p.browser_connected ? "Signed In ✅" : "Not Yet"}</b> · Auth: <b>${p.oauth_connected ? "Ready ✅" : "None"}</b></div>
+        </div>
+        <span class="${conn ? 'badge-ok' : 'quota-pill'}">${conn ? 'Connected ✅' : 'Sign In'}</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn-ghost" style="flex:1;min-height:34px;padding:5px 9px;font-size:12px" onclick="callBridge('openProviderBrowserSignIn','${esc(pid)}')">Browser Sign-In</button>
+        ${pid === "youtube" ? `<button class="btn-ind" style="flex:1;min-height:34px;padding:5px 9px;font-size:12px" onclick="connectYtGoogleUi()">Google OAuth (Upload)</button>` : ""}
+        ${isMcp ? `<button class="btn-ind" style="flex:1;min-height:34px;padding:5px 9px;font-size:12px" onclick="openDetail('mcp_servers','MCP Servers')">Manage MCP Auth</button>` : ""}
+        ${pid === "facebook" ? `<button class="btn-ind" style="flex:1;min-height:34px;padding:5px 9px;font-size:12px" onclick="openDetail('mcp_servers','MCP Servers')">Connect Meta MCP</button>` : ""}
+        ${isFlow ? `<button class="btn-ind" style="flex:1;min-height:34px;padding:5px 9px;font-size:12px" onclick="state.settings.video_provider='google_flow';callBridge('saveSetting','video_provider','google_flow');showToast('Google Flow selected as active Video Engine!')">Use for Video</button>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+
+  if (!window._socManualPlatTouched) {
+    const map = {};
+    arr.forEach(p => { map[p.id] = !!p.connected; });
+    const cIg = document.getElementById("chkSocIg");
+    const cYt = document.getElementById("chkSocYt");
+    const cFb = document.getElementById("chkSocFb");
+    if (map.instagram || map.youtube || map.facebook) {
+      if (cIg) cIg.checked = !!map.instagram;
+      if (cYt) cYt.checked = !!map.youtube;
+      if (cFb) cFb.checked = !!map.facebook;
+    }
+  }
+}
+
 function refreshSocialView() {
   try {
     const raw = callBridge("getSocialStateJson");
     if (!raw) return;
     const d = JSON.parse(raw);
+    _socLastState = d;
     const bRepo = document.getElementById("badgeInstaRepo");
     if (bRepo) {
       bRepo.textContent = d.insta_repo_installed ? "Repo Ready" : "Install Needed";
@@ -6269,31 +6431,118 @@ function refreshSocialView() {
     const st = d.stats || {};
     const sub = document.getElementById("socStatsSub");
     if (sub) {
-      sub.textContent = `Total: ${st.total || 0} • Pending: ${(st.pending || 0) + (st.rendered || 0)} • Uploaded: ${st.uploaded || 0}` + (d.next_alarm ? ` • Next: ${d.next_alarm}` : "");
+      sub.textContent = `Total: ${st.total || 0} • Scheduled: ${(st.pending || 0) + (st.rendered || 0)} • Waiting Net: ${st.waiting_net || 0} • Drafts: ${st.draft || 0} • Uploaded: ${st.uploaded || 0}` + (d.next_alarm ? ` • Next: ${d.next_alarm}` : "");
     }
-    const ql = document.getElementById("socQueueList");
-    if (ql) {
-      const arr = d.queue || [];
-      ql.innerHTML = arr.length ? arr.map((it, idx) => {
-        const badgeCls = it.status === "UPLOADED" ? "badge-ok" : (it.status === "FAILED" ? "badge-err" : "quota-pill");
-        const vSrc = it.video_uri || (it.video_path ? callBridge("getFileContentUri", it.video_path) : "");
-        return `<div class="sub-card" style="padding:11px">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
-            <span style="font-size:11.5px;color:#818CF8;font-weight:700">Day #${idx + 1} • ${esc(it.scheduled_date)} ${esc(it.schedule_time)}</span>
-            <span class="${badgeCls}">${esc(it.status)}</span>
-          </div>
-          <div style="font-size:13.5px;font-weight:600;margin-bottom:6px">${esc(it.title || it.topic)}</div>
-          <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">Targets: ${esc(it.platforms || "instagram,youtube")}${it.ig_status ? (" • IG: " + esc(it.ig_status)) : ""}${it.yt_status ? (" • YT: " + esc(it.yt_status)) : ""}</div>
-          ${vSrc ? `<video controls playsinline preload="metadata" style="width:100%;max-height:200px;border-radius:10px;background:#000;margin-bottom:8px" src="${esc(vSrc)}"></video>` : ""}
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn-ind" style="padding:5px 11px;min-height:34px;font-size:12px" onclick="callBridge('triggerSocialUploadNowAsync','${esc(it.id)}')">Post Now</button>
-            ${it.video_path ? `<button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px" onclick="${_regUiAction(() => callBridge('exportArtifactToDownloads', it.video_path))}">Save</button>` : ""}
-            <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;color:#F87171" onclick="callBridge('deleteSocialPost','${esc(it.id)}');refreshSocialView()">Delete</button>
-          </div>
-        </div>`;
-      }).join("") : `<div class="sub-card" style="color:var(--muted);font-size:13px">No daily videos scheduled yet. Paste a link or topic above and tap <b>Generate &amp; Schedule 1/Day</b>!</div>`;
+    const hdrBadge = document.getElementById("studioHdrBadge");
+    const pendCnt = (st.pending || 0) + (st.rendered || 0) + (st.waiting_net || 0);
+    if (hdrBadge) {
+      hdrBadge.style.display = pendCnt > 0 ? "inline-flex" : "none";
+      hdrBadge.textContent = String(pendCnt > 99 ? "99+" : pendCnt);
     }
+    renderSocialQueueFromCache();
+    renderUploadProvidersDock(d);
   } catch (e) {}
+}
+
+function openEditSocialPostSheet(postId) {
+  const it = (_socLastState && _socLastState.queue || []).find(x => x.id === postId);
+  if (!it) return;
+  const plats = String(it.platforms || "instagram,youtube").toLowerCase();
+  const hasIg = plats.includes("instagram") || plats.includes("ig");
+  const hasYt = plats.includes("youtube") || plats.includes("yt");
+  const hasFb = plats.includes("facebook") || plats.includes("fb");
+  const st = String(it.status || "DRAFT").toUpperCase();
+  const stVal = (st === "PENDING" || st === "RENDERED") ? "SCHEDULED" : st;
+  document.getElementById("sheetTitle").textContent = "Edit Studio Video & Timing";
+  document.getElementById("sheetBody").innerHTML = `
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px">ID: <code>${esc(postId)}</code></div>
+    <label style="font-size:12px;color:var(--muted)">Title</label>
+    <input id="edSocTitle" class="field" value="${esc(it.title || "")}" />
+    <label style="font-size:12px;color:var(--muted)">Description &amp; Hashtags</label>
+    <textarea id="edSocCap" class="field" rows="4" style="min-height:84px">${esc(it.caption || "")}</textarea>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div>
+        <label style="font-size:12px;color:var(--muted)">Scheduled Date (YYYY-MM-DD)</label>
+        <input id="edSocDate" type="date" class="field" value="${esc(it.scheduled_date || "")}" />
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--muted)">Upload Time (HH:MM)</label>
+        <input id="edSocTime" type="time" class="field" value="${esc(it.schedule_time || "19:00")}" />
+      </div>
+    </div>
+    <label style="font-size:12px;color:var(--muted)">Status</label>
+    <select id="edSocStatus" class="field">
+      <option value="SCHEDULED" ${stVal==="SCHEDULED"?"selected":""}>Scheduled (Auto-Upload at Date &amp; Time)</option>
+      <option value="WAITING_NET" ${stVal==="WAITING_NET"?"selected":""}>Waiting Net (Auto-Upload when Internet Returns)</option>
+      <option value="DRAFT" ${stVal==="DRAFT"?"selected":""}>Draft (No Timing Set)</option>
+      <option value="PAUSED" ${stVal==="PAUSED"?"selected":""}>Paused</option>
+    </select>
+    <div style="display:flex;gap:12px;margin:4px 0 12px;font-size:13px">
+      <label><input type="checkbox" id="edSocIg" ${hasIg?"checked":""} /> Instagram</label>
+      <label><input type="checkbox" id="edSocYt" ${hasYt?"checked":""} /> YouTube</label>
+      <label><input type="checkbox" id="edSocFb" ${hasFb?"checked":""} /> Facebook</label>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn-ind" style="flex:1" onclick="saveEditSocialPostUi('${esc(postId)}')">Save Changes &amp; Timing</button>
+      <button class="btn-ghost" onclick="regenSocialPostFromModal('${esc(postId)}')">Re-Render Video</button>
+    </div>`;
+  document.getElementById("bottomSheet").classList.add("open");
+}
+
+function saveEditSocialPostUi(postId) {
+  const plats = [];
+  if (document.getElementById("edSocIg").checked) plats.push("instagram");
+  if (document.getElementById("edSocYt").checked) plats.push("youtube");
+  if (document.getElementById("edSocFb").checked) plats.push("facebook");
+  const fields = {
+    title: (document.getElementById("edSocTitle").value || "").trim(),
+    caption: (document.getElementById("edSocCap").value || "").trim(),
+    scheduled_date: (document.getElementById("edSocDate").value || "").trim(),
+    schedule_time: (document.getElementById("edSocTime").value || "19:00").trim(),
+    status: document.getElementById("edSocStatus").value,
+    platforms: plats.length ? plats.join(",") : "youtube"
+  };
+  callBridge("editSocialPost", postId, JSON.stringify(fields));
+  document.getElementById("bottomSheet").classList.remove("open");
+  showToast("Studio video & timing updated!");
+  refreshSocialView();
+}
+
+function regenSocialPostFromModal(postId) {
+  const t = (document.getElementById("edSocTitle").value || "").trim();
+  document.getElementById("bottomSheet").classList.remove("open");
+  JarvisProgressHud.show("Re-Rendering Studio Video", t || "Regenerating fresh video...", 25);
+  callBridge("regenerateSocialVideoAsync", postId, t, "", "");
+}
+
+function askAiEditSocialPost(postId) {
+  const it = (_socLastState && _socLastState.queue || []).find(x => x.id === postId);
+  const title = it ? (it.title || it.topic || postId) : postId;
+  const sDate = it ? (it.scheduled_date || "unscheduled") : "";
+  const sTime = it ? (it.schedule_time || "19:00") : "";
+  switchView("chat");
+  const inp = document.getElementById("promptInput");
+  if (inp) {
+    inp.value = `Studio Video (post_id="${postId}", title="${title}", current schedule="${sDate} ${sTime}"): `;
+    inp.focus();
+  }
+}
+
+function spreadSocialDraftsUi() {
+  const dTime = (document.getElementById("socTimeIn").value || "19:00").trim();
+  const plats = readSelectedSocPlatforms();
+  const raw = callBridge("spreadSocialDraftsDaily", "", dTime, plats);
+  try {
+    const r = JSON.parse(raw || "{}");
+    showToast(`Spread ${r.spread_count || 0} videos 1/day at ${dTime}!`);
+  } catch (e) {}
+  refreshSocialView();
+}
+
+function syncAllBrowserCookiesUi() {
+  callBridge("syncBrowserProviderCookies", "");
+  showToast("Synced Browser Cookies with Studio Upload Providers!");
+  refreshSocialView();
 }
 function installInstaRepoUi() {
   const m = document.getElementById("instaRepoMsg");
@@ -6346,8 +6595,17 @@ function readSelectedSocPlatforms() {
   const out = [];
   if (document.getElementById("chkSocIg") && document.getElementById("chkSocIg").checked) out.push("instagram");
   if (document.getElementById("chkSocYt") && document.getElementById("chkSocYt").checked) out.push("youtube");
+  if (document.getElementById("chkSocFb") && document.getElementById("chkSocFb").checked) out.push("facebook");
   return out.length ? out.join(",") : "instagram,youtube";
 }
+
+setInterval(() => {
+  if (document.hidden) return;
+  const ap = (state.settings && state.settings.active_provider) || "";
+  if (ap === "antigravity" || ap === "agy" || (state.agyStatus && state.agyStatus.connected)) {
+    callBridge("getAgyStatusAsync", false);
+  }
+}, 55000);
 function renderSingleVideoChatUi() {
   const refUrl = (document.getElementById("socRefUrl").value || "").trim();
   const topic = (document.getElementById("socTopic").value || "").trim() || "Viral Futuristic AI Tech Short";

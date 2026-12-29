@@ -22,6 +22,7 @@ import java.util.Locale;
  */
 public class JarvisDailyReceiver extends BroadcastReceiver {
     public static final String ACTION_DAILY_SOCIAL_RUN = "com.israil.jarvisos.ACTION_DAILY_SOCIAL_RUN";
+    public static final int JOB_ID_NET_RETRY = 5142;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -32,6 +33,7 @@ public class JarvisDailyReceiver extends BroadcastReceiver {
                 || "android.intent.action.QUICKBOOT_POWERON".equals(action)
                 || "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED".equals(action)) {
             rescheduleDailyAlarm(context, host.db);
+            scheduleWaitingNetUploadJobIfNeeded(context, host.db);
             return;
         }
         if (ACTION_DAILY_SOCIAL_RUN.equals(action)) {
@@ -138,5 +140,41 @@ public class JarvisDailyReceiver extends BroadcastReceiver {
 
         String nextStr = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(triggerAt));
         db.setSetting("social_next_alarm", nextStr);
+    }
+
+    /**
+     * Registers a zero-battery OS-persisted JobScheduler task requiring NETWORK_TYPE_ANY
+     * so offline WAITING_NET posts auto-upload the moment internet connectivity returns
+     * even when JarvisOS is closed or after device reboot.
+     */
+    public static void scheduleWaitingNetUploadJob(Context ctx) {
+        if (ctx == null) return;
+        try {
+            JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            PersistableBundle ex = new PersistableBundle();
+            ex.putBoolean("waiting_net_retry", true);
+            js.schedule(new JobInfo.Builder(
+                    JOB_ID_NET_RETRY,
+                    new ComponentName(ctx, JarvisDailyJobService.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setMinimumLatency(3000L)
+                    .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                    .setPersisted(true)
+                    .setExtras(ex)
+                    .build());
+        } catch (Exception ignored) {}
+    }
+
+    public static void scheduleWaitingNetUploadJobIfNeeded(Context ctx, JarvisDbHelper db) {
+        if (ctx == null || db == null) return;
+        try {
+            if (db.hasWaitingNetPosts()) {
+                scheduleWaitingNetUploadJob(ctx);
+            } else {
+                JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+                if (js != null) js.cancel(JOB_ID_NET_RETRY);
+            }
+        } catch (Exception ignored) {}
     }
 }

@@ -717,8 +717,25 @@ def _save_cached_bridge_mcps(entries: list[dict[str, Any]]) -> None:
         pass
 
 
+def _detect_bridge_env() -> str:
+    forced = str(os.environ.get("JARVIS_BRIDGE_ENV") or "").strip().lower()
+    if forced:
+        return forced
+    h = str(Path.home())
+    if "ai.antigem" in h:
+        return "antigem"
+    if "com.termux" in h:
+        return "termux"
+    if "com.israil.jarvisos" in h:
+        return "jarvis_builtin"
+    return "linux_bridge"
+
+
 def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_url: str = "") -> list[str]:
-    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json cleanly without clobbering user entries."""
+    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json cleanly without colliding with AntiGem."""
+    if _detect_bridge_env() == "antigem":
+        # Never mutate AntiGem's live MCP config from jarvis_bridge.py so AntiGem stays 100% isolated.
+        return []
     home = Path.home()
     if extra_mcps:
         _save_cached_bridge_mcps(extra_mcps)
@@ -732,7 +749,7 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
             except Exception:
                 pass
     if not resolved:
-        resolved = "http://127.0.0.1:18765"
+        resolved = "http://127.0.0.1:18775"
     mcp_ep = resolved.rstrip("/")
     if not mcp_ep.endswith("/mcp"):
         mcp_ep += "/mcp"
@@ -810,9 +827,12 @@ def sync_agy_mcp_config(extra_mcps: list[dict[str, Any]] | None = None, bridge_u
                             rs["env"] = env_s
                         servers[sid] = rs
             data["mcpServers"] = servers
-            tmp = cfg_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, cfg_path)
+            new_raw = json.dumps(data, indent=2, ensure_ascii=False)
+            old_raw = cfg_path.read_text(encoding="utf-8", errors="ignore") if cfg_path.is_file() else ""
+            if new_raw != old_raw:
+                tmp = cfg_path.with_suffix(".tmp")
+                tmp.write_text(new_raw, encoding="utf-8")
+                os.replace(tmp, cfg_path)
             written.append(str(cfg_path))
         except Exception:
             continue
@@ -1461,7 +1481,7 @@ class AgyBridgeHandler:
         mod = (model or "gemini-4-hydrogen-xhigh").strip()
         if mod in ("auto", "default"):
             mod = "gemini-4-hydrogen-xhigh"
-        cmd = [agy, "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", mod]
+        cmd = [agy, "--no-server", "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", mod]
         has_model_tier = any(mod.lower().endswith(sfx) for sfx in ("-xhigh", "-high", "-medium", "-low", "-max"))
         if not has_model_tier and effort in ("low", "medium", "high", "xhigh", "max"):
             cmd.extend(["--effort", effort])
@@ -2308,8 +2328,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/health":
-            env_name = "termux" if "com.termux" in str(Path.home()) else "linux_bridge"
-            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.4.5", "env": env_name, "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
+            env_name = _detect_bridge_env()
+            self._send(200, {"ok": True, "app": "jarvis-termux-bridge", "bridge_version": "8.5.0", "env": env_name, "owner_home": str(Path.home()), "pid": os.getpid(), "home": str(Path.home()), "cwd": STATE.cwd, "active_power_tags": len(STATE.power_tags)})
             return
         if path == "/api/integrations/google":
             b = collect_local_device_bundle_standalone()
@@ -2866,16 +2886,52 @@ def main() -> None:
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     except Exception:
         pass
-    req_port = 18765
+    bridge_env = _detect_bridge_env()
+    req_port = 0
     for idx, a in enumerate(sys.argv[1:]):
         if a == "--port" and idx + 2 <= len(sys.argv[1:]):
             try:
                 req_port = int(sys.argv[1:][idx + 1])
             except ValueError:
                 pass
+    bdir = Path.home() / ".jarvis-bridge"
+    bdir.mkdir(parents=True, exist_ok=True)
+    lock_fh = None
+    try:
+        lock_fh = open(bdir / "bridge.lock", "w", encoding="utf-8")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.write(str(os.getpid()))
+        lock_fh.flush()
+    except OSError:
+        # Another bridge for this exact user home is already alive; exit cleanly instead of fighting ports.
+        uf = bdir / "url"
+        existing = uf.read_text(encoding="utf-8", errors="ignore").strip() if uf.is_file() else ""
+        if existing:
+            try:
+                urllib.request.urlopen(existing + "/api/health", timeout=1.0).close()
+                print(f"JarvisOS Bridge already active at {existing}")
+                return
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if bridge_env == "antigem":
+        # Strictly isolate AntiGem from JarvisOS/Termux ports 18765..18789
+        candidates = [18795, 18796, 18797, 18798, 18799]
+    elif bridge_env == "termux":
+        # Dedicated Termux bridge ports 18775..18779 first so legacy 18765 never collides
+        base_cands = [18775, 18776, 18777, 18778, 18779, 18765, 18766, 18767, 18768, 18769]
+        candidates = ([req_port] + [c for c in base_cands if c != req_port]) if req_port and req_port != 18765 else base_cands
+    elif bridge_env == "jarvis_builtin":
+        candidates = [18785, 18786, 18787, 18788, 18789]
+    else:
+        base_cands = [18765, 18766, 18767, 18768, 18769, 18775, 18776]
+        candidates = ([req_port] + [c for c in base_cands if c != req_port]) if req_port else base_cands
+
     srv = None
-    chosen = req_port
-    for cand in [req_port, 18765, 18766, 18767, 18768, 18769]:
+    chosen = candidates[0]
+    for cand in candidates:
         try:
             srv = ThreadedServer(("127.0.0.1", cand), Handler)
             chosen = cand
@@ -2883,26 +2939,41 @@ def main() -> None:
         except OSError:
             continue
     if srv is None:
-        raise RuntimeError("No free localhost bridge port in 18765..18769")
+        raise RuntimeError("No free localhost bridge port for JarvisOS bridge")
     url = f"http://127.0.0.1:{chosen}"
     try:
-        bdir = Path.home() / ".jarvis-bridge"
-        bdir.mkdir(parents=True, exist_ok=True)
         (bdir / "url").write_text(url, encoding="utf-8")
         (bdir / "bridge.pid").write_text(str(os.getpid()), encoding="utf-8")
-        dl = Path("/sdcard/Download/.jarvis-bridge-url")
-        if dl.parent.is_dir():
-            dl.write_text(url, encoding="utf-8")
-        sync_agy_mcp_config(bridge_url=f"{url}/mcp")
+        if bridge_env == "antigem":
+            dl_ag = Path("/sdcard/Download/.jarvis-antigem-bridge-url")
+            if dl_ag.parent.is_dir():
+                dl_ag.write_text(url, encoding="utf-8")
+        elif bridge_env == "termux":
+            dl_tmx = Path("/sdcard/Download/.jarvis-termux-bridge-url")
+            dl_pub = Path("/sdcard/Download/.jarvis-bridge-url")
+            if dl_tmx.parent.is_dir():
+                dl_tmx.write_text(url, encoding="utf-8")
+                dl_pub.write_text(url, encoding="utf-8")
+        elif bridge_env != "jarvis_builtin":
+            dl_pub = Path("/sdcard/Download/.jarvis-bridge-url")
+            if dl_pub.parent.is_dir():
+                dl_pub.write_text(url, encoding="utf-8")
+        if bridge_env != "antigem":
+            sync_agy_mcp_config(bridge_url=f"{url}/mcp")
     except Exception:
         pass
-    print(f"JarvisOS Termux Bridge running on {url}")
+    print(f"JarvisOS Bridge ({bridge_env}) running on {url}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

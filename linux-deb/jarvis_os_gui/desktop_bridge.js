@@ -4,6 +4,7 @@
 
   const ASYNC_OR_VOID_METHODS = new Set([
     "switchThreadModel",
+    "clearProviderQuarantine",
     "switchAgent",
     "saveAgentToken",
     "sendPromptAsync",
@@ -89,6 +90,8 @@
     "deleteSocialPost",
     "clearSocialQueue",
     "saveSocialScheduleSettings",
+    "regenerateSocialVideoAsync",
+    "openProviderBrowserSignIn",
     "installAgyNativeAsync",
     "launchHybridSetupAsync",
     "openMiniApp",
@@ -193,6 +196,10 @@
     "getOfflineVoiceStatus",
     "shareChatExport",
     "getSocialStateJson",
+    "editSocialPost",
+    "bulkUpdateSocialPosts",
+    "spreadSocialDraftsDaily",
+    "syncBrowserProviderCookies",
     "getHotGateStatus",
     "hotGateAction",
     "searchSkillsCatalog",

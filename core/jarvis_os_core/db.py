@@ -210,12 +210,24 @@ class JarvisDatabase:
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     ig_status TEXT NOT NULL DEFAULT '',
                     yt_status TEXT NOT NULL DEFAULT '',
+                    fb_status TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sq_date ON social_queue(scheduled_date, status);
                 """
             )
+            for col_name, col_def in (
+                ("fb_status", "TEXT NOT NULL DEFAULT ''"),
+                ("last_error", "TEXT NOT NULL DEFAULT ''"),
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE social_queue ADD COLUMN {col_name} {col_def}")
+                except Exception:
+                    pass
 
     def _seed_defaults(self) -> None:
         with self._connect() as conn:
@@ -1275,8 +1287,8 @@ class JarvisDatabase:
                     """
                     INSERT OR REPLACE INTO social_queue
                     (id, batch_id, scheduled_date, schedule_time, platforms, title, caption, topic, source_ref,
-                     aspect, duration_sec, video_path, video_uri, thumb_uri, status, ig_status, yt_status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     aspect, duration_sec, video_path, video_uri, thumb_uri, status, ig_status, yt_status, fb_status, last_error, retry_count, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -1296,6 +1308,9 @@ class JarvisDatabase:
                         status,
                         str(it.get("ig_status") or ""),
                         str(it.get("yt_status") or ""),
+                        str(it.get("fb_status") or ""),
+                        str(it.get("last_error") or ""),
+                        int(it.get("retry_count") or 0),
                         now + idx * 0.001,
                         now,
                     ),
@@ -1306,17 +1321,70 @@ class JarvisDatabase:
                 inserted.append(row)
         return inserted
 
+    def upsert_single_video_to_studio(self, res: dict[str, Any]) -> dict[str, Any] | None:
+        vp = str((res or {}).get("video_path") or "").strip()
+        if not vp:
+            return None
+        sid = str(res.get("studio_id") or "").strip()
+        with self._connect() as conn:
+            if not sid:
+                r = conn.execute("SELECT id FROM social_queue WHERE video_path = ? LIMIT 1", (vp,)).fetchone()
+                if r:
+                    sid = str(r["id"])
+        if not sid:
+            sid = f"sp_{uuid.uuid4().hex[:12]}"
+        sched_date = str(res.get("scheduled_date") or "").strip()
+        status = "RENDERED" if sched_date else "DRAFT"
+        title = str(res.get("title") or "JarvisOS Short").strip()[:110]
+        item = {
+            "id": sid,
+            "batch_id": str(res.get("batch_id") or "single"),
+            "scheduled_date": sched_date,
+            "schedule_time": str(res.get("schedule_time") or self.get_setting("social_schedule_time", "19:00")),
+            "platforms": str(res.get("platforms") or self.get_setting("social_default_platforms", "instagram,youtube")),
+            "title": title,
+            "caption": str(res.get("caption") or f"{title}\n#JarvisOS #Shorts #Reels"),
+            "topic": str(res.get("topic") or title),
+            "source_ref": str(res.get("source_ref") or ""),
+            "aspect": int(res.get("aspect") or 0),
+            "duration_sec": int(res.get("duration_sec") or 16),
+            "video_path": vp,
+            "video_uri": str(res.get("video_uri") or ""),
+            "thumb_uri": str(res.get("thumb_uri") or ""),
+            "status": status,
+        }
+        inserted = self.enqueue_social_batch([item])
+        return inserted[0] if inserted else item
+
     def list_social_queue(self, filter_status: str = "all", limit: int = 250) -> list[dict[str, Any]]:
         lim = max(1, min(500, int(limit or 250)))
+        fs = (filter_status or "all").strip().lower()
+        order_sql = (
+            "ORDER BY CASE status WHEN 'WAITING_NET' THEN 0 WHEN 'UPLOADING' THEN 1 "
+            "WHEN 'PENDING' THEN 2 WHEN 'RENDERED' THEN 3 WHEN 'DRAFT' THEN 4 "
+            "WHEN 'PAUSED' THEN 5 WHEN 'FAILED' THEN 6 ELSE 7 END, "
+            "CASE WHEN TRIM(COALESCE(scheduled_date,''))='' THEN 1 ELSE 0 END ASC, "
+            "scheduled_date ASC, schedule_time ASC, created_at DESC LIMIT ?"
+        )
         with self._connect() as conn:
-            if filter_status and filter_status.lower() != "all":
+            if fs == "scheduled":
                 rows = conn.execute(
-                    "SELECT * FROM social_queue WHERE status = ? ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?",
-                    (filter_status.upper(), lim),
+                    f"SELECT * FROM social_queue WHERE status IN ('PENDING','RENDERED') AND TRIM(COALESCE(scheduled_date,'')) != '' {order_sql}",
+                    (lim,),
+                ).fetchall()
+            elif fs in ("waiting_net", "waiting"):
+                rows = conn.execute(
+                    f"SELECT * FROM social_queue WHERE status = 'WAITING_NET' {order_sql}",
+                    (lim,),
+                ).fetchall()
+            elif fs and fs != "all":
+                rows = conn.execute(
+                    f"SELECT * FROM social_queue WHERE status = ? {order_sql}",
+                    (fs.upper(), lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM social_queue ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT ?",
+                    f"SELECT * FROM social_queue {order_sql}",
                     (lim,),
                 ).fetchall()
         return [dict(r) for r in rows]
@@ -1331,7 +1399,8 @@ class JarvisDatabase:
             return
         allowed = {
             "status", "video_path", "video_uri", "thumb_uri", "ig_status",
-            "yt_status", "title", "caption", "scheduled_date", "schedule_time",
+            "yt_status", "fb_status", "last_error", "retry_count",
+            "title", "caption", "topic", "platforms", "scheduled_date", "schedule_time",
         }
         upd = {k: v for k, v in fields.items() if k in allowed}
         if not upd:
@@ -1342,13 +1411,94 @@ class JarvisDatabase:
         with self._connect() as conn:
             conn.execute(f"UPDATE social_queue SET {cols} WHERE id = ?", vals)
 
+    def edit_social_post(self, post_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        pid = str(post_id or "").strip()
+        if not pid:
+            return {"ok": False, "error": "Missing post_id"}
+        cur = self.get_social_post(pid)
+        if not cur:
+            return {"ok": False, "error": f"Post not found: {pid}"}
+        upd: dict[str, Any] = {}
+        if "title" in fields:
+            upd["title"] = str(fields["title"] or "").strip()
+        if "caption" in fields or "description" in fields:
+            upd["caption"] = str(fields.get("caption", fields.get("description", "")) or "").strip()
+        if "topic" in fields:
+            upd["topic"] = str(fields["topic"] or "").strip()
+        new_date = str(fields.get("scheduled_date", cur.get("scheduled_date") or "") or "").strip()
+        if "scheduled_date" in fields:
+            upd["scheduled_date"] = new_date
+        if "schedule_time" in fields and str(fields["schedule_time"] or "").strip():
+            upd["schedule_time"] = str(fields["schedule_time"]).strip()
+        if "platforms" in fields and str(fields["platforms"] or "").strip():
+            upd["platforms"] = str(fields["platforms"]).strip()
+        if "status" in fields and str(fields["status"] or "").strip():
+            st = str(fields["status"]).strip().upper()
+            if st == "SCHEDULED":
+                if not new_date:
+                    import datetime as _dt
+                    new_date = _dt.date.today().isoformat()
+                    upd["scheduled_date"] = new_date
+                st = "RENDERED" if str(cur.get("video_path") or "").strip() else "PENDING"
+            upd["status"] = st
+            if st in ("PENDING", "RENDERED", "WAITING_NET"):
+                upd["last_error"] = ""
+        elif "scheduled_date" in fields:
+            if new_date and str(cur.get("status") or "").upper() in ("DRAFT", "PAUSED"):
+                upd["status"] = "RENDERED" if str(cur.get("video_path") or "").strip() else "PENDING"
+                upd["last_error"] = ""
+            elif not new_date:
+                upd["status"] = "DRAFT"
+        if upd:
+            self.update_social_post(pid, upd)
+        return {"ok": True, "post": self.get_social_post(pid)}
+
+    def bulk_spread_social_posts(self, start_date: str = "", daily_time: str = "", platforms: str = "") -> int:
+        import datetime as _dt
+        dtime = (daily_time or "").strip() or self.get_setting("social_schedule_time", "19:00")
+        plats = (platforms or "").strip() or self.get_setting("social_default_platforms", "instagram,youtube")
+        try:
+            cur_dt = _dt.date.fromisoformat(start_date.strip()) if start_date.strip() else _dt.date.today()
+        except Exception:
+            cur_dt = _dt.date.today()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, video_path FROM social_queue WHERE status IN ('DRAFT','PENDING','RENDERED','PAUSED','WAITING_NET') ORDER BY created_at ASC"
+            ).fetchall()
+            if not rows:
+                return 0
+            now = time.time()
+            for idx, r in enumerate(rows):
+                dt_s = (cur_dt + _dt.timedelta(days=idx)).isoformat()
+                st = "RENDERED" if str(r["video_path"] or "").strip() else "PENDING"
+                conn.execute(
+                    "UPDATE social_queue SET scheduled_date = ?, schedule_time = ?, platforms = ?, status = ?, last_error = '', updated_at = ? WHERE id = ?",
+                    (dt_s, dtime, plats, st, now, r["id"]),
+                )
+        return len(rows)
+
+    def bulk_update_social_posts(self, filter_status: str = "scheduled", fields: dict[str, Any] | None = None) -> int:
+        f = fields or {}
+        rows = self.list_social_queue(filter_status or "scheduled", 500)
+        append_tag = str(f.get("append_hashtags") or f.get("append_caption") or "").strip()
+        cnt = 0
+        for r in rows:
+            if str(r.get("status") or "").upper() == "UPLOADED":
+                continue
+            fcopy = dict(f)
+            if append_tag and append_tag not in str(r.get("caption") or ""):
+                fcopy["caption"] = (str(r.get("caption") or "").strip() + "\n" + append_tag).strip()
+            if self.edit_social_post(str(r["id"]), fcopy).get("ok"):
+                cnt += 1
+        return cnt
+
     def claim_social_post(self, post_id: str, allow_retry_failed: bool = False) -> dict[str, Any] | None:
-        """Atomically claim a queued social post (PENDING/RENDERED -> UPLOADING) to prevent duplicate uploads."""
+        """Atomically claim a queued social post to prevent duplicate uploads."""
         if not post_id:
             return None
         now = time.time()
         stale_cutoff = now - 900.0
-        allowed = ("PENDING", "RENDERED", "FAILED") if allow_retry_failed else ("PENDING", "RENDERED")
+        allowed = ("PENDING", "RENDERED", "WAITING_NET", "FAILED", "DRAFT", "PAUSED") if allow_retry_failed else ("PENDING", "RENDERED", "WAITING_NET")
         placeholders = ",".join("?" for _ in allowed)
         with self._connect() as conn:
             conn.execute(
@@ -1385,16 +1535,17 @@ class JarvisDatabase:
             rows = conn.execute(
                 """
                 SELECT * FROM social_queue
-                WHERE status IN ('PENDING', 'RENDERED')
+                WHERE status IN ('PENDING', 'RENDERED', 'WAITING_NET')
+                  AND TRIM(COALESCE(scheduled_date, '')) != ''
                   AND (scheduled_date < ? OR (scheduled_date = ? AND schedule_time <= ?))
-                ORDER BY scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 3
+                ORDER BY CASE status WHEN 'WAITING_NET' THEN 0 ELSE 1 END, scheduled_date ASC, schedule_time ASC, created_at ASC LIMIT 6
                 """,
                 (today_date, today_date, now_hm),
             ).fetchall()
         return [dict(r) for r in rows]
 
     def get_social_stats(self) -> dict[str, Any]:
-        counts = {"PENDING": 0, "RENDERED": 0, "UPLOADING": 0, "UPLOADED": 0, "FAILED": 0}
+        counts = {"PENDING": 0, "RENDERED": 0, "UPLOADING": 0, "UPLOADED": 0, "FAILED": 0, "WAITING_NET": 0, "DRAFT": 0, "PAUSED": 0}
         next_run = ""
         next_title = ""
         with self._connect() as conn:
@@ -1402,7 +1553,7 @@ class JarvisDatabase:
                 st = str(r["status"] or "").upper()
                 counts[st] = int(r["cnt"])
             nxt = conn.execute(
-                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED') ORDER BY scheduled_date ASC, schedule_time ASC LIMIT 1"
+                "SELECT scheduled_date, schedule_time, title FROM social_queue WHERE status IN ('PENDING','RENDERED','WAITING_NET') AND TRIM(COALESCE(scheduled_date,'')) != '' ORDER BY scheduled_date ASC, schedule_time ASC LIMIT 1"
             ).fetchone()
             if nxt:
                 next_run = f"{nxt['scheduled_date']} {nxt['schedule_time']}"
@@ -1413,6 +1564,10 @@ class JarvisDatabase:
             "rendered": counts["RENDERED"],
             "uploading": counts["UPLOADING"],
             "uploaded": counts["UPLOADED"],
+            "waiting_net": counts["WAITING_NET"],
+            "draft": counts["DRAFT"],
+            "paused": counts["PAUSED"],
+            "scheduled": counts["PENDING"] + counts["RENDERED"],
             "failed": counts["FAILED"],
             "next_run": next_run,
             "next_title": next_title,

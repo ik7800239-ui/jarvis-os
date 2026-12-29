@@ -2327,7 +2327,7 @@ class JarvisCoreTests(unittest.TestCase):
                  patch("jarvis_os_core.social_automation.upload_youtube_video", side_effect=fake_yt_fail_first):
                 r1 = execute_social_post_safe(self.db, self.vault, "sp_zero_dup_1", allow_retry_failed=False)
                 self.assertFalse(r1["ok"], r1)
-                self.assertEqual(r1["status"], "FAILED")
+                self.assertIn(r1["status"], ("FAILED", "WAITING_NET"))
                 self.assertEqual(len(ig_calls), 1)
                 self.assertEqual(len(yt_calls), 1)
 
@@ -2569,7 +2569,7 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
         manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
         self.assertIn("READ_MEDIA_IMAGES", manifest)
         self.assertIn("READ_MEDIA_VIDEO", manifest)
-        self.assertRegex(manifest, r'versionName="8\.4\.\d+"')
+        self.assertRegex(manifest, r'versionName="8\.[45]\.\d+"')
         ui_html = (root / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Paste KGAT / Token", ui_html)
         self.assertIn("removeProvKeyUi", ui_html)
@@ -2712,9 +2712,9 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertEqual(seen_auth, ["Bearer KGAT_unverified_1", "Bearer KGAT_verified_2"])
 
         repo = Path(__file__).resolve().parents[2]
-        self.assertIn('android:versionName="8.4.9"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        self.assertIn('android:versionName="8.5.0"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
         build_py = (repo / "android-app" / "build.py").read_text(encoding="utf-8")
-        self.assertIn("JarvisOS-v8.4.9.apk", build_py)
+        self.assertIn("JarvisOS-v8.5.0.apk", build_py)
         self.assertIn("jarvis_browser_action", (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8"))
         self.assertIn("captureScreenshotJson", (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8"))
         self.assertIn("window.__JARVIS_CS_V846__", (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8"))
@@ -2933,9 +2933,179 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         eng_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
         self.assertIn("isProviderBrokenOrUnusable", eng_java)
         self.assertIn("requiresExternalTermuxBridge", eng_java)
-        self.assertIn("30000 : 60000", eng_java)
+        self.assertIn("55000 : 95000", eng_java)
         ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("deleteProviderUi", ui_html)
+
+    def test_v850_studio_edit_waiting_net_picker_agy_and_google_flow(self) -> None:
+        from unittest.mock import patch
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.vault import SecretVault
+        from jarvis_os_core.tools import execute_social_post_safe
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = JarvisDatabase(root / "j.db")
+            vault = SecretVault(root / "v.json")
+            vid = root / "sample.mp4"
+            vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 1024)
+
+            # 1. Single video saves cleanly to Studio as DRAFT, edit_social_post sets schedule + title + description
+            draft = db.upsert_single_video_to_studio({
+                "title": "Single Intro Clip",
+                "caption": "Initial desc",
+                "topic": "Intro",
+                "video_path": str(vid),
+            })
+            self.assertIsNotNone(draft)
+            self.assertEqual(draft["status"], "DRAFT")
+            ed = db.edit_social_post(draft["id"], {
+                "title": "Updated Studio Title",
+                "caption": "Updated full description\n#JarvisOS",
+                "scheduled_date": "2026-01-01",
+                "schedule_time": "19:30",
+            })
+            self.assertTrue(ed["ok"])
+            self.assertEqual(ed["post"]["status"], "RENDERED")
+            self.assertEqual(ed["post"]["title"], "Updated Studio Title")
+            self.assertIn("#JarvisOS", ed["post"]["caption"])
+
+            # 2. Spread unscheduled drafts sequentially 1/day + bulk append hashtags
+            d2 = db.upsert_single_video_to_studio({"title": "Draft 2", "video_path": str(root / "v2.mp4")})
+            (root / "v2.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 1024)
+            spread_cnt = db.bulk_spread_social_posts("2026-02-01", "20:00", "instagram,youtube")
+            self.assertGreaterEqual(spread_cnt, 2)
+            upd_cnt = db.bulk_update_social_posts("scheduled", {"append_hashtags": "#AutoReels"})
+            self.assertGreaterEqual(upd_cnt, 2)
+            self.assertIn("#AutoReels", db.get_social_post(d2["id"])["caption"])
+
+            # 3. Network failure stores WAITING_NET (preserving already uploaded YouTube so never double-posts!)
+            vault.set_oauth_token("google_oauth", {"access_token": "ya29.test", "scope": "youtube.upload"})
+            ig_calls = []
+            yt_calls = []
+
+            def fake_ig(*_a, **_kw):
+                ig_calls.append(1)
+                if len(ig_calls) == 1:
+                    return {"ok": False, "error": "Temporary failure in name resolution (offline)"}
+                return {"ok": True, "message": "https://www.instagram.com/reel/ABC123/"}
+
+            def fake_yt(*_a, **_kw):
+                yt_calls.append(1)
+                return {"ok": True, "message": "https://youtu.be/XYZ789"}
+
+            with patch("jarvis_os_core.social_automation.upload_instagram_reel", side_effect=fake_ig), \
+                 patch("jarvis_os_core.social_automation.upload_youtube_video", side_effect=fake_yt):
+                r1 = execute_social_post_safe(db, vault, draft["id"], allow_retry_failed=False)
+                self.assertTrue(r1["waiting_net"])
+                self.assertEqual(r1["status"], "WAITING_NET")
+                due_posts = db.get_due_social_posts("2026-12-30", "23:59")
+                self.assertEqual(len(due_posts), 2)
+                self.assertTrue(any(p["id"] == draft["id"] and p["status"] == "WAITING_NET" for p in due_posts))
+                # Retry once internet is back -> YouTube was already uploaded so NOT called a 2nd time!
+                r2 = execute_social_post_safe(db, vault, draft["id"], allow_retry_failed=False)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["status"], "UPLOADED")
+                self.assertEqual(len(yt_calls), 1)
+                self.assertEqual(len(ig_calls), 2)
+
+        repo = Path(__file__).resolve().parents[2]
+        main_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("ACTION_PICK_IMAGES", main_java)
+        self.assertIn("editSocialPost", main_java)
+        self.assertIn("openProviderBrowserSignIn", main_java)
+        gecko_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8")
+        self.assertIn("generateGoogleFlowVideo", gecko_java)
+        self.assertIn("upload_file", gecko_java)
+        rec_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisDailyReceiver.java").read_text(encoding="utf-8")
+        self.assertIn("JOB_ID_NET_RETRY", rec_java)
+        self.assertIn("NETWORK_TYPE_ANY", rec_java)
+        host_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisRuntimeHost.java").read_text(encoding="utf-8")
+        self.assertIn("auto_wake_termux", host_java)
+        eng_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+        self.assertIn('BRIDGE_VERSION = "8.5.0"', eng_java)
+        self.assertIn("performQuickWebResearchForVideo", eng_java)
+        bridge_py = (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8")
+        self.assertIn('"bridge_version": "8.5.0"', bridge_py)
+        ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("socProvidersDock", ui_html)
+        self.assertIn("openEditSocialPostSheet", ui_html)
+        self.assertIn("askAiEditSocialPost", ui_html)
+
+    def test_v85_failover_anti_bounce_and_bridge_isolation(self):
+        import importlib.util
+        import tempfile
+        from unittest.mock import patch
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.vault import SecretVault
+        from jarvis_os_core.providers import FailoverRouter, ProviderClient, ProviderError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db = JarvisDatabase(tdir / "jarvis.db")
+            vault = SecretVault(tdir / "vault.json")
+            client = ProviderClient(db, vault)
+            router = FailoverRouter(db, vault, client)
+
+            # 1. google_oauth without generative-language scope (e.g. YouTube/Drive token only) must be excluded from LLM failover
+            vault.set_oauth_token("google_oauth", {"access_token": "ya29.youtube-only", "scope": "https://www.googleapis.com/auth/youtube.upload"})
+            vault.set_provider_keys("gemini", ["AIzaTestGoodKey12345678901234567890"])
+            vault.set_provider_keys("groq", ["gsk_TestBrokenKey12345678901234567890"])
+            g_prov = next(p for p in db.list_providers() if p["id"] == "google_oauth")
+            self.assertTrue(router._is_provider_auto_excluded(g_prov))
+            chain_provs = [pid for pid, _mid, _ctx in router._candidate_chain("auto", "auto")]
+            self.assertNotIn("google_oauth", chain_provs)
+
+            # 2. Sticky chosen provider: a brief transient 429 on user's chosen 'gemini' falls back once WITHOUT erasing 'gemini' from thread!
+            th = db.create_thread("Sticky Test", "proj", "jarvis_os", "gemini", "gemini-flash-lite-latest")
+            tid = th["id"]
+            calls = []
+
+            def fake_chat_transient(pid, mid, *_a, **_kw):
+                calls.append((pid, mid))
+                if pid == "gemini":
+                    raise ProviderError("HTTP 429 transient rate limit", status_code=429, retriable=True)
+                return {"content": "ok via fallback", "tool_calls": [], "tokens_in": 5, "tokens_out": 5}
+
+            with patch.object(client, "chat_once", side_effect=fake_chat_transient):
+                res = router.invoke_with_failover(tid, [{"role": "user", "content": "hi"}], "sys", [], "gemini", "gemini-flash-lite-latest")
+            self.assertEqual(res["content"], "ok via fallback")
+            th_after = db.get_thread(tid)
+            self.assertEqual(th_after["active_provider"], "gemini")
+
+            # 3. Auth-broken provider (401) IS quarantined immediately even when fallback succeeds AND thread moves permanently off broken provider!
+            th2 = db.create_thread("Broken Test", "proj", "jarvis_os", "groq", "llama-3.3-70b-versatile")
+            tid2 = th2["id"]
+
+            def fake_chat_401(pid, mid, *_a, **_kw):
+                if pid == "groq":
+                    raise ProviderError("HTTP 401 invalid_api_key", status_code=401, retriable=False)
+                return {"content": "recovered on gemini", "tool_calls": [], "tokens_in": 5, "tokens_out": 5}
+
+            with patch.object(client, "chat_once", side_effect=fake_chat_401):
+                res2 = router.invoke_with_failover(tid2, [{"role": "user", "content": "hi"}], "sys", [], "groq", "llama-3.3-70b-versatile")
+            self.assertEqual(res2["provider_id"], "gemini")
+            self.assertEqual(db.get_thread(tid2)["active_provider"], "gemini")
+            groq_prov = next(p for p in db.list_providers() if p["id"] == "groq")
+            self.assertTrue(router._is_provider_auto_excluded(groq_prov))
+            router.clear_provider_quarantine("groq")
+            self.assertFalse(router._is_provider_auto_excluded(groq_prov))
+
+            # 4. Bug B check: jarvis_bridge.py never writes AntiGem's MCP config when running inside AntiGem & uses --no-server
+            repo = Path(__file__).resolve().parents[2]
+            bridge_path = repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py"
+            spec = importlib.util.spec_from_file_location("jarvis_bridge_mod", bridge_path)
+            bmod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(bmod)
+            with patch.dict("os.environ", {"JARVIS_BRIDGE_ENV": "antigem"}):
+                self.assertEqual(bmod._detect_bridge_env(), "antigem")
+                self.assertEqual(bmod.sync_agy_mcp_config(bridge_url="http://127.0.0.1:18795/mcp"), [])
+            bsrc = bridge_path.read_text(encoding="utf-8")
+            self.assertIn('"--no-server"', bsrc)
+            eng_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+            self.assertIn("tryRunViaNativeAgy", eng_src)
+            self.assertIn("clearBrokenProviderAndCooldowns", eng_src)
 
 
 if __name__ == "__main__":

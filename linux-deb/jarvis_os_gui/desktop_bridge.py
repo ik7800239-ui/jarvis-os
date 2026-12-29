@@ -143,6 +143,7 @@ class JarvisDesktopBridge:
             "getMessages": self.get_messages,
             "forkThread": self.fork_thread,
             "switchThreadModel": self.switch_thread_model,
+            "clearProviderQuarantine": self.clear_provider_quarantine,
             "switchAgent": self.switch_agent,
             "saveAgentToken": self.save_agent_token,
             "sendPromptAsync": self.send_prompt_async,
@@ -301,6 +302,12 @@ class JarvisDesktopBridge:
             "deleteSocialPost": self.delete_social_post,
             "clearSocialQueue": self.clear_social_queue,
             "saveSocialScheduleSettings": self.save_social_schedule_settings,
+            "editSocialPost": self.edit_social_post,
+            "bulkUpdateSocialPosts": self.bulk_update_social_posts,
+            "spreadSocialDraftsDaily": self.spread_social_drafts_daily,
+            "regenerateSocialVideoAsync": self.regenerate_social_video_async,
+            "openProviderBrowserSignIn": self.open_provider_browser_sign_in,
+            "syncBrowserProviderCookies": self.sync_browser_provider_cookies,
         }
 
     # --- Event Streaming (SSE -> window.on*) ---
@@ -517,7 +524,18 @@ class JarvisDesktopBridge:
 
     def switch_thread_model(self, thread_id: str = "", provider_id: str = "", model_id: str = "") -> None:
         if thread_id and provider_id:
+            self.clear_provider_quarantine(provider_id)
             self.db.switch_thread_model(str(thread_id), str(provider_id), str(model_id or "auto"))
+
+    def clear_provider_quarantine(self, provider_id: str = "") -> None:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return
+        try:
+            from jarvis_os_core.providers import FailoverRouter, ProviderClient
+            FailoverRouter(self.db, self.vault, ProviderClient(self.db, self.vault)).clear_provider_quarantine(pid)
+        except Exception:
+            pass
 
     def switch_agent(self, agent_id: str = "") -> None:
         clean = str(agent_id or "").strip()
@@ -2136,6 +2154,61 @@ class JarvisDesktopBridge:
         yt_tok = go.get("access_token", "")
         yt_scope = str(go.get("scope") or "")
         yt_ok = bool(yt_tok) and (not yt_scope or "youtube.upload" in yt_scope)
+        saved_sites_raw = self.db.get_setting("browser_saved_sites", "[]")
+        try:
+            saved_domains = {str(s.get("domain") or "").lower() for s in json.loads(saved_sites_raw or "[]")}
+        except Exception:
+            saved_domains = set()
+        yt_brow = any("youtube.com" in d for d in saved_domains)
+        ig_brow = any("instagram.com" in d for d in saved_domains) or bool(ig_sec.get("sessionid"))
+        fb_tok = (
+            (self.vault.get_platform_secret("mcp:facebook_pages_mcp") or {}).get("token")
+            or (self.vault.get_platform_secret("mcp:meta_mcp_server") or {}).get("token")
+            or (self.vault.get_platform_secret("mcp:meta_official") or {}).get("token")
+            or (self.vault.get_platform_secret("mcp:composio_rube") or {}).get("token")
+            or ""
+        )
+        fb_brow = any("facebook.com" in d for d in saved_domains)
+        flow_brow = any("labs.google" in d for d in saved_domains)
+        upload_providers = [
+            {
+                "id": "youtube",
+                "name": "YouTube Shorts & Videos",
+                "oauth_connected": yt_ok,
+                "browser_connected": yt_brow,
+                "connected": yt_ok or yt_brow,
+                "auth_mode": "Google OAuth + Browser" if yt_ok else ("Browser Cookies" if yt_brow else "Sign In Needed"),
+                "browser_url": "https://studio.youtube.com/",
+            },
+            {
+                "id": "instagram",
+                "name": "Instagram Reels",
+                "oauth_connected": ig_ok,
+                "browser_connected": ig_brow,
+                "connected": ig_ok or ig_brow,
+                "username": ig_u,
+                "auth_mode": "ID/Pass + Browser" if (ig_ok and ig_brow) else ("ID/Pass + Repo" if ig_ok else ("Browser Cookies" if ig_brow else "Sign In Needed")),
+                "browser_url": "https://www.instagram.com/",
+            },
+            {
+                "id": "facebook",
+                "name": "Facebook Reels & Pages",
+                "oauth_connected": bool(fb_tok),
+                "browser_connected": fb_brow,
+                "connected": bool(fb_tok) or fb_brow,
+                "auth_mode": "Meta Auth + Browser" if fb_tok else ("Browser Cookies" if fb_brow else "Sign In Needed"),
+                "browser_url": "https://www.facebook.com/",
+            },
+            {
+                "id": "google_flow",
+                "name": "Google Flow (Video Engine)",
+                "oauth_connected": bool(self.vault.get_provider_keys("gemini")),
+                "browser_connected": flow_brow,
+                "connected": flow_brow or bool(self.vault.get_provider_keys("gemini")),
+                "auth_mode": "Browser Profile Ready" if flow_brow else "Sign In at labs.google",
+                "browser_url": "https://labs.google/fx/tools/flow",
+            },
+        ]
         return json.dumps({
             "ok": True,
             "insta_repo_installed": self.db.get_setting("insta_repo_installed", "0") == "1",
@@ -2147,8 +2220,9 @@ class JarvisDesktopBridge:
             "schedule_time": self.db.get_setting("social_schedule_time", "19:00"),
             "default_platforms": self.db.get_setting("social_default_platforms", "instagram,youtube"),
             "next_alarm": self.db.get_setting("social_next_alarm", ""),
+            "upload_providers": upload_providers,
             "stats": self.db.get_social_stats(),
-            "queue": self.db.list_social_queue("all", 200),
+            "queue": self.db.list_social_queue("all", 250),
         }, ensure_ascii=False)
 
     def install_insta_repo_async(self) -> None:
@@ -2255,6 +2329,64 @@ class JarvisDesktopBridge:
         if platforms:
             self.db.set_setting("social_default_platforms", str(platforms))
         self.emit_callback("onSocialStateUpdated")
+
+    def edit_social_post(self, post_id: str = "", fields_json: str = "{}") -> str:
+        try:
+            fields = json.loads(fields_json or "{}")
+            res = self.db.edit_social_post(str(post_id or ""), fields if isinstance(fields, dict) else {})
+            self.emit_callback("onSocialStateUpdated")
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+    def bulk_update_social_posts(self, filter_status: str = "scheduled", fields_json: str = "{}") -> str:
+        try:
+            fields = json.loads(fields_json or "{}")
+            cnt = self.db.bulk_update_social_posts(str(filter_status or "scheduled"), fields if isinstance(fields, dict) else {})
+            self.emit_callback("onSocialStateUpdated")
+            return json.dumps({"ok": True, "updated_count": cnt}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+    def spread_social_drafts_daily(self, start_date: str = "", daily_time: str = "19:00", platforms: str = "instagram,youtube") -> str:
+        cnt = self.db.bulk_spread_social_posts(str(start_date or ""), str(daily_time or "19:00"), str(platforms or "instagram,youtube"))
+        if cnt > 0:
+            self.db.set_setting("social_schedule_enabled", "1")
+        self.emit_callback("onSocialStateUpdated")
+        return json.dumps({"ok": True, "spread_count": cnt, "stats": self.db.get_social_stats()}, ensure_ascii=False)
+
+    def regenerate_social_video_async(self, post_id: str = "", prompt_override: str = "", voice_persona: str = "", video_engine: str = "") -> None:
+        def _run() -> None:
+            res = self.agent.tools.execute(
+                "social_campaign",
+                {
+                    "op": "regenerate_video",
+                    "post_id": str(post_id or ""),
+                    "topic": str(prompt_override or ""),
+                    "voice_persona": str(voice_persona or ""),
+                    "video_engine": str(video_engine or ""),
+                },
+                "manual", "manual", [],
+            )
+            self.emit_callback("onSocialBatchReady", res)
+            self.emit_callback("onSocialStateUpdated")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def open_provider_browser_sign_in(self, provider_id: str = "") -> None:
+        p = str(provider_id or "").strip().lower()
+        urls = {
+            "youtube": "https://studio.youtube.com/",
+            "instagram": "https://www.instagram.com/accounts/login/",
+            "facebook": "https://www.facebook.com/",
+            "google_flow": "https://labs.google/fx/tools/flow",
+        }
+        url = urls.get(p, "https://studio.youtube.com/")
+        open_url_in_external_browser(url)
+        self.emit_callback("_desktopToast", f"Opened {p or 'provider'} sign-in in browser.")
+
+    def sync_browser_provider_cookies(self, provider_id: str = "") -> str:
+        self.emit_callback("onSocialStateUpdated")
+        return json.dumps({"ok": True, "provider": str(provider_id or "all")})
 
     def _social_scheduler_loop(self) -> None:
         while not self._social_stop.wait(45):

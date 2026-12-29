@@ -310,6 +310,38 @@
         setTimeout(function () { resolve(snapshotDom()); }, 900);
       });
     }
+    if (op === "set_file_input") {
+      try {
+        const b64 = String(msg.file_base64 || "");
+        if (!b64) return Promise.resolve({ ok: false, error: "Missing file_base64 payload" });
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let bi = 0; bi < binStr.length; bi++) bytes[bi] = binStr.charCodeAt(bi);
+        const fileObj = new File([bytes], String(msg.file_name || "video.mp4"), {
+          type: String(msg.mime_type || "video/mp4"),
+          lastModified: Date.now(),
+        });
+        const dt = new DataTransfer();
+        dt.items.add(fileObj);
+        let inp = ref ? findEl(ref) : null;
+        if (!inp || inp.tagName !== "INPUT" || inp.type !== "file") {
+          collectRoots().some(function (root) {
+            const cands = root.querySelectorAll ? root.querySelectorAll('input[type="file"]') : [];
+            if (cands && cands.length) { inp = cands[0]; return true; }
+            return false;
+          });
+        }
+        if (!inp) return Promise.resolve({ ok: false, error: "No <input type=file> found on page" });
+        inp.files = dt.files;
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+        return new Promise(function (resolve) {
+          setTimeout(function () { resolve({ ok: true, attached: fileObj.name, size: fileObj.size, url: location.href }); }, 400);
+        });
+      } catch (fe) {
+        return Promise.resolve({ ok: false, error: String(fe && fe.message || fe) });
+      }
+    }
     if (op === "wait_for") {
       const timeoutMs = Math.max(500, Math.min(12000, Number(text) || 5000));
       const t0 = Date.now();

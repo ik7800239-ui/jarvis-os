@@ -33,7 +33,14 @@ public class JarvisDailyJobService extends JobService {
                 } finally {
                     if (host != null) {
                         JarvisDailyReceiver.rescheduleDailyAlarm(JarvisDailyJobService.this, host.db);
-                        try { host.engine.releaseBridgeWakeLockIfIdle(); } catch (Throwable ignored) {}
+                        JarvisDailyReceiver.scheduleWaitingNetUploadJobIfNeeded(JarvisDailyJobService.this, host.db);
+                        try {
+                            String activeP = host.db.getSetting("active_provider", "");
+                            if (!"antigravity".equals(activeP) && !"agy".equals(activeP)
+                                    && !"1".equals(host.db.getSetting("auto_wake_termux", "0"))) {
+                                host.engine.releaseBridgeWakeLockIfIdle();
+                            }
+                        } catch (Throwable ignored) {}
                         host.endBackgroundJob("Daily upload finished");
                     }
                     jobFinished(params, false);

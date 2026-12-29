@@ -822,6 +822,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "reference_url": {"type": "string"},
                 "voice_persona": {"type": "string"},
                 "video_engine": {"type": "string"},
+                "research_first": {"type": "boolean"},
                 "scenes": {"type": "array", "items": {"type": "object"}},
                 "custom_html": {"type": "string"},
                 "count": {"type": "integer"},
@@ -836,11 +837,12 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "social_campaign",
-        "description": "Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily 100-video scheduling & uploads.",
+        "description": "Manage Studio videos (list, edit_post, reschedule_post, bulk_update, spread_daily, pause_post, resume_post, regenerate_video, retry_waiting_net, delete_post) and automate Instagram, YouTube & Facebook scheduling.",
         "parameters": {
             "type": "object",
             "properties": {
                 "op": {"type": "string"},
+                "filter": {"type": "string"},
                 "ig_username": {"type": "string"},
                 "ig_password": {"type": "string"},
                 "ig_sessionid": {"type": "string"},
@@ -850,6 +852,15 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "daily_time": {"type": "string"},
                 "platforms": {"type": "string"},
                 "post_id": {"type": "string"},
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+                "caption": {"type": "string"},
+                "scheduled_date": {"type": "string"},
+                "schedule_time": {"type": "string"},
+                "status": {"type": "string"},
+                "append_hashtags": {"type": "string"},
+                "voice_persona": {"type": "string"},
+                "video_engine": {"type": "string"},
             },
             "required": ["op"],
         },
@@ -1643,9 +1654,21 @@ class ToolExecutor:
                 plats = str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube"))
                 aspect = int(args.get("aspect") or 0)
                 dur = max(6, min(30, int(args.get("duration_sec") or 16)))
+                do_research = bool(args["research_first"]) if "research_first" in args else (not custom_html.strip() and not ref_url and len(prompt.split()) >= 3)
+                enriched_prompt = prompt
+                researched = False
+                if do_research:
+                    try:
+                        sr = self._multi_search_web(prompt)[:4]
+                        facts = "\n".join(f"- {it.get('title', '')}: {it.get('snippet', '')}" for it in sr if it.get("title") or it.get("snippet"))
+                        if facts:
+                            enriched_prompt = f"{prompt}\n\n[VERIFIED WEB RESEARCH FACTS]\n{facts[:1000]}"
+                            researched = True
+                    except Exception:
+                        pass
                 out_dir = _hot_home() / "media_vault"
                 vres = render_studio_video(
-                    prompt=prompt,
+                    prompt=enriched_prompt,
                     out_dir=out_dir,
                     vault=self.vault,
                     db=self.db,
@@ -1675,21 +1698,32 @@ class ToolExecutor:
                     return {
                         "ok": True,
                         "scheduled_count": len(saved),
+                        "researched": researched,
                         "video_path": rendered_path,
                         "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
                         "motion_html_path": motion_html_path,
                         "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
                         "stats": self.db.get_social_stats(),
                     }
-                return {
+                res_obj = {
                     "ok": bool(rendered_path),
                     "kind": "video",
-                    "title": prompt[:80],
+                    "title": str(vres.get("title") or prompt[:80]),
+                    "caption": str(vres.get("caption") or f"{prompt[:80]}\n#JarvisOS #Shorts #Reels"),
+                    "topic": prompt,
+                    "source_ref": ref_url,
+                    "aspect": aspect,
+                    "duration_sec": dur,
+                    "researched": researched,
                     "video_path": rendered_path,
                     "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
                     "motion_html_path": motion_html_path,
                     "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
                 }
+                st_post = self.db.upsert_single_video_to_studio(res_obj)
+                if st_post:
+                    res_obj["studio_id"] = st_post.get("id", "")
+                return res_obj
 
             if name == "social_campaign":
                 from .social_automation import (
@@ -1736,6 +1770,85 @@ class ToolExecutor:
                     saved = self.db.enqueue_social_batch(items)
                     self.db.set_setting("social_schedule_enabled", "1")
                     return {"ok": True, "scheduled_count": len(saved), "stats": self.db.get_social_stats()}
+                if op in ("edit_post", "reschedule_post", "pause_post", "resume_post"):
+                    pid = str(args.get("post_id") or "").strip()
+                    flds: dict[str, Any] = {}
+                    if "title" in args:
+                        flds["title"] = args["title"]
+                    if "description" in args:
+                        flds["caption"] = args["description"]
+                    if "caption" in args:
+                        flds["caption"] = args["caption"]
+                    if "scheduled_date" in args:
+                        flds["scheduled_date"] = args["scheduled_date"]
+                    if "schedule_time" in args or "daily_time" in args:
+                        flds["schedule_time"] = args.get("schedule_time", args.get("daily_time"))
+                    if "platforms" in args:
+                        flds["platforms"] = args["platforms"]
+                    if op == "pause_post":
+                        flds["status"] = "PAUSED"
+                    elif op == "resume_post":
+                        flds["status"] = "SCHEDULED"
+                    elif "status" in args:
+                        flds["status"] = args["status"]
+                    return self.db.edit_social_post(pid, flds)
+                if op == "bulk_update":
+                    flds = {}
+                    if "schedule_time" in args or "daily_time" in args:
+                        flds["schedule_time"] = args.get("schedule_time", args.get("daily_time"))
+                    if "platforms" in args:
+                        flds["platforms"] = args["platforms"]
+                    if "append_hashtags" in args:
+                        flds["append_hashtags"] = args["append_hashtags"]
+                    if "status" in args:
+                        flds["status"] = args["status"]
+                    cnt = self.db.bulk_update_social_posts(str(args.get("filter") or "scheduled"), flds)
+                    return {"ok": True, "updated_count": cnt, "stats": self.db.get_social_stats()}
+                if op == "spread_daily":
+                    cnt = self.db.bulk_spread_social_posts(
+                        str(args.get("scheduled_date") or ""),
+                        str(args.get("daily_time") or args.get("schedule_time") or self.db.get_setting("social_schedule_time", "19:00")),
+                        str(args.get("platforms") or self.db.get_setting("social_default_platforms", "instagram,youtube")),
+                    )
+                    if cnt > 0:
+                        self.db.set_setting("social_schedule_enabled", "1")
+                    return {"ok": True, "spread_count": cnt, "stats": self.db.get_social_stats()}
+                if op == "regenerate_video":
+                    from .video_engine import apply_voice_and_video_overrides, render_studio_video
+                    pid = str(args.get("post_id") or "").strip()
+                    cur = self.db.get_social_post(pid)
+                    if not cur:
+                        return {"ok": False, "error": f"Post not found: {pid}"}
+                    topic = str(args.get("topic") or args.get("title") or cur.get("topic") or cur.get("title") or "JarvisOS Video")
+                    prev_vp = str(self.db.get_setting("video_provider", "auto_cascade") or "auto_cascade")
+                    apply_voice_and_video_overrides(self.db, str(args.get("voice_persona") or ""), str(args.get("video_engine") or ""), topic)
+                    vres = render_studio_video(
+                        prompt=topic,
+                        out_dir=_hot_home() / "media_vault",
+                        vault=self.vault,
+                        db=self.db,
+                        aspect=int(cur.get("aspect") or 0),
+                        dur=max(6, min(30, int(cur.get("duration_sec") or 16))),
+                    )
+                    self.db.set_setting("video_provider", prev_vp)
+                    vp = str(vres.get("video_path") or "")
+                    if vp:
+                        edited_files.append(vp)
+                        upd: dict[str, Any] = {
+                            "video_path": vp,
+                            "video_uri": f"/api/media/vault/{Path(vp).name}",
+                            "topic": topic,
+                            "status": "RENDERED" if str(cur.get("scheduled_date") or "").strip() else "DRAFT",
+                        }
+                        if "title" in args:
+                            upd["title"] = str(args["title"])
+                        if "description" in args:
+                            upd["caption"] = str(args["description"])
+                        self.db.update_social_post(pid, upd)
+                    return {"ok": bool(vp), "post": self.db.get_social_post(pid)}
+                if op == "delete_post":
+                    self.db.delete_social_post(str(args.get("post_id") or ""))
+                    return {"ok": True, "deleted": str(args.get("post_id") or "")}
                 if op == "post_now":
                     return execute_social_post_safe(
                         self.db,
@@ -1743,7 +1856,7 @@ class ToolExecutor:
                         str(args.get("post_id") or ""),
                         allow_retry_failed=not bool(args.get("auto_sched", False)),
                     )
-                if op == "run_due_today":
+                if op in ("run_due_today", "retry_waiting_net"):
                     grace_min = int(args.get("grace_minutes") or 2)
                     t_due = time.localtime(time.time() + max(0, min(15, grace_min)) * 60)
                     due = self.db.get_due_social_posts(time.strftime("%Y-%m-%d", t_due), time.strftime("%H:%M", t_due))
@@ -1751,7 +1864,7 @@ class ToolExecutor:
                     if due:
                         self.db.set_setting("last_social_run_date", time.strftime("%Y-%m-%d", t_due))
                     return {"ok": True, "processed": len(results), "results": results, "stats": self.db.get_social_stats()}
-                return {"ok": True, "stats": self.db.get_social_stats(), "queue": self.db.list_social_queue("all", 60)}
+                return {"ok": True, "stats": self.db.get_social_stats(), "queue": self.db.list_social_queue(str(args.get("filter") or "all"), 80)}
 
             if name == "manage_task":
                 return self.tasks.manage(
@@ -2878,9 +2991,17 @@ def execute_social_post_safe(
 
         prev_ig = str(claimed.get("ig_status") or "")
         prev_yt = str(claimed.get("yt_status") or "")
+        prev_fb = str(claimed.get("fb_status") or "")
+        retry_count = int(claimed.get("retry_count") or 0)
         vp = str(claimed.get("video_path") or "").strip()
         title = str(claimed.get("title") or "JarvisOS Short")
         caption = str(claimed.get("caption") or f"{title}\n#JarvisOS #Shorts #Reels")
+
+        def _is_net_err(msg_s: str) -> bool:
+            low_s = str(msg_s or "").lower()
+            if any(x in low_s for x in ("http 401", "http 403", "invalid password", "not logged in", "sign in")):
+                return False
+            return any(k in low_s for k in ("offline", "network", "name or service", "nodename", "temporary failure", "timeout", "timed out", "connection", "unreachable", "eai_again", "urlopen error", "http 502", "http 503", "http 504", "http 429"))
 
         try:
             if not vp or not Path(os.path.expanduser(vp)).is_file():
@@ -2898,7 +3019,7 @@ def execute_social_post_safe(
                     db.update_social_post(pid, {"video_path": vp, "video_uri": f"/api/media/vault/{Path(vp).name}"})
 
             if not vp or not Path(os.path.expanduser(vp)).is_file():
-                db.update_social_post(pid, {"status": "FAILED", "ig_status": "Video render missing", "yt_status": "Video render missing"})
+                db.update_social_post(pid, {"status": "FAILED", "last_error": "Video render missing", "ig_status": "Video render missing", "yt_status": "Video render missing"})
                 return {"ok": False, "id": pid, "status": "FAILED", "error": "Video render missing"}
 
             plats = str(claimed.get("platforms") or "instagram,youtube").lower()
@@ -2913,6 +3034,8 @@ def execute_social_post_safe(
             yt_ok = not need_yt
             ig_msg = "not_requested"
             yt_msg = "not_requested"
+            saw_net_err = False
+            last_err = ""
 
             if need_ig:
                 if _is_platform_already_uploaded(prev_ig, "instagram"):
@@ -2925,6 +3048,10 @@ def execute_social_post_safe(
                     ig_ok = bool(ig_r.get("ok"))
                     raw_m = str(ig_r.get("message") or ig_r.get("error") or "done")
                     ig_msg = f"UPLOADED: {raw_m}" if ig_ok else raw_m
+                    if not ig_ok:
+                        if _is_net_err(raw_m):
+                            saw_net_err = True
+                        last_err = raw_m
 
             if need_yt:
                 if _is_platform_already_uploaded(prev_yt, "youtube"):
@@ -2943,18 +3070,29 @@ def execute_social_post_safe(
                     yt_ok = bool(yt_r.get("ok"))
                     raw_ym = str(yt_r.get("message") or yt_r.get("error") or "done")
                     yt_msg = f"UPLOADED: {raw_ym}" if yt_ok else raw_ym
+                    if not yt_ok:
+                        if _is_net_err(raw_ym):
+                            saw_net_err = True
+                        last_err = raw_ym
 
             all_ok = ig_ok and yt_ok
+            final_st = "UPLOADED" if all_ok else ("WAITING_NET" if saw_net_err else "FAILED")
             db.update_social_post(pid, {
-                "status": "UPLOADED" if all_ok else "FAILED",
+                "status": final_st,
                 "ig_status": ig_msg,
                 "yt_status": yt_msg,
+                "fb_status": prev_fb,
+                "last_error": "" if all_ok else last_err,
+                "retry_count": 0 if all_ok else (retry_count + 1),
             })
-            return {"ok": all_ok, "id": pid, "status": "UPLOADED" if all_ok else "FAILED", "instagram": ig_r, "youtube": yt_r}
+            return {"ok": all_ok, "waiting_net": final_st == "WAITING_NET", "id": pid, "status": final_st, "instagram": ig_r, "youtube": yt_r}
         except Exception as exc:
+            st_exc = "WAITING_NET" if _is_net_err(str(exc)) else "FAILED"
             db.update_social_post(pid, {
-                "status": "FAILED",
+                "status": st_exc,
+                "last_error": str(exc),
+                "retry_count": retry_count + 1,
                 "ig_status": prev_ig or str(exc),
                 "yt_status": prev_yt or str(exc),
             })
-            return {"ok": False, "id": pid, "status": "FAILED", "error": str(exc)}
+            return {"ok": False, "waiting_net": st_exc == "WAITING_NET", "id": pid, "status": st_exc, "error": str(exc)}

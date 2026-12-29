@@ -838,6 +838,37 @@ public class GeckoBrowserEngine {
             if ("clear_cookies".equals(op)) {
                 return clearSiteCookies(url != null && !url.isEmpty() ? url : text).toString();
             }
+            if ("upload_file".equals(op) || "set_file_input".equals(op)) {
+                String fPath = (text != null && !text.trim().isEmpty()) ? text.trim() : (url != null ? url.trim() : "");
+                File f = new File(fPath);
+                if (!f.isFile() || f.length() <= 0) {
+                    return "{\"ok\":false,\"error\":\"File not found for browser upload: " + JSONObject.quote(fPath) + "\"}";
+                }
+                if (f.length() > 24_000_000L) {
+                    return "{\"ok\":false,\"error\":\"File too large (>24MB) for browser upload hook\"}";
+                }
+                byte[] fBytes;
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    fBytes = fis.readAllBytes();
+                }
+                String fnLow = f.getName().toLowerCase(Locale.US);
+                String mime = fnLow.endsWith(".mp4") ? "video/mp4"
+                        : (fnLow.endsWith(".webm") ? "video/webm"
+                        : (fnLow.endsWith(".png") ? "image/png"
+                        : (fnLow.endsWith(".jpg") || fnLow.endsWith(".jpeg") ? "image/jpeg" : "application/octet-stream")));
+                String targetUrlUp = (url != null && url.startsWith("http")) ? url : (useVisible ? lastVisibleUrl : lastHeadlessUrl);
+                JSONObject upCmd = new JSONObject()
+                        .put("cmd", "dom_op")
+                        .put("op", "upload_file")
+                        .put("ref", ref == null ? "" : ref)
+                        .put("file_name", f.getName())
+                        .put("mime_type", mime)
+                        .put("file_base64", Base64.encodeToString(fBytes, Base64.NO_WRAP))
+                        .put("targetUrl", targetUrlUp == null ? "" : targetUrlUp);
+                JSONObject upRes = callExtPort(upCmd, 25000);
+                upRes.put("headless_mode", !useVisible);
+                return upRes.toString();
+            }
 
             String targetUrl = (url != null && url.startsWith("http")) ? url : (useVisible ? lastVisibleUrl : lastHeadlessUrl);
             JSONObject cmd = new JSONObject()
@@ -965,6 +996,153 @@ public class GeckoBrowserEngine {
     public String listSavedSitesJson() {
         String s = db.getSetting("browser_saved_sites", "[]");
         return (s == null || s.isEmpty()) ? "[]" : s;
+    }
+
+    public static boolean hasCookieInVault(JarvisDbHelper db, String hostSubstr, String cookieName) {
+        if (db == null || hostSubstr == null || hostSubstr.isEmpty()) return false;
+        try {
+            String raw = db.getSecret("gecko_cookies_vault");
+            if (raw == null || raw.isEmpty()) return false;
+            JSONObject obj = new JSONObject(raw);
+            JSONArray keys = obj.names();
+            if (keys == null) return false;
+            for (int i = 0; i < keys.length(); i++) {
+                String dom = keys.getString(i).toLowerCase(Locale.US);
+                if (!dom.contains(hostSubstr.toLowerCase(Locale.US))) continue;
+                String hdr = obj.optString(keys.getString(i), "");
+                if (cookieName == null || cookieName.isEmpty()) {
+                    if (!hdr.trim().isEmpty()) return true;
+                } else if (hdr.contains(cookieName + "=")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    /**
+     * Generates a video via Google Flow (labs.google/fx/tools/flow) using the built-in
+     * headless GeckoView session & saved multi-account browser profiles.
+     * Strictly stops without bypass if Google presents an interactive login or CAPTCHA gate.
+     */
+    public JSONObject generateGoogleFlowVideo(String prompt, int aspectMode, File outMp4File) {
+        JSONObject out = new JSONObject();
+        try {
+            if (!ensureInitializedSync(9000)) {
+                return out.put("ok", false).put("error", "GeckoView browser runtime not ready.");
+            }
+            JSONArray profiles = new JSONArray(db.getSetting("browser_profiles_json", "[]"));
+            List<String> tryIds = new ArrayList<>();
+            String activePid = db.getSetting("browser_active_profile", "").trim();
+            tryIds.add(""); // try current live session first
+            for (int i = 0; i < profiles.length(); i++) {
+                JSONObject p = profiles.optJSONObject(i);
+                if (p == null) continue;
+                String pid = p.optString("id", "");
+                String site = p.optString("site", "").toLowerCase(Locale.US);
+                if (!pid.isEmpty() && !pid.equals(activePid) && (site.contains("labs.google") || site.contains("flow") || site.isEmpty())) {
+                    tryIds.add(pid);
+                }
+            }
+
+            String flowUrl = "https://labs.google/fx/tools/flow";
+            for (String tryPid : tryIds) {
+                if (!tryPid.isEmpty()) {
+                    switchBrowserProfile(tryPid, flowUrl);
+                    Thread.sleep(600);
+                }
+                JSONObject snap = new JSONObject(runBrowserAction("open", flowUrl, "headless", "", ""));
+                Thread.sleep(1600);
+                String gate = snap.optString("gate", "");
+                if ("captcha_gate".equals(gate)) {
+                    return out.put("ok", false).put("captcha_blocked", true)
+                            .put("error", "Google Flow requested human CAPTCHA/verification — open Flow in Jarvis Browser to verify manually.");
+                }
+                if ("login_required".equals(gate)) {
+                    continue;
+                }
+
+                // Locate prompt box and generate/create trigger on Flow page
+                String findScript = "(function(){var ts=Array.from(document.querySelectorAll('textarea,[contenteditable=true],[role=textbox]'));"
+                        + "var box=ts.find(function(e){var r=e.getBoundingClientRect();return r.width>80&&r.height>20;});"
+                        + "if(!box)return {ok:false,reason:'no_prompt_box',txt:(document.body&&document.body.innerText||'').slice(0,500)};"
+                        + "box.focus();return {ok:true,tag:box.tagName,cls:String(box.className||'')};})()";
+                JSONObject foundBox = new JSONObject(runBrowserAction("eval", flowUrl, "headless", "", findScript));
+                JSONObject boxRes = foundBox.optJSONObject("result");
+                if (boxRes == null || !boxRes.optBoolean("ok", false)) {
+                    String bTxt = boxRes != null ? boxRes.optString("txt", "").toLowerCase(Locale.US) : "";
+                    if (bTxt.contains("sign in") || bTxt.contains("get started") || bTxt.contains("out of credits") || bTxt.contains("limit reached")) {
+                        continue;
+                    }
+                }
+
+                String safePrompt = prompt == null ? "cinematic futuristic scene" : prompt.replace("\n", " ").trim();
+                String fillAndGoScript = "(function(p,isPortrait){"
+                        + "var box=Array.from(document.querySelectorAll('textarea,[contenteditable=true],[role=textbox]')).find(function(e){var r=e.getBoundingClientRect();return r.width>80&&r.height>20;});"
+                        + "if(!box)return {ok:false,error:'Prompt input missing on Google Flow'};"
+                        + "box.focus();"
+                        + "if(box.isContentEditable){box.textContent=p;}else{var d=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');if(d&&d.set)d.set.call(box,p);else box.value=p;}"
+                        + "box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));"
+                        + "var btns=Array.from(document.querySelectorAll('button,[role=button]')).filter(function(b){"
+                        + "var t=(b.innerText||b.getAttribute('aria-label')||'').toLowerCase();"
+                        + "return !b.disabled&&(t.includes('generate')||t.includes('create')||t.includes('send')||t.includes('arrow_forward')||t.includes('submit'));});"
+                        + "if(!btns.length)return {ok:false,error:'Generate button not active yet on Google Flow'};"
+                        + "btns[btns.length-1].click();"
+                        + "return {ok:true,clicked:String(btns[btns.length-1].innerText||btns[btns.length-1].getAttribute('aria-label')||'generate')};"
+                        + "})(" + JSONObject.quote(safePrompt) + "," + (aspectMode == 0) + ")";
+
+                JSONObject trig = new JSONObject(runBrowserAction("eval", flowUrl, "headless", "", fillAndGoScript));
+                JSONObject trigRes = trig.optJSONObject("result");
+                if (trigRes == null || !trigRes.optBoolean("ok", false)) {
+                    continue;
+                }
+
+                // Poll generated <video> output up to 90s cleanly (never infinite loops)
+                for (int poll = 0; poll < 30; poll++) {
+                    Thread.sleep(3000);
+                    String pollScript = "(function(){"
+                            + "var body=(document.body&&document.body.innerText||'').toLowerCase();"
+                            + "if(document.querySelector('iframe[src*=\"recaptcha\"],.g-recaptcha,#cf-turnstile'))return {gate:'captcha_gate'};"
+                            + "if(body.includes('out of credits')||body.includes('quota exceeded'))return {quota:true};"
+                            + "var vids=Array.from(document.querySelectorAll('video'));"
+                            + "for(var i=0;i<vids.length;i++){var u=vids[i].currentSrc||vids[i].src||'';if(u&&(u.startsWith('http')||u.startsWith('blob:')))return {video_url:u};}"
+                            + "return {pending:true};"
+                            + "})()";
+                    JSONObject pr = new JSONObject(runBrowserAction("eval", flowUrl, "headless", "", pollScript));
+                    JSONObject pv = pr.optJSONObject("result");
+                    if (pv == null) continue;
+                    if ("captcha_gate".equals(pv.optString("gate"))) {
+                        return out.put("ok", false).put("captcha_blocked", true)
+                                .put("error", "Google Flow showed verification prompt during generation.");
+                    }
+                    if (pv.optBoolean("quota", false)) break;
+                    String vidUrl = pv.optString("video_url", "").trim();
+                    if (!vidUrl.isEmpty()) {
+                        // Fetch bytes directly in page context so authenticated session/blob works cleanly
+                        String b64Script = "fetch(" + JSONObject.quote(vidUrl) + ").then(function(r){return r.blob();}).then(function(b){"
+                                + "return new Promise(function(res,rej){var rd=new FileReader();rd.onload=function(){res(String(rd.result||''));};rd.onerror=rej;rd.readAsDataURL(b);});"
+                                + "})";
+                        JSONObject dlRes = new JSONObject(runBrowserAction("eval", flowUrl, "headless", "", b64Script));
+                        String dataUrl = dlRes.optString("result", "");
+                        int comma = dataUrl.indexOf(',');
+                        if (comma > 0) {
+                            byte[] raw = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                            if (raw != null && raw.length > 16384) {
+                                try (FileOutputStream fos = new FileOutputStream(outMp4File)) {
+                                    fos.write(raw);
+                                }
+                                dumpAndPersistCookiesForUrl(flowUrl);
+                                return out.put("ok", true).put("path", outMp4File.getAbsolutePath()).put("bytes", raw.length);
+                            }
+                        }
+                    }
+                }
+            }
+            return out.put("ok", false).put("error", "Google Flow Web unavailable or not signed in (sign in via Studio -> Upload Providers -> Flow / Google).");
+        } catch (Throwable t) {
+            try { return out.put("ok", false).put("error", String.valueOf(t.getMessage())); }
+            catch (Exception ignored) { return out; }
+        }
     }
 
     public JSONObject installExtensionOrUserscript(String nameOrSource, String codeOrUrl) {

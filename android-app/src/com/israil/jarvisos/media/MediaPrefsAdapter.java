@@ -93,6 +93,16 @@ public class MediaPrefsAdapter {
         return db.getSetting("video_provider", "auto_cascade");
     }
 
+    public boolean hasGoogleFlowCookies() {
+        if (com.israil.jarvisos.GeckoBrowserEngine.hasCookieInVault(db, "labs.google", "")) return true;
+        try {
+            String p = db.getSetting("browser_profiles_json", "");
+            return p != null && p.toLowerCase(java.util.Locale.US).contains("labs.google");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public String getActiveAiProvider() {
         return db.getSetting("active_provider", "auto");
     }

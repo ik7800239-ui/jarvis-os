@@ -65,6 +65,10 @@ public class JarvisRuntimeHost {
         engine.setBrowserBridge(bridge);
     }
 
+    public AgentNativeEngine.BrowserBridge getBrowserBridge() {
+        return engine != null ? engine.getBrowserBridge() : null;
+    }
+
     public void acquireWorkLocks() {
         synchronized (lock) {
             try {
@@ -149,7 +153,11 @@ public class JarvisRuntimeHost {
         }
         releaseWorkLocks();
         try {
-            engine.releaseBridgeWakeLockIfIdle();
+            String activeP = db.getSetting("active_provider", "");
+            if (!"antigravity".equals(activeP) && !"agy".equals(activeP)
+                    && !"1".equals(db.getSetting("auto_wake_termux", "0"))) {
+                engine.releaseBridgeWakeLockIfIdle();
+            }
         } catch (Throwable ignored) {}
         if (shouldKeepBackgroundService()) {
             ensureForegroundServiceAlive("JarvisOS Active",

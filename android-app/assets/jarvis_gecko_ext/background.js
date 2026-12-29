@@ -78,6 +78,16 @@
       const dy = Number(dir) || 640;
       return await runInPage(tab.id, `function(){ window.scrollBy(0,${dy}); return {ok:true, url:location.href, title:document.title, scrollY:window.scrollY}; }`);
     }
+    if (op === "upload_file" || op === "set_file_input") {
+      const resp = await browser.tabs.sendMessage(tab.id, {
+        jarvis_dom_op: "set_file_input",
+        ref: String(msg.ref || ""),
+        file_name: String(msg.file_name || "video.mp4"),
+        mime_type: String(msg.mime_type || "video/mp4"),
+        file_base64: String(msg.file_base64 || ""),
+      });
+      return resp || { ok: false, error: "File input hook returned empty response" };
+    }
     if (op === "click" || op === "type" || op === "submit" || op === "wait_for" || op === "snapshot" || op === "get_text" || op === "press_key" || op === "hover" || op === "select_option") {
       const resp = await browser.tabs.sendMessage(tab.id, {
         jarvis_dom_op: op,

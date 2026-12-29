@@ -93,6 +93,11 @@ public final class JarvisHotGate {
         return new File(nativeLocalBinDir(ctx), "agy");
     }
 
+    public static boolean isNativeAgyInstalled(Context ctx) {
+        File f = nativeAgyBinary(ctx);
+        return f.isFile() && f.canExecute();
+    }
+
     public static String resolveInitialUiUrl(Context ctx, JarvisDbHelper db) {
         try {
             if (db != null && "1".equals(db.getSetting("hot_ui_enabled", "0"))) {

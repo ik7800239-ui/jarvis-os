@@ -206,6 +206,7 @@ public class VideoProviderEngine {
         if ("pexels_video".equals(c)) return "pexels_stock";
         if ("pixabay_video".equals(c)) return "pixabay_stock";
         if ("html5_motion".equals(c) || "shotcraft".equals(c)) return "html_motion";
+        if ("google_flow_web".equals(c) || "flow_web".equals(c) || "labs_flow".equals(c)) return "google_flow";
         return c.isEmpty() ? "auto_cascade" : c;
     }
 
@@ -279,6 +280,7 @@ public class VideoProviderEngine {
                 || !prefs.getPexelsKey().isEmpty()
                 || !prefs.getPixabayKey().isEmpty()
                 || !prefs.getCustomVideoUrl().isEmpty()
+                || prefs.hasGoogleFlowCookies()
                 || hasConnectedVideoMcp(prefs);
         boolean forceZeroGpu = isAiAnimPrompt(script);
         if ("auto_cascade".equals(chosen) && !hasExternalVideoKey && firstAiStudioKey(prefs).isEmpty() && !forceZeroGpu) {
@@ -310,6 +312,7 @@ public class VideoProviderEngine {
             if (!prefs.getReplicateKey().isEmpty()) order.add("replicate_video");
             if (!prefs.getNamedVideoKey("302ai").isEmpty()) order.add("302ai_video");
             if (hasAiStudioGemKey) order.add("gemini_veo");
+            if (prefs.hasGoogleFlowCookies()) order.add("google_flow");
             if (hasAiStudioGemKey) order.add("gemini_imagen");
             if (!prefs.getPexelsKey().isEmpty()) order.add("pexels_stock");
             if (!prefs.getPixabayKey().isEmpty()) order.add("pixabay_stock");
@@ -380,6 +383,9 @@ public class VideoProviderEngine {
                 } else if ("gemini_veo".equals(pid) && hasAiStudioGemKey) {
                     if (cb != null) cb.onStage("Generating Google Veo AI Video...");
                     ok = fillGeminiVeoVideo(prefs, script, cacheDir, media);
+                } else if ("google_flow".equals(pid)) {
+                    if (cb != null) cb.onStage("Generating via Google Flow Web (labs.google)...");
+                    ok = fillGoogleFlowVideo(prefs, script, cacheDir, media);
                 } else if ("custom_video_api".equals(pid) && !prefs.getCustomVideoUrl().isEmpty()) {
                     if (cb != null) cb.onStage("Fetching video from Custom AI endpoint...");
                     ok = fillCustomVideoApi(prefs, script, cacheDir, media);
@@ -457,6 +463,7 @@ public class VideoProviderEngine {
         if ("hf_video".equals(pid)) return "HuggingFace AI Video";
         if ("hf_zerogpu".equals(pid) || "hf_zerogpu_video".equals(pid) || "hfspace_video".equals(pid)) return "HuggingFace ZeroGPU Free Video";
         if ("gemini_veo".equals(pid)) return "Google Veo AI Video";
+        if ("google_flow".equals(pid)) return "Google Flow Web (labs.google)";
         if ("custom_video_api".equals(pid)) return "Custom AI Video API";
         return "JarvisOS Media GPU Engine";
     }
@@ -1210,6 +1217,32 @@ public class VideoProviderEngine {
                     }
                 }
                 break;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static boolean fillGoogleFlowVideo(MediaPrefsAdapter prefs, StoryScript script, File cacheDir, PreparedMedia media) {
+        try {
+            com.israil.jarvisos.JarvisRuntimeHost host = com.israil.jarvisos.JarvisRuntimeHost.getIfCreated();
+            com.israil.jarvisos.AgentNativeEngine.BrowserBridge bb = host != null ? host.getBrowserBridge() : null;
+            if (bb == null) return false;
+            String prompt = buildSceneVideoPrompt(script, 0);
+            File out = new File(cacheDir, "gflow_" + System.currentTimeMillis() + ".mp4");
+            JSONObject r = new JSONObject(bb.generateGoogleFlowVideoJson(prompt, script != null ? script.aspectMode : 0, out.getAbsolutePath()));
+            if (r != null && !r.optBoolean("ok", false)) {
+                String err = r.optString("error", "");
+                if (!err.isEmpty()) prefs.addLog("Google Flow: " + err);
+                return false;
+            }
+            if (out.isFile() && out.length() > 16384) {
+                media.tempFiles.add(out);
+                ClipSampler cs = new ClipSampler(out);
+                if (cs.sampleAt(0.1f) != null) {
+                    media.sceneClips[0] = cs;
+                    return true;
+                }
+                cs.close();
             }
         } catch (Exception ignored) {}
         return false;
