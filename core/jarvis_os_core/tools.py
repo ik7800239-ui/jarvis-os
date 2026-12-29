@@ -2490,7 +2490,7 @@ def call_kaggle_mcp(
     base = "https://www.kaggle.com/api/v1"
 
     def _build_hdrs_and_user(tok_raw: str) -> tuple[dict[str, str], str]:
-        hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/1.2.31"}
+        hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/1.2.32"}
         k_user = ""
         if tok_raw.startswith("{"):
             try:

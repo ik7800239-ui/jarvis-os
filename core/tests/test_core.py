@@ -2569,7 +2569,7 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
         manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
         self.assertIn("READ_MEDIA_IMAGES", manifest)
         self.assertIn("READ_MEDIA_VIDEO", manifest)
-        self.assertRegex(manifest, r'versionName="8\.4\.[567]"')
+        self.assertRegex(manifest, r'versionName="8\.4\.\d+"')
         ui_html = (root / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Paste KGAT / Token", ui_html)
         self.assertIn("removeProvKeyUi", ui_html)
@@ -2712,7 +2712,9 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertEqual(seen_auth, ["Bearer KGAT_unverified_1", "Bearer KGAT_verified_2"])
 
         repo = Path(__file__).resolve().parents[2]
-        self.assertIn('android:versionName="8.4.7"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        self.assertIn('android:versionName="8.4.8"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        build_py = (repo / "android-app" / "build.py").read_text(encoding="utf-8")
+        self.assertIn("JarvisOS-v8.4.8.apk", build_py)
         self.assertIn("jarvis_browser_action", (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8"))
         self.assertIn("captureScreenshotJson", (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8"))
         self.assertIn("window.__JARVIS_CS_V846__", (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8"))
@@ -2807,6 +2809,83 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertTrue(chk["accounts"][0]["auth_valid"])
         self.assertTrue(chk["accounts"][1]["phone_verification_blocked"])
         self.assertFalse(chk["accounts"][2]["auth_valid"])
+
+    def test_v848_key_self_healing_and_oauth_persistent_switch(self) -> None:
+        import urllib.error
+        import io
+        from unittest.mock import patch
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.providers import ProviderClient, FailoverRouter
+        from jarvis_os_core.vault import SecretVault
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = JarvisDatabase(root / "j.db")
+            vault = SecretVault(root / "v.json")
+            vault.set_provider_keys("gemini", ["k_dead_403", "k_quota_429", "k_good_200"])
+            client = ProviderClient(db, vault)
+
+            class _Resp:
+                def __init__(self, body: str, code: int = 200) -> None:
+                    self._b = body.encode("utf-8")
+                    self.status = code
+                def read(self) -> bytes:
+                    return self._b
+                def __enter__(self) -> "_Resp":
+                    return self
+                def __exit__(self, *a: Any) -> None:
+                    pass
+
+            ok_json = '{"candidates":[{"content":{"parts":[{"text":"Fast OK"}]}}]}'
+
+            def _fake_urlopen(req, timeout=120):  # type: ignore[no-untyped-def]
+                u = req.full_url
+                if "key=k_dead_403" in u:
+                    raise urllib.error.HTTPError(u, 403, "Forbidden", {}, io.BytesIO(b'{"error":{"message":"API_KEY_INVALID"}}'))
+                if "key=k_quota_429" in u:
+                    raise urllib.error.HTTPError(u, 429, "Too Many Requests", {}, io.BytesIO(b'{"error":{"message":"Quota exceeded"}}'))
+                return _Resp(ok_json)
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                res = client.chat_once("gemini", "gemini-flash-lite-latest", [{"role": "user", "content": "hi"}], "Be concise", [])
+            self.assertEqual(res["content"], "Fast OK")
+            # Dead 403 key removed, working key #3 promoted to #1, soft 429 demoted behind it
+            self.assertEqual(vault.get_provider_keys("gemini"), ["k_good_200", "k_quota_429"])
+
+            # Persistent thread switch when google_oauth is connected in vault yet returns 401
+            vault.set_oauth_token("google_oauth", {"access_token": "ya29.unscoped_or_stale"})
+            tid = db.create_thread("OAuth Test", "google_oauth", "gemini-flash-latest")["id"]
+
+            def _fake_oauth_401(req, timeout=120):  # type: ignore[no-untyped-def]
+                auth_h = req.headers.get("Authorization", "")
+                if auth_h.startswith("Bearer ya29."):
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":{"code":401,"message":"Request had invalid authentication credentials. Expected OAuth"}}'))
+                return _Resp(ok_json)
+
+            router = FailoverRouter(db, vault, client)
+            with patch("urllib.request.urlopen", side_effect=_fake_oauth_401):
+                out = router.invoke_with_failover(
+                    thread_id=tid,
+                    canonical_messages=[{"role": "user", "content": "hello"}],
+                    system_prompt="Help",
+                    tool_schemas=[],
+                    preferred_provider="google_oauth",
+                    preferred_model="gemini-flash-latest",
+                )
+            self.assertEqual(out["provider_id"], "gemini")
+            updated_thread = db.get_thread(tid)
+            self.assertEqual(updated_thread["active_provider"], "gemini")
+            self.assertNotEqual(updated_thread["active_model"], "")
+
+        repo = Path(__file__).resolve().parents[2]
+        java_eng = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+        self.assertIn("healProviderKeysOnSuccess", java_eng)
+        self.assertIn("recordKeyCooldown", java_eng)
+        self.assertIn("isProviderOauthOnlyBlocked", java_eng)
+        self.assertIn("sawAuthFailOnPref", java_eng)
+        ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("[Legacy pre-v8.4.7 tool output cleaned]", ui_html)
+        self.assertIn("isKeyOrFailover", ui_html)
 
 
 if __name__ == "__main__":

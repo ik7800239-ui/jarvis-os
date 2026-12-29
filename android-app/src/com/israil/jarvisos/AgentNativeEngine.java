@@ -336,16 +336,106 @@ public class AgentNativeEngine {
         return cands.isEmpty() ? "" : cands.get(0);
     }
 
+    private Map<String, Long> loadPersistedCooldowns() {
+        Map<String, Long> map = new HashMap<>(cooldowns);
+        try {
+            String raw = db.getSetting("key_cooldowns_json", "{}");
+            if (raw != null && raw.trim().startsWith("{")) {
+                JSONObject j = new JSONObject(raw);
+                long now = System.currentTimeMillis();
+                Iterator<String> it = j.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    long v = j.optLong(k, 0L);
+                    if (v > now && (!map.containsKey(k) || map.get(k) < v)) map.put(k, v);
+                }
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    private void recordKeyCooldown(String pid, String key, long ttlMs) {
+        if (pid == null || key == null || key.trim().isEmpty()) return;
+        long exp = System.currentTimeMillis() + ttlMs;
+        String ck = pid + ":" + key.trim();
+        cooldowns.put(ck, exp);
+        try {
+            JSONObject j = new JSONObject();
+            long now = System.currentTimeMillis();
+            for (Map.Entry<String, Long> e : loadPersistedCooldowns().entrySet()) {
+                if (e.getValue() > now) j.put(e.getKey(), e.getValue());
+            }
+            j.put(ck, exp);
+            db.setSetting("key_cooldowns_json", j.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private String summarizeKeyErrorShort(String msg) {
+        String low = (msg == null ? "" : msg).toLowerCase(Locale.US);
+        if (low.contains("429") || low.contains("quota") || low.contains("rate")) return "HTTP 429 Quota/Rate";
+        if (low.contains("api_key_invalid") || low.contains("api key not valid") || low.contains("invalid api key")) return "Invalid Key (400)";
+        if (low.contains("403")) return "HTTP 403 Forbidden";
+        if (low.contains("401")) return "HTTP 401 Unauth";
+        if (low.contains("402") || low.contains("credit")) return "HTTP 402 Credits";
+        if (low.contains("timeout") || low.contains("timed out")) return "Timeout";
+        if (low.contains("connect") || low.contains("unknownhost")) return "Network Error";
+        return "Failed";
+    }
+
+    private int healProviderKeysOnSuccess(String pid, String workingKey, List<String> softFailedKeys, List<String> deadInvalidKeys) {
+        int removed = 0;
+        try {
+            if (workingKey == null || workingKey.trim().isEmpty()) return 0;
+            List<String> cur = db.getProviderKeys(pid);
+            if (cur.size() <= 1) return 0;
+            Set<String> deadSet = new HashSet<>(deadInvalidKeys);
+            Set<String> softSet = new HashSet<>(softFailedKeys);
+            List<String> front = new ArrayList<>();
+            List<String> middle = new ArrayList<>();
+            List<String> back = new ArrayList<>();
+            front.add(workingKey);
+            for (String k : cur) {
+                if (workingKey.equals(k)) continue;
+                if (deadSet.contains(k)) { removed++; continue; }
+                if (softSet.contains(k)) back.add(k);
+                else middle.add(k);
+            }
+            List<String> healed = new ArrayList<>();
+            healed.addAll(front);
+            healed.addAll(middle);
+            healed.addAll(back);
+            if (!healed.equals(cur)) {
+                db.setProviderKeys(pid, healed);
+            }
+        } catch (Exception ignored) {}
+        return removed;
+    }
+
+    private boolean isProviderOauthOnlyBlocked(JSONObject prov, Map<String, Long> cdMap, long now) {
+        if (prov == null) return false;
+        String pid = prov.optString("id", "");
+        if (!"oauth".equals(prov.optString("auth_type")) || !db.getProviderKeys(pid).isEmpty()) return false;
+        String oauth = db.getSecret("oauth_token:" + pid);
+        if (oauth.isEmpty()) return false;
+        Long cd = cdMap.get(pid + ":OAUTH:" + Integer.toHexString(oauth.hashCode()));
+        return cd != null && cd > now;
+    }
+
     private List<String> getOrderedAuthCandidates(String pid) {
         List<String> out = new ArrayList<>();
-        String oauth = db.getSecret("oauth_token:" + pid);
-        if (!oauth.isEmpty()) out.add("OAUTH:" + oauth);
-        long now = System.currentTimeMillis();
-        List<String> allKeys = db.getProviderKeys(pid);
         List<String> cooled = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        Map<String, Long> cdMap = loadPersistedCooldowns();
+        String oauth = db.getSecret("oauth_token:" + pid);
+        if (!oauth.isEmpty()) {
+            Long oauthCd = cdMap.get(pid + ":OAUTH:" + Integer.toHexString(oauth.hashCode()));
+            if (oauthCd == null || oauthCd <= now) out.add("OAUTH:" + oauth);
+            else cooled.add("OAUTH:" + oauth);
+        }
+        List<String> allKeys = db.getProviderKeys(pid);
         for (String k : allKeys) {
             if (k == null || k.trim().isEmpty()) continue;
-            Long cd = cooldowns.get(pid + ":" + k);
+            Long cd = cdMap.get(pid + ":" + k);
             if (cd == null || cd <= now) out.add("KEY:" + k);
             else cooled.add("KEY:" + k);
         }
@@ -1381,8 +1471,14 @@ public class AgentNativeEngine {
             throw new IllegalStateException("Selected provider '" + prefProv + "' is not connected yet (no API key or OAuth). Add its key in Settings -> API Providers or turn ON Auto Switch / Auto Mode.");
         }
 
+        long cdNow = System.currentTimeMillis();
+        Map<String, Long> provCdMap = loadPersistedCooldowns();
+        boolean prefOauthBlocked = !isAuto && prefConnected && isProviderOauthOnlyBlocked(prefObj, provCdMap, cdNow);
+        boolean sawAuthFailOnPref = prefOauthBlocked;
+
         List<String[]> chain = new ArrayList<>();
-        if (!isAuto && prefConnected) {
+        List<String[]> deferredChain = new ArrayList<>();
+        if (!isAuto && prefConnected && !prefOauthBlocked) {
             chain.add(new String[]{prefProv, prefModel});
         }
         if (autoSwitch || isAuto) {
@@ -1392,12 +1488,17 @@ public class AgentNativeEngine {
                 if (!p.optBoolean("enabled", true) || !p.optBoolean("connected", false)) continue;
                 JSONArray models = p.optJSONArray("models");
                 if (models == null) continue;
+                boolean deferProv = isProviderOauthOnlyBlocked(p, provCdMap, cdNow);
                 for (int m = 0; m < models.length(); m++) {
                     String mid = models.getJSONObject(m).optString("id", "");
-                    if (mid.isEmpty() || (!isAuto && pid.equals(prefProv) && mid.equals(prefModel))) continue;
-                    chain.add(new String[]{pid, mid});
+                    if (mid.isEmpty() || (!isAuto && !prefOauthBlocked && pid.equals(prefProv) && mid.equals(prefModel))) continue;
+                    (deferProv ? deferredChain : chain).add(new String[]{pid, mid});
                 }
             }
+        }
+        chain.addAll(deferredChain);
+        if (chain.isEmpty() && !isAuto && prefConnected) {
+            chain.add(new String[]{prefProv, prefModel});
         }
 
         StringBuilder errs = new StringBuilder();
@@ -1414,10 +1515,11 @@ public class AgentNativeEngine {
             try {
                 JSONObject res = callProviderOnce(prov, mid, fitted, sysPrompt, allowTools, threadId, progressListener);
                 if (cancelled) throw new IllegalStateException("Stopped by user");
-                if (!isAuto && !prefConnected && (!pid.equals(prefProv) || !mid.equals(prefModel))) {
-                    db.switchThreadModel(threadId, pid, mid);
-                    res.put("switched_from", prefProv + "/" + prefModel);
-                } else if (!isAuto && (!pid.equals(prefProv) || !mid.equals(prefModel))) {
+                boolean switched = !isAuto && (!pid.equals(prefProv) || !mid.equals(prefModel));
+                if (switched) {
+                    if ((!prefConnected || sawAuthFailOnPref) && threadId != null && !threadId.isEmpty()) {
+                        db.switchThreadModel(threadId, pid, mid);
+                    }
                     res.put("switched_from", prefProv + "/" + prefModel);
                 }
                 res.put("provider_id", pid);
@@ -1428,6 +1530,12 @@ public class AgentNativeEngine {
                 String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 String low = msg.toLowerCase();
                 if (low.contains("tool") || low.contains("function")) sawToolRejected = true;
+                if (!isAuto && pid.equals(prefProv) && (low.contains("401") || low.contains("403")
+                        || low.contains("unauth") || low.contains("expected oauth")
+                        || low.contains("invalid authentication") || low.contains("api_key_invalid")
+                        || low.contains("permission_denied"))) {
+                    sawAuthFailOnPref = true;
+                }
                 String shortM = msg.replaceAll("\\s+", " ").trim();
                 if (shortM.length() > 110) shortM = shortM.substring(0, 110) + "...";
                 errs.append(pid).append("/").append(mid).append(": ").append(shortM).append("\n");
@@ -1790,36 +1898,67 @@ public class AgentNativeEngine {
             }
         }
         Exception lastEx = null;
+        List<String> softFailedKeys = new ArrayList<>();
+        List<String> deadInvalidKeys = new ArrayList<>();
+        boolean triedOauthRefresh = false;
         for (int ki = 0; ki < candidates.size(); ki++) {
             String auth = candidates.get(ki);
             String rawTok = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
+            boolean hasBackup = ki + 1 < candidates.size();
+            int readTimeoutMs = hasBackup ? 18000 : 45000;
             try {
-                return callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth);
+                JSONObject res = callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth, readTimeoutMs);
+                if (auth.startsWith("KEY:") && !rawTok.isEmpty() && (!softFailedKeys.isEmpty() || !deadInvalidKeys.isEmpty())) {
+                    int autoRemoved = healProviderKeysOnSuccess(pid, rawTok, softFailedKeys, deadInvalidKeys);
+                    if (progressListener != null && threadId != null && !threadId.isEmpty()) {
+                        String healMsg = autoRemoved > 0
+                                ? ("Auto-healed " + pid + ": promoted working Key #" + (ki + 1) + " -> #1 & removed " + autoRemoved + " invalid key(s)")
+                                : ("Promoted working " + pid + " Key #" + (ki + 1) + " -> #1 for fast replies");
+                        emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice").put("text", healMsg));
+                    }
+                }
+                return res;
             } catch (Exception ex) {
                 if (cancelled) throw ex;
                 lastEx = ex;
                 String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 String low = msg.toLowerCase();
                 if (isDeadModelMsg(msg)) throw ex;
-                boolean keyIssue = low.contains("http 401") || low.contains("http 402") || low.contains("http 403")
-                        || low.contains("http 429") || low.contains("api_key_invalid")
-                        || low.contains("api key not valid") || low.contains("invalid api key")
+                boolean isDeadInvalid = low.contains("http 401") || low.contains("http 403")
+                        || low.contains("api_key_invalid") || low.contains("api key not valid") || low.contains("invalid api key");
+                boolean keyIssue = isDeadInvalid || low.contains("http 402") || low.contains("http 429")
                         || low.contains("insufficient") || low.contains("credit")
                         || low.contains("timeout") || low.contains("timed out") || low.contains("connect")
                         || low.contains("rate") || low.contains("quota") || low.contains("limit");
                 if (auth.startsWith("KEY:") && !rawTok.isEmpty() && keyIssue) {
-                    long cdMs = (low.contains("401") || low.contains("403") || low.contains("api_key_invalid")) ? 300_000L : 90_000L;
-                    cooldowns.put(pid + ":" + rawTok, System.currentTimeMillis() + cdMs);
-                    if (ki + 1 < candidates.size() && progressListener != null && threadId != null && !threadId.isEmpty()) {
+                    long cdMs = isDeadInvalid ? 1_800_000L : 180_000L;
+                    recordKeyCooldown(pid, rawTok, cdMs);
+                    if (isDeadInvalid) deadInvalidKeys.add(rawTok);
+                    else softFailedKeys.add(rawTok);
+                    if (hasBackup && progressListener != null && threadId != null && !threadId.isEmpty()) {
                         emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
-                                .put("text", pid + " Key #" + (ki + 1) + " failed/timeout — rotating to Key #" + (ki + 2) + "..."));
+                                .put("text", pid + " Key #" + (ki + 1) + " (" + summarizeKeyErrorShort(msg) + ") — trying Key #" + (ki + 2) + "..."));
                     }
                     continue;
                 }
-                if (auth.startsWith("OAUTH:") && (low.contains("http 401") || low.contains("http 403") || low.contains("unauth") || low.contains("timeout") || low.contains("rate") || low.contains("quota"))) {
-                    if (ki + 1 < candidates.size() && progressListener != null && threadId != null && !threadId.isEmpty()) {
+                boolean isOauthAuthFail = low.contains("http 401") || low.contains("http 403")
+                        || low.contains("unauth") || low.contains("expected oauth")
+                        || low.contains("invalid authentication") || low.contains("permission_denied");
+                if (auth.startsWith("OAUTH:") && (isOauthAuthFail || low.contains("timeout") || low.contains("rate") || low.contains("quota"))) {
+                    if (isOauthAuthFail && !triedOauthRefresh && ("google_oauth".equals(pid) || "gemini".equals(pid))) {
+                        triedOauthRefresh = true;
+                        String fresh = refreshGoogleOAuthAccessToken(pid);
+                        if (fresh != null && !fresh.isEmpty() && !fresh.equals(rawTok)) {
+                            candidates.add(ki + 1, "OAUTH:" + fresh);
+                            continue;
+                        }
+                    }
+                    if (!rawTok.isEmpty()) {
+                        recordKeyCooldown(pid, "OAUTH:" + Integer.toHexString(rawTok.hashCode()), isOauthAuthFail ? 1_800_000L : 180_000L);
+                    }
+                    if (hasBackup && progressListener != null && threadId != null && !threadId.isEmpty()) {
                         emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
-                                .put("text", pid + " OAuth unavailable — rotating to backup API key..."));
+                                .put("text", pid + " OAuth (" + summarizeKeyErrorShort(msg) + ") — trying backup key..."));
                     }
                     continue;
                 }
@@ -1832,6 +1971,13 @@ public class AgentNativeEngine {
 
     private JSONObject callProviderWithAuth(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
                                             String threadId, TurnProgressListener progressListener, String auth) throws Exception {
+        return callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth, 45000);
+    }
+
+    private JSONObject callProviderWithAuth(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
+                                            String threadId, TurnProgressListener progressListener, String auth, int sseTimeoutMs) throws Exception {
+        int sseReadMs = sseTimeoutMs > 0 ? sseTimeoutMs : 45000;
+        int syncReadMs = Math.min(sseReadMs, 35000);
         String pid = prov.getString("id");
         String proto = prov.optString("protocol", "openai");
         String base = prov.getString("base_url").replaceAll("/+$", "");
@@ -1934,13 +2080,13 @@ public class AgentNativeEngine {
             };
 
             HttpResp hr = canStream
-                    ? httpStreamSse(url, payload.toString(), hdrs, 45000, gemConsumer)
-                    : httpCall(url, "POST", payload.toString(), hdrs, 35000);
+                    ? httpStreamSse(url, payload.toString(), hdrs, sseReadMs, gemConsumer)
+                    : httpCall(url, "POST", payload.toString(), hdrs, syncReadMs);
             if (hr.code == 400 && hr.body != null && hr.body.toLowerCase().contains("thinking")) {
                 payload.put("generationConfig", new JSONObject().put("temperature", 0.25));
                 hr = canStream
-                        ? httpStreamSse(url, payload.toString(), hdrs, 45000, gemConsumer)
-                        : httpCall(url, "POST", payload.toString(), hdrs, 35000);
+                        ? httpStreamSse(url, payload.toString(), hdrs, sseReadMs, gemConsumer)
+                        : httpCall(url, "POST", payload.toString(), hdrs, syncReadMs);
             }
             if (hr.code >= 400) {
                 if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);
@@ -2081,8 +2227,8 @@ public class AgentNativeEngine {
             };
 
             HttpResp hr = canStream
-                    ? httpStreamSse(base + "/messages", payload.toString(), hdrs, 45000, anthConsumer)
-                    : httpCall(base + "/messages", "POST", payload.toString(), hdrs, 35000);
+                    ? httpStreamSse(base + "/messages", payload.toString(), hdrs, sseReadMs, anthConsumer)
+                    : httpCall(base + "/messages", "POST", payload.toString(), hdrs, syncReadMs);
             if (hr.code >= 400) throw new IllegalStateException("HTTP " + hr.code + " " + hr.body);
             if (hr.body != null && !hr.body.trim().isEmpty() && txt.length() == 0 && outTcs.length() == 0) {
                 JSONObject body = new JSONObject(hr.body);
@@ -2226,19 +2372,19 @@ public class AgentNativeEngine {
         };
 
         HttpResp hr = canStream
-                ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
-                : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
+                ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, sseReadMs, oaiConsumer)
+                : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, syncReadMs);
         if (hr.code == 400 && payload.has("stream_options")) {
             payload.remove("stream_options");
             hr = canStream
-                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
-                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, sseReadMs, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, syncReadMs);
         }
         if (hr.code == 400 && payload.has("reasoning_effort")) {
             payload.remove("reasoning_effort");
             hr = canStream
-                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
-                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, sseReadMs, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, syncReadMs);
         }
         if (hr.code == 400 && payload.has("tools") && hr.body != null
                 && (hr.body.toLowerCase().contains("tool_use_failed") || hr.body.toLowerCase().contains("failed_generation"))) {
@@ -2265,8 +2411,8 @@ public class AgentNativeEngine {
             payload.remove("tools");
             payload.remove("tool_choice");
             hr = canStream
-                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
-                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
+                    ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, sseReadMs, oaiConsumer)
+                    : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, syncReadMs);
         }
         if (hr.code >= 400) {
             if (hr.code == 429 && !token.isEmpty()) cooldowns.put(pid + ":" + token, System.currentTimeMillis() + 90_000);

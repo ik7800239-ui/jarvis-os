@@ -607,11 +607,22 @@ class ProviderClient:
 
         auth_attempts: list[tuple[str, str]] = [(auth_kind, token)]
         if auth_kind == "api_key":
+            now_ts = time.time()
+            healthy_extra: list[str] = []
+            cooled_extra: list[str] = []
             for extra_k in self.vault.get_provider_keys(provider_id):
-                if extra_k and extra_k != token:
-                    auth_attempts.append(("api_key", extra_k))
+                if not extra_k or extra_k == token:
+                    continue
+                if self.vault._cooldowns.get(f"{provider_id}:{extra_k}", 0.0) <= now_ts:
+                    healthy_extra.append(extra_k)
+                else:
+                    cooled_extra.append(extra_k)
+            for extra_k in healthy_extra + cooled_extra:
+                auth_attempts.append(("api_key", extra_k))
         last_call_err: ProviderError | None = None
         result: dict[str, Any] | None = None
+        soft_failed_keys: list[str] = []
+        dead_invalid_keys: list[str] = []
         for ak, tok in auth_attempts:
             try:
                 if proto in ("gemini", "gemini_oauth"):
@@ -620,15 +631,29 @@ class ProviderClient:
                     result = self._call_anthropic(base, tok, model_id, canonical_messages, system_prompt, tool_schemas)
                 else:
                     result = self._call_openai(base, tok, model_id, canonical_messages, system_prompt, tool_schemas, thinking_level)
+                if ak == "api_key" and tok and (soft_failed_keys or dead_invalid_keys):
+                    cur_keys = self.vault.get_provider_keys(provider_id)
+                    if len(cur_keys) > 1:
+                        dead_set = set(dead_invalid_keys)
+                        soft_set = set(soft_failed_keys)
+                        middle = [k for k in cur_keys if k != tok and k not in dead_set and k not in soft_set]
+                        back = [k for k in cur_keys if k != tok and k not in dead_set and k in soft_set]
+                        healed = [tok, *middle, *back]
+                        if healed != cur_keys:
+                            self.vault.set_provider_keys(provider_id, healed)
                 break
             except ProviderError as err:
                 last_call_err = err
                 low_e = str(err).lower()
-                is_key_err = err.status_code in (0, 401, 402, 403, 408, 429) or (
+                is_dead_invalid = err.status_code in (401, 403) or (
                     err.status_code == 400 and ("api_key_invalid" in low_e or "api key not valid" in low_e or "invalid api key" in low_e)
                 )
+                is_key_err = is_dead_invalid or err.status_code in (0, 402, 408, 429) or any(
+                    w in low_e for w in ("quota", "rate", "timeout", "timed out", "insufficient", "credit")
+                )
                 if ak == "api_key" and is_key_err:
-                    self.vault.mark_key_cooldown(provider_id, tok, seconds=90 if err.status_code in (0, 408, 429) else 300)
+                    self.vault.mark_key_cooldown(provider_id, tok, seconds=1800 if is_dead_invalid else 180)
+                    (dead_invalid_keys if is_dead_invalid else soft_failed_keys).append(tok)
                     continue
                 raise
         if result is None:
@@ -1011,6 +1036,7 @@ class FailoverRouter:
         chain = self._candidate_chain(preferred_provider, preferred_model)
         errors: list[str] = []
         pruned: list[str] = []
+        saw_auth_fail_on_pref = False
 
         for pid, mid, ctx_limit in chain:
             fitted = fit_context_window(
@@ -1027,7 +1053,7 @@ class FailoverRouter:
                     token_diet=token_diet, thinking_level=thinking_level,
                 )
                 switched = (not is_auto and (pid != preferred_provider or mid != preferred_model))
-                if switched and not pref_connected:
+                if switched and (not pref_connected or saw_auth_fail_on_pref):
                     self.db.switch_thread_model(thread_id, pid, mid)
                 return {
                     **res,
@@ -1039,6 +1065,19 @@ class FailoverRouter:
                 }
             except ProviderError as e:
                 errors.append(f"{pid}/{mid}: {e}")
+                low_err = str(e).lower()
+                if (
+                    not is_auto
+                    and pid == preferred_provider
+                    and (
+                        e.status_code in (401, 403)
+                        or "expected oauth" in low_err
+                        or "invalid authentication" in low_err
+                        or "unauth" in low_err
+                        or "api_key_invalid" in low_err
+                    )
+                ):
+                    saw_auth_fail_on_pref = True
                 if _is_dead_model_error(e):
                     self.db.prune_dead_model(pid, mid, str(e))
                     pruned.append(f"{pid}/{mid}")

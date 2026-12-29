@@ -2176,13 +2176,15 @@ function appendMessageDom(m, animateIn) {
         } catch(e) {}
       }
     });
-    let rawAsstTxt = typeof m.content === "object" ? JSON.stringify(m.content) : String(m.content || "");
-    rawAsstTxt = rawAsstTxt.replace(/\[JARVIS_MEDIA:(\{[^\]]*\})\]/g, (_all, jStr) => {
+    const origRawTxt = typeof m.content === "object" ? JSON.stringify(m.content) : String(m.content || "");
+    let rawAsstTxt = origRawTxt.replace(/\[JARVIS_MEDIA:(\{[^\]]*\})\]/g, (_all, jStr) => {
       try { mediaCards.push(JSON.parse(jStr)); } catch(e) {}
       return "";
     }).trim();
     const designOpts = [];
     rawAsstTxt = extractDesignChoiceTags(rawAsstTxt, designOpts);
+    const cleanedAsstMd = stripInlineToolXmlUi(rawAsstTxt);
+    const hadOnlyLegacyXml = !cleanedAsstMd && /<tool_call|<function=/i.test(origRawTxt) && !steps.length;
     const _txtUrls = (rawAsstTxt.match(/https?:\/\/[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)(?:\?[^\s"'<>)\]]*)?/gi) || []);
     const _txtPaths = (rawAsstTxt.match(/\/(?:sdcard|storage|data|home|tmp)[^\s"'<>)\]]+\.(?:mp4|webm|mov|m4v)/gi) || []);
     _txtUrls.forEach(u => {
@@ -2235,7 +2237,7 @@ function appendMessageDom(m, animateIn) {
     if (designOpts.length) {
       html += renderChatDesignPicker(designOpts, "dp_" + String(m.id || Date.now()) + "_" + Math.floor(Math.random() * 10000));
     }
-    html += `<div class="asst-md">${renderMarkdown(rawAsstTxt)}</div>`;
+    html += `<div class="asst-md">${hadOnlyLegacyXml ? `<span class="inline-code" style="color:#64748B">[Legacy pre-v8.4.7 tool output cleaned]</span>` : renderMarkdown(rawAsstTxt)}</div>`;
 
     const tin = m.tokens_in || 0;
     const tout = m.tokens_out || 0;
@@ -2677,11 +2679,13 @@ window.onAgentLiveEvent = function(ev) {
     ln.textContent = (ev.ok === false ? "ERR · " : "DONE · ") + label;
     body.appendChild(ln);
   } else if (ev.type === "notice" && ev.text) {
-    setLiveStage(2);
-    stLbl.textContent = String(ev.text).slice(0, 72);
+    const nTxt = String(ev.text);
+    const isKeyOrFailover = /rotating to|trying key|trying backup|trying next|failed \(|auto-healed|promoted working|trying connected|switched /i.test(nTxt);
+    if (!isKeyOrFailover) setLiveStage(2);
+    stLbl.textContent = nTxt.slice(0, 72);
     const ln = document.createElement("div");
     ln.className = "mg-live-step notice";
-    ln.textContent = String(ev.text);
+    ln.textContent = nTxt;
     body.appendChild(ln);
   } else if (ev.type === "delta" && ev.text) {
     window._liveStreamRaw = (window._liveStreamRaw || "") + ev.text;
