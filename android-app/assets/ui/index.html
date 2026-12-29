@@ -1460,11 +1460,11 @@ function boot() {
   try { const rawAd = callBridge("getAdsStatusJson"); if (rawAd) window._adsStatus = JSON.parse(rawAd); } catch(e) {}
   renderDrawerSponsorCard();
   setBoot(100, "JarvisOS Motion Engine Ready", "bcMotion");
-  setTimeout(() => dismissJarvisBootScreen(false), 620);
-  // Defer optional bridge/CLI capability checks cleanly after first UI paint; never auto-scrape chats on boot.
-  setTimeout(() => {
-    try { callBridge("getAgyStatusAsync", false); } catch(e) {}
-  }, 1500);
+  setTimeout(() => dismissJarvisBootScreen(false), 320);
+  // Defer Antigravity status check strictly to when user picks Antigravity (keeps chat startup near-zero CPU).
+  if (state.settings && state.settings.active_provider === "antigravity") {
+    setTimeout(() => { try { callBridge("getAgyStatusAsync", false); } catch(e) {} }, 900);
+  }
 }
 
 let _antigemManualSync = false;
@@ -1503,8 +1503,6 @@ window.onNativeStateRefresh = function(perms) {
   renderSettingsHome();
   if (window._agyLoginWaiting) {
     callBridge("getAgyLoginStatusAsync");
-  } else if (!(state.agyStatus && state.agyStatus.connected)) {
-    callBridge("getAgyStatusAsync", false);
   }
   const filesView = document.getElementById("view-files");
   if (filesView && filesView.classList.contains("active")) browseDir("");
@@ -5126,6 +5124,7 @@ function renderProviderCatalogList(query) {
       <button class="btn-ghost" onclick="loadProvModels('${p.id}')">Sync Live</button>
       <button class="btn-ghost" onclick="showProvModelsModal('${p.id}')">View ${(p.models_count || (p.models||[]).length)} Models</button>
       ${p.connected ? `<button class="btn-ghost" onclick="reconnectProvUi('${p.id}','${esc(p.auth_type||"")}')">Reconnect</button>` : ""}
+      <button class="btn-ghost" style="color:#FDA4AF;border-color:rgba(244,63,94,0.35)" onclick="deleteProviderUi('${esc(p.id)}','${esc(p.name)}')">Delete</button>
       ${String(p.auth_type || "").includes("oauth") ? `<button class="btn-ind" onclick="launchExternalAuth('${p.id}')">Sign In (Default Browser)</button>` : ""}
     </div>
     <div id="pinl-${p.id}" style="display:none;margin-top:8px">
@@ -5139,6 +5138,29 @@ function removeProvKeyUi(pid, idx) {
   callBridge("removeProviderKey", pid, idx);
   const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); }
   renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
+}
+
+function deleteProviderUi(pid, pname) {
+  if (!pid) return;
+  callBridge("deleteProvider", pid);
+  const raw = callBridge("bootstrap");
+  if (raw) {
+    try {
+      const d = JSON.parse(raw);
+      state.providers = d.providers || [];
+      state.threads = d.threads || state.threads;
+      state.settings = d.settings || state.settings;
+      const cur = (state.threads || []).find(x => x.id === state.currentThreadId);
+      if (cur) {
+        state.settings.active_provider = cur.active_provider || state.settings.active_provider;
+        state.settings.active_model = cur.active_model || state.settings.active_model;
+      }
+      renderThreads();
+      updateComposerHeader();
+    } catch(e) {}
+  }
+  renderProviderCatalogList(document.getElementById("provCatalogSearch") ? document.getElementById("provCatalogSearch").value : "");
+  showToast("Deleted provider: " + (pname || pid));
 }
 
 function filterProvModal(q) {
@@ -6047,12 +6069,37 @@ function applyPetPrompt() {
     spd: 0.8 + (idx % 5) * 0.35
   }));
   const bokeh = Array.from({length: lowCpu ? 4 : 8}, () => ({x: Math.random(), y: Math.random(), r: Math.random() * 20 + 12}));
+  const backdrop = document.createElement("canvas");
+  const bx = backdrop.getContext("2d");
   let meteor = null;
   let lastSkyTick = 0;
+
+  function rebuildBackdrop() {
+    backdrop.width = sc.width;
+    backdrop.height = sc.height;
+    if (!bx || !backdrop.width || !backdrop.height) return;
+    bx.clearRect(0, 0, backdrop.width, backdrop.height);
+    const mx = backdrop.width * 0.78, my = backdrop.height * 0.22, mr = 34;
+    bx.save();
+    bx.fillStyle = "rgba(34, 211, 238, 0.06)";
+    bx.beginPath(); bx.arc(backdrop.width * 0.24, backdrop.height * 0.32, Math.min(backdrop.width, backdrop.height) * 0.34, 0, Math.PI * 2); bx.fill();
+    bx.fillStyle = "rgba(99, 102, 241, 0.06)";
+    bx.beginPath(); bx.arc(backdrop.width * 0.76, backdrop.height * 0.72, Math.min(backdrop.width, backdrop.height) * 0.32, 0, Math.PI * 2); bx.fill();
+    bx.fillStyle = "rgba(250, 214, 130, 0.24)";
+    bx.beginPath(); bx.arc(mx, my, mr, 0, Math.PI * 2); bx.fill();
+    bx.globalCompositeOperation = "destination-out";
+    bx.beginPath(); bx.arc(mx - 12, my - 8, mr * 0.88, 0, Math.PI * 2); bx.fill();
+    bx.restore();
+    bokeh.forEach(b => {
+      bx.fillStyle = "rgba(148, 163, 184, 0.045)";
+      bx.beginPath(); bx.arc(b.x * backdrop.width, b.y * backdrop.height, b.r, 0, Math.PI * 2); bx.fill();
+    });
+  }
 
   function resizeSky() {
     sc.width = innerWidth;
     sc.height = innerHeight;
+    rebuildBackdrop();
   }
   resizeSky();
   addEventListener("resize", () => { resizeSky(); drawSkyFrame(performance.now()); });
@@ -6061,24 +6108,7 @@ function applyPetPrompt() {
     if (!sx || !sc.width || !sc.height) return;
     const t = now * 0.001;
     sx.clearRect(0, 0, sc.width, sc.height);
-
-    // Subtle Nebula Glow & Crescent Moon
-    const mx = sc.width * 0.78, my = sc.height * 0.22, mr = 34;
-    sx.save();
-    sx.fillStyle = "rgba(34, 211, 238, 0.06)";
-    sx.beginPath(); sx.arc(sc.width * 0.24, sc.height * 0.32, Math.min(sc.width, sc.height) * 0.34, 0, Math.PI * 2); sx.fill();
-    sx.fillStyle = "rgba(99, 102, 241, 0.06)";
-    sx.beginPath(); sx.arc(sc.width * 0.76, sc.height * 0.72, Math.min(sc.width, sc.height) * 0.32, 0, Math.PI * 2); sx.fill();
-    sx.fillStyle = "rgba(250, 214, 130, 0.24)";
-    sx.beginPath(); sx.arc(mx, my, mr, 0, Math.PI * 2); sx.fill();
-    sx.globalCompositeOperation = "destination-out";
-    sx.beginPath(); sx.arc(mx - 12, my - 8, mr * 0.88, 0, Math.PI * 2); sx.fill();
-    sx.restore();
-
-    bokeh.forEach(b => {
-      sx.fillStyle = "rgba(148, 163, 184, 0.045)";
-      sx.beginPath(); sx.arc(b.x * sc.width, b.y * sc.height, b.r, 0, Math.PI * 2); sx.fill();
-    });
+    sx.drawImage(backdrop, 0, 0);
     stars.forEach(st => {
       const tw = (lowCpu || reduceMotion) ? 1 : (0.65 + 0.35 * Math.sin(t * st.spd + st.phase));
       sx.fillStyle = `rgba(241,245,249,${(st.baseA * tw).toFixed(2)})`;
@@ -6095,7 +6125,7 @@ function applyPetPrompt() {
         g.addColorStop(1, "rgba(56,189,248,0)");
         sx.strokeStyle = g; sx.lineWidth = 2;
         sx.beginPath(); sx.moveTo(meteor.x, meteor.y); sx.lineTo(meteor.x - meteor.vx * 14, meteor.y - meteor.vy * 14); sx.stroke();
-        meteor.x += meteor.vx; meteor.y += meteor.vy; meteor.life -= 0.045;
+        meteor.x += meteor.vx; meteor.y += meteor.vy; meteor.life -= 0.06;
         if (meteor.life <= 0) meteor = null;
       }
     }
@@ -6103,7 +6133,9 @@ function applyPetPrompt() {
   drawSkyFrame(performance.now());
   if (!reduceMotion && !lowCpu) {
     function skyLoop(now) {
-      if (!document.hidden && (now - lastSkyTick) >= 55) {
+      const sh = document.getElementById("bottomSheet");
+      const modalBusy = sh && sh.classList.contains("open");
+      if (!document.hidden && !modalBusy && (now - lastSkyTick) >= 110) {
         lastSkyTick = now;
         drawSkyFrame(now);
       }
@@ -6148,7 +6180,7 @@ function applyPetPrompt() {
         px.fillStyle = "#FDE68A"; px.beginPath(); px.arc(72, cy - 2, 16, 0, 7); px.fill();
         px.fillStyle = "#0F172A"; px.fillRect(64, cy - 6, 4, 5); px.fillRect(76, cy - 6, 4, 5);
       }
-      petTimer = setTimeout(tickPet, 160);
+      petTimer = setTimeout(tickPet, 260);
     } else {
       pc.style.display = "none";
       petTimer = setTimeout(tickPet, 800);
@@ -6397,7 +6429,7 @@ openDetail = function(id, title) {
   return _origOpenDetail(id, title);
 };
 
-setTimeout(() => dismissJarvisBootScreen(false), 1600);
+setTimeout(() => dismissJarvisBootScreen(false), 950);
 boot();
 </script>
 </body>

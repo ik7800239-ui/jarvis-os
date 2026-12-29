@@ -1017,9 +1017,17 @@ class AgyBridgeHandler:
             os.replace(tmp, jf)
             # Prune old finished jobs (> 40 files)
             all_jf = sorted(self.jobs_dir.glob("agy-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for old_f in all_jf[40:]:
+            now_ts = time.time()
+            for idx, old_f in enumerate(all_jf):
                 try:
-                    old_f.unlink()
+                    if idx >= 40:
+                        old_f.unlink()
+                        continue
+                    # Sweep orphaned pre-spawn job files stuck at pid=0, done=false older than 180s
+                    if idx > 0 and old_f.stat().st_size < 320 and (now_ts - old_f.stat().st_mtime) > 180:
+                        jd = json.loads(old_f.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(jd, dict) and not jd.get("done") and int(jd.get("pid") or 0) == 0:
+                            old_f.unlink()
                 except Exception:
                     pass
         except Exception:

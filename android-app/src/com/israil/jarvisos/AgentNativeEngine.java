@@ -198,7 +198,7 @@ public class AgentNativeEngine {
             conn.setRequestMethod("POST");
             conn.setInstanceFollowRedirects(true);
             conn.setUseCaches(false);
-            conn.setConnectTimeout(8000);
+            conn.setConnectTimeout(10000);
             conn.setReadTimeout(timeoutMs);
             conn.setRequestProperty("User-Agent", "JarvisOS-Android/1.0");
             conn.setRequestProperty("Connection", "keep-alive");
@@ -284,7 +284,7 @@ public class AgentNativeEngine {
             conn.setRequestMethod(method);
             conn.setInstanceFollowRedirects(true);
             conn.setUseCaches(false);
-            conn.setConnectTimeout(8000);
+            conn.setConnectTimeout(10000);
             conn.setReadTimeout(timeoutMs);
             conn.setRequestProperty("User-Agent", "JarvisOS-Android/1.0");
             conn.setRequestProperty("Connection", "keep-alive");
@@ -417,8 +417,70 @@ public class AgentNativeEngine {
         if (!"oauth".equals(prov.optString("auth_type")) || !db.getProviderKeys(pid).isEmpty()) return false;
         String oauth = db.getSecret("oauth_token:" + pid);
         if (oauth.isEmpty()) return false;
+        if ("google_oauth".equals(pid)) {
+            String sc = db.getSecret("oauth_scopes:google_oauth");
+            if (!sc.isEmpty() && !sc.contains("generative-language") && !sc.contains("cloud-platform")) {
+                return true;
+            }
+        }
         Long cd = cdMap.get(pid + ":OAUTH:" + Integer.toHexString(oauth.hashCode()));
         return cd != null && cd > now;
+    }
+
+    private String getProviderCredFingerprint(String pid) {
+        List<String> keys = db.getProviderKeys(pid);
+        String oauth = db.getSecret("oauth_token:" + pid);
+        return keys.size() + ":"
+                + (keys.isEmpty() ? "" : Integer.toHexString(keys.get(0).hashCode())) + ":"
+                + (oauth.isEmpty() ? "" : Integer.toHexString(oauth.hashCode()));
+    }
+
+    private void recordBrokenProvider(String pid, long ttlMs, String reason) {
+        if (pid == null || pid.trim().isEmpty()) return;
+        try {
+            JSONObject map = new JSONObject(db.getSetting("broken_providers_json", "{}"));
+            long now = System.currentTimeMillis();
+            JSONObject clean = new JSONObject();
+            Iterator<String> it = map.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = map.optJSONObject(k);
+                if (v != null && v.optLong("until", 0L) > now) clean.put(k, v);
+            }
+            clean.put(pid, new JSONObject()
+                    .put("until", now + ttlMs)
+                    .put("fp", getProviderCredFingerprint(pid))
+                    .put("reason", reason == null ? "" : reason));
+            db.setSetting("broken_providers_json", clean.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private void clearBrokenProvider(String pid) {
+        if (pid == null || pid.trim().isEmpty()) return;
+        try {
+            JSONObject map = new JSONObject(db.getSetting("broken_providers_json", "{}"));
+            if (map.has(pid)) {
+                map.remove(pid);
+                db.setSetting("broken_providers_json", map.toString());
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean isProviderBrokenOrUnusable(JSONObject prov, Map<String, Long> cdMap, long now) {
+        if (prov == null) return true;
+        if (db.getDeletedProviderIds().contains(prov.optString("id", ""))) return true;
+        if (isProviderOauthOnlyBlocked(prov, cdMap, now)) return true;
+        try {
+            String pid = prov.optString("id", "");
+            JSONObject map = new JSONObject(db.getSetting("broken_providers_json", "{}"));
+            JSONObject entry = map.optJSONObject(pid);
+            if (entry != null && entry.optLong("until", 0L) > now) {
+                if (getProviderCredFingerprint(pid).equals(entry.optString("fp", ""))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private List<String> getOrderedAuthCandidates(String pid) {
@@ -1026,7 +1088,8 @@ public class AgentNativeEngine {
             boolean wantsAgy = explicitAgy
                     || ("antigravity".equals(activeAgent)
                         && ("auto".equals(activeProvider) || activeProvider.isEmpty())
-                        && this.activeTurnMedia.isEmpty());
+                        && this.activeTurnMedia.isEmpty()
+                        && !getActiveAgyBridgeUrl(false).isEmpty());
             if (wantsToolsNow) {
                 autoActivateCapabilitiesForTurn(threadId, userText, progressListener);
             } else {
@@ -1040,7 +1103,7 @@ public class AgentNativeEngine {
                             null, null, new JSONArray(), new JSONArray(), activeProvider, activeModel, turnMsgId, 0, 0);
                 }
                 if (explicitAgy && !autoSwitch) {
-                    throw new IllegalStateException("Selected Antigravity model (" + activeModel + ") is unavailable: Termux/AntiGem Bridge is offline or Antigravity quota/login is inactive. Turn ON Auto Switch or reconnect Bridge.");
+                    throw new IllegalStateException("Selected Antigravity model (" + activeModel + ") is unavailable: Termux/AntiGem Bridge is offline or Antigravity quota/login is inactive. Turn ON Auto Switch or start Termux/AntiGem Bridge.");
                 }
                 if (explicitAgy && autoSwitch) {
                     emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
@@ -1261,7 +1324,7 @@ public class AgentNativeEngine {
         StringBuilder mem = new StringBuilder();
         try {
             JSONArray ms = db.listMemories();
-            for (int i = 0; i < Math.min(60, ms.length()) && mem.length() < 6000; i++) {
+            for (int i = 0; i < Math.min(24, ms.length()) && mem.length() < 2200; i++) {
                 JSONObject m = ms.getJSONObject(i);
                 if ("always".equals(m.optString("mode", "always"))) {
                     mem.append("- [").append(m.optString("scope", "global")).append("] ")
@@ -1271,8 +1334,8 @@ public class AgentNativeEngine {
         } catch (Exception ignored) {}
         StringBuilder crossChat = new StringBuilder();
         try {
-            JSONArray rec = db.listRecentThreadDigests(threadId, 6);
-            for (int i = 0; i < rec.length() && crossChat.length() < 1800; i++) {
+            JSONArray rec = db.listRecentThreadDigests(threadId, 4);
+            for (int i = 0; i < rec.length() && crossChat.length() < 800; i++) {
                 JSONObject r = rec.getJSONObject(i);
                 String dig = r.optString("rolling_digest", "");
                 String ttl = r.optString("title", "");
@@ -1284,7 +1347,7 @@ public class AgentNativeEngine {
         StringBuilder sk = new StringBuilder();
         try {
             JSONArray sks = db.listSkills();
-            for (int i = 0; i < Math.min(18, sks.length()) && sk.length() < 3000; i++) {
+            for (int i = 0; i < Math.min(12, sks.length()) && sk.length() < 1400; i++) {
                 JSONObject s = sks.getJSONObject(i);
                 if (s.optInt("enabled", 1) == 1) {
                     sk.append("- ").append(s.optString("name")).append(": ").append(s.optString("instructions")).append("\n");
@@ -1473,30 +1536,41 @@ public class AgentNativeEngine {
 
         long cdNow = System.currentTimeMillis();
         Map<String, Long> provCdMap = loadPersistedCooldowns();
-        boolean prefOauthBlocked = !isAuto && prefConnected && isProviderOauthOnlyBlocked(prefObj, provCdMap, cdNow);
-        boolean sawAuthFailOnPref = prefOauthBlocked;
+        boolean prefUnusable = !isAuto && prefConnected && isProviderBrokenOrUnusable(prefObj, provCdMap, cdNow);
+        boolean sawAuthFailOnPref = prefUnusable;
 
         List<String[]> chain = new ArrayList<>();
-        List<String[]> deferredChain = new ArrayList<>();
-        if (!isAuto && prefConnected && !prefOauthBlocked) {
+        if (!isAuto && prefConnected && !prefUnusable) {
             chain.add(new String[]{prefProv, prefModel});
+        }
+        // Keep same-provider alternate models FIRST before crossing into other connected providers
+        if (autoSwitch && !isAuto && prefConnected && !prefUnusable && prefObj != null) {
+            JSONArray prefModels = prefObj.optJSONArray("models");
+            if (prefModels != null) {
+                for (int m = 0; m < prefModels.length(); m++) {
+                    String mid = prefModels.getJSONObject(m).optString("id", "");
+                    if (!mid.isEmpty() && !mid.equals(prefModel)) {
+                        chain.add(new String[]{prefProv, mid});
+                    }
+                }
+            }
         }
         if (autoSwitch || isAuto) {
             for (int i = 0; i < allProvs.length(); i++) {
                 JSONObject p = allProvs.getJSONObject(i);
                 String pid = p.getString("id");
                 if (!p.optBoolean("enabled", true) || !p.optBoolean("connected", false)) continue;
+                if (!isAuto && pid.equals(prefProv)) continue;
+                // Automatically skip broken / unscoped (e.g. google_oauth) / auth-failed providers in Auto-Switch
+                if (isProviderBrokenOrUnusable(p, provCdMap, cdNow)) continue;
                 JSONArray models = p.optJSONArray("models");
                 if (models == null) continue;
-                boolean deferProv = isProviderOauthOnlyBlocked(p, provCdMap, cdNow);
                 for (int m = 0; m < models.length(); m++) {
                     String mid = models.getJSONObject(m).optString("id", "");
-                    if (mid.isEmpty() || (!isAuto && !prefOauthBlocked && pid.equals(prefProv) && mid.equals(prefModel))) continue;
-                    (deferProv ? deferredChain : chain).add(new String[]{pid, mid});
+                    if (!mid.isEmpty()) chain.add(new String[]{pid, mid});
                 }
             }
         }
-        chain.addAll(deferredChain);
         if (chain.isEmpty() && !isAuto && prefConnected) {
             chain.add(new String[]{prefProv, prefModel});
         }
@@ -1506,15 +1580,18 @@ public class AgentNativeEngine {
             errs.append(prefProv).append("/").append(prefModel).append(": Not connected (no API key)\n");
         }
         boolean sawToolRejected = false;
+        Set<String> authFailedProvs = new HashSet<>();
+        Set<String> failedProvsThisTurn = new HashSet<>();
         for (String[] pair : chain) {
             if (cancelled) throw new IllegalStateException("Stopped by user");
             String pid = pair[0], mid = pair[1];
             JSONObject prov = db.getProvider(pid);
             if (prov == null) continue;
-            JSONArray fitted = fitHistory(history, tokenDiet ? 20 : 60, cp);
+            JSONArray fitted = fitHistory(history, tokenDiet ? 12 : 30, cp, tokenDiet);
             try {
                 JSONObject res = callProviderOnce(prov, mid, fitted, sysPrompt, allowTools, threadId, progressListener);
                 if (cancelled) throw new IllegalStateException("Stopped by user");
+                clearBrokenProvider(pid);
                 boolean switched = !isAuto && (!pid.equals(prefProv) || !mid.equals(prefModel));
                 if (switched) {
                     if ((!prefConnected || sawAuthFailOnPref) && threadId != null && !threadId.isEmpty()) {
@@ -1530,15 +1607,22 @@ public class AgentNativeEngine {
                 String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
                 String low = msg.toLowerCase();
                 if (low.contains("tool") || low.contains("function")) sawToolRejected = true;
-                if (!isAuto && pid.equals(prefProv) && (low.contains("401") || low.contains("403")
+                boolean isProvAuthOrBilling = low.contains("401") || low.contains("402") || low.contains("403")
                         || low.contains("unauth") || low.contains("expected oauth")
                         || low.contains("invalid authentication") || low.contains("api_key_invalid")
-                        || low.contains("permission_denied"))) {
-                    sawAuthFailOnPref = true;
+                        || low.contains("permission_denied") || low.contains("insufficient") || low.contains("credit");
+                if (isProvAuthOrBilling) {
+                    authFailedProvs.add(pid);
+                    if (!isAuto && pid.equals(prefProv)) sawAuthFailOnPref = true;
                 }
+                failedProvsThisTurn.add(pid);
                 String shortM = msg.replaceAll("\\s+", " ").trim();
                 if (shortM.length() > 110) shortM = shortM.substring(0, 110) + "...";
                 errs.append(pid).append("/").append(mid).append(": ").append(shortM).append("\n");
+                // Record broken provider immediately when auth/OAuth fails so remaining models on it aren't retried needlessly
+                if (isProvAuthOrBilling && !isDeadModelMsg(msg)) {
+                    recordBrokenProvider(pid, 21_600_000L, shortM);
+                }
                 emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
                         .put("text", pid + "/" + mid + " failed (" + shortM + ") — trying next..."));
                 if (isDeadModelMsg(msg)) {
@@ -1546,12 +1630,17 @@ public class AgentNativeEngine {
                 }
             }
         }
+        for (String fp : failedProvsThisTurn) {
+            if (!authFailedProvs.contains(fp)) {
+                recordBrokenProvider(fp, 90_000L, "Transient timeout/429");
+            }
+        }
         // Fallback: if all connected models rejected tools parameter specifically, retry top model without tools
         if (sawToolRejected && !chain.isEmpty() && !cancelled) {
             String[] top = chain.get(0);
             JSONObject prov = db.getProvider(top[0]);
             if (prov != null) {
-                JSONObject res = callProviderOnce(prov, top[1], fitHistory(history, tokenDiet ? 20 : 60, cp), sysPrompt, false, threadId, progressListener);
+                JSONObject res = callProviderOnce(prov, top[1], fitHistory(history, tokenDiet ? 12 : 30, cp, tokenDiet), sysPrompt, false, threadId, progressListener);
                 res.put("provider_id", top[0]);
                 res.put("model_id", top[1]);
                 return res;
@@ -1773,24 +1862,30 @@ public class AgentNativeEngine {
     }
 
     private JSONArray fitHistory(JSONArray raw, int maxKeep, JSONObject cp) throws JSONException {
+        return fitHistory(raw, maxKeep, cp, "1".equals(db.getSetting("token_diet_enabled", "1")));
+    }
+
+    private JSONArray fitHistory(JSONArray raw, int maxKeep, JSONObject cp, boolean tokenDiet) throws JSONException {
         int start = Math.max(0, raw.length() - maxKeep);
-        // Never start mid-tool response cleanly
         while (start < raw.length() && "tool".equals(raw.getJSONObject(start).optString("role"))) {
             start++;
         }
-        JSONArray out = new JSONArray();
-        if (start > 0 && cp != null && !cp.optString("goal", "").isEmpty()) {
-            out.put(new JSONObject().put("role", "user").put("content",
-                    "[CHECKPOINT DIGEST] Goal: " + cp.optString("goal") + " | Digest: " + cp.optString("rolling_digest") + " | Step: " + cp.optString("pending_step")));
-        }
+        int maxTotalChars = tokenDiet ? 24000 : 72000;
+        List<JSONObject> selected = new ArrayList<>();
+        boolean truncatedOlder = start > 0;
         int i = start;
         while (i < raw.length()) {
             JSONObject orig = raw.getJSONObject(i);
             JSONObject m = new JSONObject(orig.toString());
             String role = m.optString("role", "user");
+            boolean isOlder = i < raw.length() - 2;
+            boolean isVeryOldProse = i < raw.length() - 4;
             if ("assistant".equals(role)) {
                 String origC = m.optString("content", "");
                 String cleanC = stripInlineToolXml(origC);
+                if (tokenDiet && isVeryOldProse && cleanC.length() > 1100) {
+                    cleanC = cleanC.substring(0, 1100) + "... [trimmed]";
+                }
                 JSONArray tcs = m.optJSONArray("tool_calls");
                 if (tcs != null && tcs.length() > 0) {
                     JSONArray nextTrs = null;
@@ -1803,14 +1898,20 @@ public class AgentNativeEngine {
                     if (nextTrs == null || nextTrs.length() == 0) {
                         m.remove("tool_calls");
                         m.put("content", cleanC.isEmpty() ? "[Interrupted tool step]" : cleanC);
-                        out.put(m);
+                        selected.add(m);
                         i++;
                         continue;
                     }
                     Set<String> doneIds = new HashSet<>();
+                    int trMaxChars = tokenDiet ? (isOlder ? 420 : 2800) : 6000;
                     for (int k = 0; k < nextTrs.length(); k++) {
-                        String tid = nextTrs.getJSONObject(k).optString("id", "");
+                        JSONObject tr = nextTrs.getJSONObject(k);
+                        String tid = tr.optString("id", "");
                         if (!tid.isEmpty()) doneIds.add(tid);
+                        String outStr = tr.optString("output", "");
+                        if (outStr.length() > trMaxChars) {
+                            tr.put("output", outStr.substring(0, trMaxChars) + "... [trimmed]");
+                        }
                     }
                     for (int k = 0; k < tcs.length(); k++) {
                         JSONObject tc = tcs.getJSONObject(k);
@@ -1821,58 +1922,79 @@ public class AgentNativeEngine {
                         }
                     }
                     m.put("content", cleanC);
-                    out.put(m);
+                    selected.add(m);
                     JSONObject nxtCopy = new JSONObject(raw.getJSONObject(i + 1).toString());
                     nxtCopy.put("tool_results", nextTrs);
-                    out.put(nxtCopy);
+                    selected.add(nxtCopy);
                     i += 2;
                     continue;
                 }
                 if (!origC.isEmpty() && cleanC.isEmpty()) cleanC = "[Prior turn tool XML cleaned]";
                 m.put("content", cleanC);
-                out.put(m);
+                selected.add(m);
             } else if ("tool".equals(role) || (m.optJSONArray("tool_results") != null && m.optJSONArray("tool_results").length() > 0)) {
-                if (out.length() > 0 && "assistant".equals(out.getJSONObject(out.length() - 1).optString("role"))
-                        && out.getJSONObject(out.length() - 1).optJSONArray("tool_calls") != null
-                        && out.getJSONObject(out.length() - 1).optJSONArray("tool_calls").length() > 0) {
-                    out.put(m);
+                if (!selected.isEmpty() && "assistant".equals(selected.get(selected.size() - 1).optString("role"))
+                        && selected.get(selected.size() - 1).optJSONArray("tool_calls") != null
+                        && selected.get(selected.size() - 1).optJSONArray("tool_calls").length() > 0) {
+                    selected.add(m);
                 }
             } else {
-                out.put(m);
+                String uTxt = m.optString("content", "");
+                if (tokenDiet && isVeryOldProse && uTxt.length() > 1200) {
+                    m.put("content", uTxt.substring(0, 1200) + "... [trimmed]");
+                }
+                selected.add(m);
             }
             i++;
         }
+        int totalChars = 0;
+        for (JSONObject item : selected) totalChars += item.toString().length();
+        while (totalChars > maxTotalChars && selected.size() > 2) {
+            JSONObject dropped = selected.remove(0);
+            totalChars -= dropped.toString().length();
+            truncatedOlder = true;
+            while (!selected.isEmpty() && "tool".equals(selected.get(0).optString("role"))) {
+                JSONObject trDrop = selected.remove(0);
+                totalChars -= trDrop.toString().length();
+            }
+        }
+        JSONArray out = new JSONArray();
+        if (truncatedOlder && cp != null && !cp.optString("goal", "").isEmpty()) {
+            out.put(new JSONObject().put("role", "user").put("content",
+                    "[CHECKPOINT DIGEST] Goal: " + cp.optString("goal") + " | Digest: " + cp.optString("rolling_digest") + " | Step: " + cp.optString("pending_step")));
+        }
+        for (JSONObject item : selected) out.put(item);
         return out;
     }
 
     private JSONArray compactToolSchemas() throws JSONException {
         String raw = "[" +
                 "{\"name\":\"read_file\",\"description\":\"Read file lines\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}," +
-                "{\"name\":\"write_file\",\"description\":\"Write or create file (records checkpoint)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}," +
+                "{\"name\":\"write_file\",\"description\":\"Write or create file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}," +
                 "{\"name\":\"edit_file\",\"description\":\"Replace exact target text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}," +
-                "{\"name\":\"multi_edit\",\"description\":\"Atomically apply multiple {target, replacement} edits in one file with pre-edit checkpoint\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"path\",\"edits\"]}}," +
-                "{\"name\":\"find_files\",\"description\":\"Find files recursively by glob/name pattern and extension, sorted newest first\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"ext\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"root\"]}}," +
-                "{\"name\":\"code_symbols\",\"description\":\"Extract classes, functions, methods & signatures with line numbers\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
-                "{\"name\":\"git_tool\",\"description\":\"Structured Git ops: status, diff, log, branch, commit, checkout, stash, pull\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"repo_path\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"project_check\",\"description\":\"Auto-detect stack (Python/Node pnpm/Rust/Go/Android APK) and run build/tests/checks\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"}}}}," +
-                "{\"name\":\"list_files\",\"description\":\"List directory entries and sizes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
-                "{\"name\":\"grep_search\",\"description\":\"Regex search text across files in folder\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"root\",\"pattern\"]}}," +
-                "{\"name\":\"run_command\",\"description\":\"Powerful persistent shell (keeps cd cwd, auto-finds Termux/AntiGem/system tools, timeout_sec, background mode)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}," +
-                "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list, status, send_input, kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
-                "{\"name\":\"search_web\",\"description\":\"Live multi-engine web search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
-                "{\"name\":\"fetch_url\",\"description\":\"Fetch full webpage text or raw JSON from URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
-                "{\"name\":\"browser_action\",\"description\":\"Autonomous Brain+Eyes GeckoView browser (works invisible without opening screen; use screenshot to SEE UI and click xy:x,y or ref, plus Google Flow Multi-Account profile switchers): open, snapshot, screenshot, click, type, submit, press_key, hover, select_option, scroll, back, get_text, eval, wait_for, cookies_dump, clear_cookies, list_profiles, save_profile, switch_profile, new_profile, delete_profile\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag Publisher API v5\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
-                "{\"name\":\"memory_and_notes\",\"description\":\"Save/list memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"mcp_call\",\"description\":\"Search & invoke ANY of 11,038+ MCP servers without needing manual enable first (disabled MCPs auto-enable on demand! server_id='search' & method='search' & tool_name='query', or tools/list & tools/call across HTTP/OAuth/Stdio MCPs)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
+                "{\"name\":\"multi_edit\",\"description\":\"Apply multiple edits atomically\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"path\",\"edits\"]}}," +
+                "{\"name\":\"find_files\",\"description\":\"Find files by pattern and ext\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"ext\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"root\"]}}," +
+                "{\"name\":\"code_symbols\",\"description\":\"Extract functions and classes with line numbers\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+                "{\"name\":\"git_tool\",\"description\":\"Git status, diff, log, branch, commit, pull\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"repo_path\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"project_check\",\"description\":\"Run project build, lint, or unit tests\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"list_files\",\"description\":\"List directory entries\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
+                "{\"name\":\"grep_search\",\"description\":\"Regex search text across files\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"root\",\"pattern\"]}}," +
+                "{\"name\":\"run_command\",\"description\":\"Run shell command in built-in/bridge terminal\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}," +
+                "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list/status/send_input/kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
+                "{\"name\":\"search_web\",\"description\":\"Search the live web\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
+                "{\"name\":\"fetch_url\",\"description\":\"Fetch webpage text or JSON\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
+                "{\"name\":\"browser_action\",\"description\":\"GeckoView headless browser + Flow profile switcher\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag API\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
+                "{\"name\":\"memory_and_notes\",\"description\":\"Save/search memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"mcp_call\",\"description\":\"Search or invoke any MCP server on demand\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
                 "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"install_git_tool\",\"description\":\"Clone/download a GitHub repository and integrate it as an on-demand Skill/Tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
-                "{\"name\":\"use_skill_plugin\",\"description\":\"Search, auto-match, load & automatically activate SKILL.md/plugin.json/agent playbooks across 13,990+ Skills, Official Plugins, Agents, OpenMontage & Monetag SDK without manual toggles\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"description\":\"auto_match | search | load | activate | deactivate | stats\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"description\":\"all | skill | plugin | agent\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"create_video\",\"description\":\"Render crisp HTML5/SVG motion-graphics OR free NASA/Wikimedia/Archive documentary HD MP4 videos in chat or batch-schedule 1..100 videos daily. Use video_engine='documentary_free' for documentary/history/space/science footage, or 'html_motion' for modern SVG UI HUD/chart/vector motion; pass 'scenes' with varied recipe types (kinetic_hook_split, phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, documentary_cut, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group). Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
-                "{\"name\":\"social_campaign\",\"description\":\"Automate Instagram (via GitHub Instagram-CLI-python / instagrapi repo) and YouTube daily campaigns: op in setup_insta_repo, save_ig_auth, batch_schedule, list_queue, post_now, run_due_today\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"remove_video_watermark\",\"description\":\"Detect and cleanly remove static company watermarks/logos (HeyGen, InVideo, Runway, Kling, Luma, Sora, CapCut, TikTok, or auto-detected corner/edge badges) from any video path or URL, returning a clean inline-playable MP4.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"video_path_or_url\":{\"type\":\"string\"},\"company\":{\"type\":\"string\",\"description\":\"Optional company hint e.g. heygen, invideo, runway, kling, auto\"},\"regions\":{\"type\":\"string\",\"description\":\"Optional custom x,y,w,h box or corner name (bottom-left, bottom-right, top-left, top-right)\"}},\"required\":[\"video_path_or_url\"]}}," +
-                "{\"name\":\"hot_gate\",\"description\":\"Open No-Rebuild Self-Extensibility Gate: inspect/edit live UI extensions (.js/overrides.css), seed_ui, reset_ui (safe factory), register_tool (create dynamic HTTP or Shell tools at runtime!), remove_tool, list_tools, create_mini_app / run_mini_app, edit_system_rules\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"spawn_subagent\",\"description\":\"Launch an autonomous scoped sub-agent on a focused task (research, coding check, or parallel subtasks) and return its verified summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
+                "{\"name\":\"install_git_tool\",\"description\":\"Install GitHub repo as skill/tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
+                "{\"name\":\"use_skill_plugin\",\"description\":\"Search/activate Skills, Plugins & Agents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"create_video\",\"description\":\"Render HTML5/documentary/AI MP4 video in chat or batch\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
+                "{\"name\":\"social_campaign\",\"description\":\"Schedule/post Instagram & YouTube reels\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"remove_video_watermark\",\"description\":\"Remove video watermarks/logos\",\"parameters\":{\"type\":\"object\",\"properties\":{\"video_path_or_url\":{\"type\":\"string\"},\"company\":{\"type\":\"string\"},\"regions\":{\"type\":\"string\"}},\"required\":[\"video_path_or_url\"]}}," +
+                "{\"name\":\"hot_gate\",\"description\":\"Live UI/tool/rule hot extensibility gate\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"spawn_subagent\",\"description\":\"Run focused sub-agent task and return summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
                 "]";
         JSONArray arr = new JSONArray(raw);
         for (JSONObject dt : JarvisHotGate.loadDynamicToolSchemas(ctx)) {
@@ -1905,7 +2027,7 @@ public class AgentNativeEngine {
             String auth = candidates.get(ki);
             String rawTok = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
             boolean hasBackup = ki + 1 < candidates.size();
-            int readTimeoutMs = hasBackup ? 18000 : 45000;
+            int readTimeoutMs = hasBackup ? 30000 : 60000;
             try {
                 JSONObject res = callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth, readTimeoutMs);
                 if (auth.startsWith("KEY:") && !rawTok.isEmpty() && (!softFailedKeys.isEmpty() || !deadInvalidKeys.isEmpty())) {
@@ -1926,15 +2048,15 @@ public class AgentNativeEngine {
                 if (isDeadModelMsg(msg)) throw ex;
                 boolean isDeadInvalid = low.contains("http 401") || low.contains("http 403")
                         || low.contains("api_key_invalid") || low.contains("api key not valid") || low.contains("invalid api key");
-                boolean keyIssue = isDeadInvalid || low.contains("http 402") || low.contains("http 429")
+                boolean isTransientNet = low.contains("timeout") || low.contains("timed out") || low.contains("connect");
+                boolean keyIssue = isDeadInvalid || isTransientNet || low.contains("http 402") || low.contains("http 429")
                         || low.contains("insufficient") || low.contains("credit")
-                        || low.contains("timeout") || low.contains("timed out") || low.contains("connect")
                         || low.contains("rate") || low.contains("quota") || low.contains("limit");
                 if (auth.startsWith("KEY:") && !rawTok.isEmpty() && keyIssue) {
-                    long cdMs = isDeadInvalid ? 1_800_000L : 180_000L;
+                    long cdMs = isDeadInvalid ? 1_800_000L : (isTransientNet ? 20_000L : 45_000L);
                     recordKeyCooldown(pid, rawTok, cdMs);
                     if (isDeadInvalid) deadInvalidKeys.add(rawTok);
-                    else softFailedKeys.add(rawTok);
+                    else if (!isTransientNet) softFailedKeys.add(rawTok);
                     if (hasBackup && progressListener != null && threadId != null && !threadId.isEmpty()) {
                         emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
                                 .put("text", pid + " Key #" + (ki + 1) + " (" + summarizeKeyErrorShort(msg) + ") — trying Key #" + (ki + 2) + "..."));
@@ -1971,20 +2093,20 @@ public class AgentNativeEngine {
 
     private JSONObject callProviderWithAuth(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
                                             String threadId, TurnProgressListener progressListener, String auth) throws Exception {
-        return callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth, 45000);
+        return callProviderWithAuth(prov, modelId, msgs, sysPrompt, allowTools, threadId, progressListener, auth, 60000);
     }
 
     private JSONObject callProviderWithAuth(JSONObject prov, String modelId, JSONArray msgs, String sysPrompt, boolean allowTools,
                                             String threadId, TurnProgressListener progressListener, String auth, int sseTimeoutMs) throws Exception {
-        int sseReadMs = sseTimeoutMs > 0 ? sseTimeoutMs : 45000;
-        int syncReadMs = Math.min(sseReadMs, 35000);
+        int sseReadMs = sseTimeoutMs > 0 ? sseTimeoutMs : 60000;
+        int syncReadMs = Math.min(sseReadMs, 45000);
         String pid = prov.getString("id");
         String proto = prov.optString("protocol", "openai");
         String base = prov.getString("base_url").replaceAll("/+$", "");
         String token = auth.startsWith("OAUTH:") ? auth.substring(6) : (auth.startsWith("KEY:") ? auth.substring(4) : "");
         boolean isOauth = auth.startsWith("OAUTH:");
         String thinkingLevel = db.getSetting("thinking_level", "extra_high");
-        JSONArray tools = compactToolSchemas();
+        JSONArray tools = allowTools ? compactToolSchemas() : new JSONArray();
         boolean canStream = progressListener != null && threadId != null && !threadId.isEmpty();
 
         if ("gemini".equals(proto) || "gemini_oauth".equals(proto)) {
@@ -2485,8 +2607,31 @@ public class AgentNativeEngine {
      * Routes a tool call through active Termux or PC Bridge (`jarvis-os serve`) when reachable so
      * file read/write/edit/list/grep and shell commands enjoy full Linux/Termux filesystem & binary access.
      */
+    private boolean requiresExternalTermuxBridge(String toolName, JSONObject argsObj) {
+        String runnerMode = db.getSetting("terminal_runner", "builtin").trim().toLowerCase();
+        if ("bridge".equals(runnerMode) || "bridge_pty".equals(runnerMode) || "termux".equals(runnerMode)) return true;
+        String path = argsObj.optString("path", argsObj.optString("root", "")).trim();
+        if (path.startsWith("/data/data/com.termux")) return true;
+        if ("run_command".equals(toolName)) {
+            String cmd = argsObj.optString("command", "").toLowerCase(Locale.US);
+            for (String extBin : new String[]{"pkg", "apt", "agy", "pip", "npm", "pnpm", "node", "python3", "python", "git", "ffmpeg", "gh", "yt-dlp"}) {
+                if (Pattern.compile("(^|[;&|\\s])" + extBin + "(\\s|$)").matcher(cmd).find() && findBin(extBin).isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ("git_tool".equals(toolName)) return findBin("git").isEmpty();
+        if ("project_check".equals(toolName)) return findBin("python3").isEmpty() && findBin("node").isEmpty();
+        // Native Java + MANAGE_EXTERNAL_STORAGE handles /sdcard & app paths cleanly with zero Termux dependency
+        return !isAllFilesGranted() && !isAppPrivatePath(path) && path.startsWith("/sdcard");
+    }
+
     private JSONObject tryBridgeTool(String toolName, JSONObject argsObj, int readTimeoutMs) {
-        String activeBridge = getActiveBridgeBaseUrlForWork();
+        if (!requiresExternalTermuxBridge(toolName, argsObj)) return null;
+        String runnerMode = db.getSetting("terminal_runner", "builtin").trim().toLowerCase();
+        boolean allowWake = "bridge".equals(runnerMode) || "bridge_pty".equals(runnerMode) || "termux".equals(runnerMode);
+        String activeBridge = allowWake ? getActiveBridgeBaseUrlForWork() : getActiveBridgeBaseUrl(false);
         if (activeBridge.isEmpty()) return null;
         String[] urls = { activeBridge };
         for (String bridgeUrl : urls) {
@@ -3835,8 +3980,10 @@ public class AgentNativeEngine {
         boolean alwaysAlive = "always_alive".equals(db.getSetting("background_mode", "smart_on_demand"));
         if (live.isEmpty() && (allowWake || alwaysAlive) && isPackageInstalled("com.termux")) {
             trySilentWakeTermuxBridge();
-            try { Thread.sleep(700); } catch (Exception ignored) {}
-            live = probeBridgeCandidates(1100, 1500, 1700);
+            for (int attempt = 0; attempt < 4 && live.isEmpty() && !cancelled; attempt++) {
+                try { Thread.sleep(attempt == 0 ? 750 : 900); } catch (Exception ignored) { break; }
+                live = probeBridgeCandidates(1100, 1500, 1700);
+            }
         }
         if (!live.isEmpty()) {
             cachedLiveBridges = Collections.unmodifiableList(live);
@@ -3906,7 +4053,7 @@ public class AgentNativeEngine {
                         && !BRIDGE_VERSION.equals(h.optString("bridge_version"))) {
                     ensureOldTermuxBridgeUpgraded(b);
                 }
-                JSONObject st = bridgeGetAt(b, "/api/agy/status", 900);
+                JSONObject st = bridgeGetAt(b, "/api/agy/status", 2500);
                 String err = st.optString("error", "");
                 if (err.startsWith("Unknown GET")) {
                     ensureOldTermuxBridgeUpgraded(b);
@@ -3920,12 +4067,7 @@ public class AgentNativeEngine {
                 if (fallback.isEmpty()) fallback = b;
             } catch (Exception ignored) {}
         }
-        String out = !fallback.isEmpty() ? fallback : live.get(0);
-        if (!out.isEmpty()) {
-            cachedActiveAgyUrl = out;
-            cachedActiveAgyAt = System.currentTimeMillis();
-        }
-        return out;
+        return !fallback.isEmpty() ? fallback : live.get(0);
     }
 
     public void stageBridgeAssetToDownloads() {
@@ -5892,7 +6034,7 @@ public class AgentNativeEngine {
             } catch (Exception ignored) {}
             final String jobBridgeUrl = activeB;
             activeAgyBridgeUrl = jobBridgeUrl;
-            JSONObject st = bridgeGetAt(jobBridgeUrl, "/api/agy/status", 3000);
+            JSONObject st = bridgeGetAt(jobBridgeUrl, "/api/agy/status", 5000);
             if (!st.optBoolean("installed", false) || !st.optBoolean("connected", false)) {
                 if ("antigravity".equals(db.getSetting("active_provider", "")) || activeModel.startsWith("gemini-4-hydrogen") || activeModel.startsWith("gemini-helium")) {
                     emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "notice")
@@ -6006,7 +6148,7 @@ public class AgentNativeEngine {
                     if (bUrl != null && !bUrl.isEmpty()) startReq.put("browser_rpc_url", bUrl);
                     if (bTok != null && !bTok.isEmpty()) startReq.put("browser_rpc_token", bTok);
                 }
-                JSONObject startRes = bridgePostAt(jobBridgeUrl, "/api/agy/run", startReq, 8000);
+                JSONObject startRes = bridgePostAt(jobBridgeUrl, "/api/agy/run", startReq, 12000);
                 String jobId = startRes.optString("job_id", "");
                 if (!startRes.optBoolean("ok", false) || jobId.isEmpty()) {
                     activeAgyBridgeUrl = "";
@@ -6035,12 +6177,12 @@ public class AgentNativeEngine {
                         pollErrCount = 0;
                     } catch (Exception pollEx) {
                         pollErrCount++;
-                        if (pollErrCount >= 4) {
+                        if (pollErrCount >= 6) {
                             errStr = "Antigravity bridge poll lost connection: " + pollEx.getMessage();
                             break;
                         }
                         trySilentWakeTermuxBridge();
-                        Thread.sleep(600);
+                        Thread.sleep(1100);
                         continue;
                     }
                     if (!poll.optBoolean("ok", true)) {

@@ -314,15 +314,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         handleCoderTaskIntent(getIntent());
         handleCompanionSyncIntent(getIntent());
         new Thread(() -> {
-            try { db.getCatalogStatsJson(); } catch (Exception ignored) {}
             engine.ensureBuiltInEnv();
-            engine.stageBridgeAssetToDownloads();
-            // Do NOT auto-wake external bridges, probe all CLIs, scan 26k+ vaults, or auto-import AntiGem chats on launch.
-            // Keep startup lightweight (<1s) until the user opens Antigravity/Terminal or taps Sync.
-            mainHandler.postDelayed(() -> {
-                uiWeb.evaluateJavascript("window.onNativeStateRefresh && window.onNativeStateRefresh(" + getPermissionsJsonString() + ");", null);
-            }, 350);
-        }, "jarvis-termux-warmup").start();
+            // Keep app launch instant (<1s CPU/RAM lightweight like AntiGem): no eager catalog decompress, vault scan, or external Termux wake.
+        }, "jarvis-env-init").start();
     }
 
     @Override
@@ -873,45 +867,6 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         if (adsManager != null) adsManager.resumeBanner();
         syncLegacyAliasComponent();
         JarvisRuntimeHost.get(this).syncForegroundPolicy("Ready");
-        new Thread(() -> {
-            engine.stageBridgeAssetToDownloads();
-            if ("always_alive".equals(db.getSetting("background_mode", "smart_on_demand"))
-                    && engine.getActiveBridgeBaseUrl().isEmpty() && engine.isPackageInstalled("com.termux")) {
-                engine.trySilentWakeTermuxBridge();
-                for (int w = 0; w < 6; w++) {
-                    try { Thread.sleep(300); } catch (Exception ignored) {}
-                    if (!engine.getActiveBridgeBaseUrl().isEmpty()) break;
-                }
-            }
-            boolean upgradedAny = false;
-            for (String b : engine.listLiveBridgeUrls()) {
-                try {
-                    JSONObject h = engine.bridgeGetAt(b, "/api/health", 900);
-                    JSONObject probe = engine.bridgeGetAt(b, "/api/agy/status", 1500);
-                    boolean needsUpg = !engine.isBusyWithAgyJob() && (probe.optString("error", "").startsWith("Unknown GET")
-                            || ("jarvis-termux-bridge".equals(h.optString("app")) && !AgentNativeEngine.BRIDGE_VERSION.equals(h.optString("bridge_version"))));
-                    if (needsUpg && engine.ensureOldTermuxBridgeUpgraded(b)) {
-                        upgradedAny = true;
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (upgradedAny) {
-                try { Thread.sleep(1000); } catch (Exception ignored) {}
-            }
-            final JSONObject repSynced = engine.syncLocalDeviceVault(true);
-            if (uiWeb != null) {
-                final String capsJson = engine.probeCapabilitiesJson();
-                final String agyJson = engine.getAgyStatusJson(false);
-                mainHandler.post(() -> {
-                    uiWeb.evaluateJavascript("window.onTerminalCaps && window.onTerminalCaps(" + capsJson + ");", null);
-                    uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null);
-                    if (repSynced.optBoolean("companion_google_synced", false)) {
-                        uiWeb.evaluateJavascript("window.onDeviceVaultSynced && window.onDeviceVaultSynced(" + repSynced.toString() + ", true);", null);
-                        uiWeb.evaluateJavascript("window.onSocialStateUpdated && window.onSocialStateUpdated();", null);
-                    }
-                });
-            }
-        }, "jarvis-resume-bridge").start();
         if (uiWeb != null) {
             final String runtimeSnap = JarvisRuntimeHost.get(this).getRuntimeSnapshotJson().toString();
             uiWeb.post(() -> {
@@ -920,6 +875,19 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 uiWeb.evaluateJavascript(
                         "window.onNativeResumedSync && window.onNativeResumedSync(" + runtimeSnap + ");", null);
             });
+        }
+        // Only touch external bridge/Antigravity on resume if explicitly active; avoids heavy CPU & Termux wakeups during chat.
+        if ("antigravity".equals(db.getSetting("active_provider", ""))
+                || "1".equals(db.getSetting("auto_wake_termux", "0"))) {
+            new Thread(() -> {
+                try {
+                    engine.stageBridgeAssetToDownloads();
+                    final String agyJson = engine.getAgyStatusJson(false);
+                    if (uiWeb != null) {
+                        mainHandler.post(() -> uiWeb.evaluateJavascript("window.onAgyStatus && window.onAgyStatus(" + agyJson + ");", null));
+                    }
+                } catch (Exception ignored) {}
+            }, "jarvis-resume-agy").start();
         }
     }
 
@@ -1381,6 +1349,11 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         @JavascriptInterface
         public String addCustomProvider(String name, String baseUrl, String proto, String defModel, String apiKey) {
             try { return db.addCustomProvider(name, baseUrl, proto, defModel, apiKey).toString(); } catch (Exception e) { return "{\"ok\":false}"; }
+        }
+
+        @JavascriptInterface
+        public String deleteProvider(String providerId) {
+            try { return db.deleteProvider(providerId).toString(); } catch (Exception e) { return "{\"ok\":false}"; }
         }
 
         @JavascriptInterface
@@ -2010,11 +1983,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             new Thread(() -> {
                 try {
                     String req = (requestedMode == null || requestedMode.trim().isEmpty())
-                            ? db.getSetting("terminal_runner", "auto").trim().toLowerCase()
+                            ? db.getSetting("terminal_runner", "builtin").trim().toLowerCase()
                             : requestedMode.trim().toLowerCase();
-                    String bridgeUrl = ("builtin".equals(req) || "shizuku".equals(req) || "root".equals(req))
-                            ? ""
-                            : engine.getActiveBridgeBaseUrlForWork();
+                    boolean wantsExternalBridge = "bridge".equals(req) || "bridge_pty".equals(req) || "termux".equals(req);
+                    String bridgeUrl = wantsExternalBridge ? engine.getActiveBridgeBaseUrlForWork() : "";
                     String cwdPath = db.getSetting("terminal_cwd", "");
                     File cwdDir = (cwdPath != null && !cwdPath.isEmpty() && new File(cwdPath).isDirectory())
                             ? new File(cwdPath)
@@ -2024,7 +1996,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     String mode = "builtin_pty";
                     String cmdBin = engine.getBuiltInShellBinary();
                     String[] argv = new String[]{"ash", "-i"};
-                    if (("auto".equals(req) || "bridge".equals(req) || "bridge_pty".equals(req)) && !bridgeUrl.isEmpty()) {
+                    if (wantsExternalBridge && !bridgeUrl.isEmpty()) {
                         mode = "bridge_pty";
                     } else if ("shizuku".equals(req) && !engine.findBin("rish").isEmpty()) {
                         mode = "shizuku_pty";

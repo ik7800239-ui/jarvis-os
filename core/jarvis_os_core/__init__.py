@@ -1,5 +1,5 @@
 """JarvisOS Shared Core Engine."""
 
-__version__ = "1.2.32"
+__version__ = "1.2.33"
 __app_name__ = "JarvisOS"
 __author__ = "Israil"

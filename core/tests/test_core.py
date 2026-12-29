@@ -2712,9 +2712,9 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertEqual(seen_auth, ["Bearer KGAT_unverified_1", "Bearer KGAT_verified_2"])
 
         repo = Path(__file__).resolve().parents[2]
-        self.assertIn('android:versionName="8.4.8"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        self.assertIn('android:versionName="8.4.9"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
         build_py = (repo / "android-app" / "build.py").read_text(encoding="utf-8")
-        self.assertIn("JarvisOS-v8.4.8.apk", build_py)
+        self.assertIn("JarvisOS-v8.4.9.apk", build_py)
         self.assertIn("jarvis_browser_action", (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8"))
         self.assertIn("captureScreenshotJson", (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8"))
         self.assertIn("window.__JARVIS_CS_V846__", (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8"))
@@ -2886,6 +2886,56 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("[Legacy pre-v8.4.7 tool output cleaned]", ui_html)
         self.assertIn("isKeyOrFailover", ui_html)
+
+    def test_v849_token_budget_broken_provider_exclude_delete_and_lazy_boot(self) -> None:
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.providers import ProviderClient, FailoverRouter, fit_context_window
+        from jarvis_os_core.vault import SecretVault
+
+        # 1. Token-Diet strictly caps 1M-context Gemini budget & trims older tool outputs cleanly
+        huge_hist = [
+            {"role": "assistant", "content": "r1", "tool_calls": [{"id": "t1", "name": "read_file", "arguments": {"path": "a.py"}}]},
+            {"role": "tool", "content": "", "tool_results": [{"id": "t1", "name": "read_file", "output": "X" * 10000}]},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "r2", "tool_calls": [{"id": "t2", "name": "read_file", "arguments": {"path": "b.py"}}]},
+            {"role": "tool", "content": "", "tool_results": [{"id": "t2", "name": "read_file", "output": "Y" * 10000}]},
+        ]
+        fitted = fit_context_window(huge_hist, "sys", 1048576, token_diet=True)
+        # Older tool output trimmed to <= 480 chars; latest trimmed to <= 1860 chars
+        self.assertLess(len(fitted[1]["tool_results"][0]["output"]), 600)
+        self.assertLess(len(fitted[-1]["tool_results"][0]["output"]), 2000)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = JarvisDatabase(root / "j.db")
+            vault = SecretVault(root / "v.json")
+            vault.set_provider_keys("gemini", ["k_live_ok"])
+            # Unscoped google_oauth (only Android userinfo+youtube scopes) must be excluded from Auto-Switch chain
+            vault.set_oauth_token("google_oauth", {"access_token": "ya29.only_yt", "scope": "userinfo.email youtube.readonly"})
+            router = FailoverRouter(db, vault, ProviderClient(db, vault))
+            chain_pids = [pid for pid, _, _ in router._candidate_chain("auto", "auto")]
+            self.assertNotIn("google_oauth", chain_pids)
+            self.assertIn("gemini", chain_pids)
+
+            # delete_provider hides built-in provider, drops custom provider, and moves threads to auto
+            tid = db.create_thread("Del Test", "groq", "openai/gpt-oss-20b")["id"]
+            res_del = db.delete_provider("groq")
+            self.assertTrue(res_del["ok"])
+            self.assertNotIn("groq", [p["id"] for p in db.list_providers()])
+            self.assertEqual(db.get_thread(tid)["active_provider"], "auto")
+
+        repo = Path(__file__).resolve().parents[2]
+        gecko_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8")
+        self.assertNotIn("postDelayed(this::ensureInitializedAsync", gecko_java)
+        db_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisDbHelper.java").read_text(encoding="utf-8")
+        self.assertIn("deleteProvider", db_java)
+        self.assertIn("deleted_providers_json", db_java)
+        eng_java = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+        self.assertIn("isProviderBrokenOrUnusable", eng_java)
+        self.assertIn("requiresExternalTermuxBridge", eng_java)
+        self.assertIn("30000 : 60000", eng_java)
+        ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("deleteProviderUi", ui_html)
 
 
 if __name__ == "__main__":

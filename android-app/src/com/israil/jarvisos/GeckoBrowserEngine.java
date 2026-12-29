@@ -110,8 +110,7 @@ public class GeckoBrowserEngine {
         this.listener = listener;
         this.geckoView = new GeckoView(ctx);
         this.geckoView.setVisibility(View.GONE);
-        // Defer heavy GeckoRuntime/WebExtension boot off MainActivity.onCreate() so UI opens immediately (<1s)
-        this.mainHandler.postDelayed(this::ensureInitializedAsync, 2500L);
+        // Strictly lazy initialization on first Browser / browser_action call so chat startup uses ZERO Gecko CPU/RAM.
     }
 
     private void ensureInitializedAsync() {

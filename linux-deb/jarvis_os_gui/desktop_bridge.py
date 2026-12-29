@@ -177,6 +177,7 @@ class JarvisDesktopBridge:
             "searchMcpCatalog": self.search_mcp_catalog,
             "getProviderModels": self.get_provider_models,
             "addCustomProvider": self.add_custom_provider,
+            "deleteProvider": self.delete_provider,
             "testProviderAsync": self.test_provider_async,
             "loadModelsAsync": self.load_models_async,
             "probeAndPruneAllAsync": self.probe_and_prune_all_async,
@@ -752,8 +753,11 @@ class JarvisDesktopBridge:
 
     def save_provider_keys(self, provider_id: str = "", raw_keys: str = "") -> None:
         pid = str(provider_id or "").strip()
+    def save_provider_keys(self, provider_id: str = "", raw_keys: str = "") -> None:
+        pid = str(provider_id or "").strip()
         if not pid:
             return
+        self.db.set_provider_deleted(pid, False)
         self.vault.add_provider_key(pid, str(raw_keys or ""))
 
     def remove_provider_key(self, provider_id: str = "", index: int = 0) -> str:
@@ -812,6 +816,14 @@ class JarvisDesktopBridge:
         if str(api_key or "").strip():
             self.vault.add_provider_key(p["id"], str(api_key).strip())
         return json.dumps(self._enrich_provider(p), ensure_ascii=False)
+
+    def delete_provider(self, provider_id: str = "") -> str:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return json.dumps({"ok": False, "error": "Empty provider_id"})
+        self.vault.set_provider_keys(pid, [])
+        res = self.db.delete_provider(pid)
+        return json.dumps(res, ensure_ascii=False)
 
     def test_provider_async(self, provider_id: str = "") -> None:
         def _worker() -> None:

@@ -512,12 +512,10 @@ class JarvisAgent:
         auto_switched = False
         failover_log: list[str] = []
 
-        # Route via real Antigravity CLI when active_agent == "antigravity" or user picked an agy/* model
+        # Route via real Antigravity CLI when explicitly selected or active_agent == "antigravity" AND signed in
         active_agent = self.db.get_setting("active_agent", "antigravity")
-        use_agy = (
-            (active_provider in ("antigravity", "agy") or str(active_model).startswith(("gemini-helium-", "gemini-4-hydrogen-")))
-            or (active_agent == "antigravity" and active_provider in ("auto", "antigravity", "agy", "google_oauth", ""))
-        )
+        explicit_agy = active_provider in ("antigravity", "agy") or str(active_model).startswith(("gemini-helium-", "gemini-4-hydrogen-"))
+        use_agy = explicit_agy or (active_agent == "antigravity" and active_provider in ("auto", "antigravity", "agy", ""))
         if use_agy and self.agy.is_signed_in():
             sync_mcps = self._collect_agy_sync_mcps()
             self.agy.sync_mcp_config(db=self.db, vault=self.vault, extra_mcps=sync_mcps)
@@ -585,8 +583,9 @@ class JarvisAgent:
                     tokens_out=int(agy_res.get("tokens_out") or 0),
                     message_id=turn_msg_id,
                 )
-            failover_log.append(f"agy->{agy_res.get('error', 'quota/error')}")
-            auto_switched = True
+            if explicit_agy:
+                failover_log.append(f"agy->{agy_res.get('error', 'quota/error')}")
+                auto_switched = True
 
         wrote_since_verify = False
         did_verify_nudge = False

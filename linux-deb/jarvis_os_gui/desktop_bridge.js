@@ -150,6 +150,7 @@
     "getProviderModels",
     "removeProviderKey",
     "addCustomProvider",
+    "deleteProvider",
     "addCustomMcp",
     "disconnectMcp",
     "cloneMcpAccount",

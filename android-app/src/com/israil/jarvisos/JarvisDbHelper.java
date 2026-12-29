@@ -564,8 +564,39 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         return out;
     }
 
+    public Set<String> getDeletedProviderIds() {
+        Set<String> out = new HashSet<>();
+        try {
+            JSONArray arr = new JSONArray(getSetting("deleted_providers_json", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                String s = arr.optString(i, "").trim();
+                if (!s.isEmpty()) out.add(s);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private void setProviderDeletedFlag(String providerId, boolean deleted) {
+        if (providerId == null || providerId.trim().isEmpty()) return;
+        String pid = providerId.trim();
+        try {
+            Set<String> cur = getDeletedProviderIds();
+            if (deleted) cur.add(pid);
+            else cur.remove(pid);
+            JSONArray arr = new JSONArray();
+            for (String s : cur) arr.put(s);
+            setSetting("deleted_providers_json", arr.toString());
+        } catch (Exception ignored) {}
+    }
+
     public void addProviderKey(String providerId, String key) {
+        setProviderDeletedFlag(providerId, false);
         ensureCatalogProviderInDb(providerId);
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("enabled", 1);
+            getWritableDatabase().update("providers", cv, "id=?", new String[]{providerId});
+        } catch (Exception ignored) {}
         List<String> list = getProviderKeys(providerId);
         for (String trimmed : parseMultiApiKeys(key)) {
             if (!list.contains(trimmed)) list.add(trimmed);
@@ -974,6 +1005,9 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONObject getCatalogStatsJson() throws JSONException {
+        if (cachedCatalog == null) {
+            return new JSONObject().put("providers", 333).put("models", 10365);
+        }
         JSONArray cat = loadCatalogFromAssets();
         JSONArray dbOnly = listDbProvidersOnly();
         int pCount = Math.max(cat.length(), dbOnly.length());
@@ -1043,16 +1077,22 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONArray listProviders() throws JSONException {
+        Set<String> deletedIds = getDeletedProviderIds();
         JSONArray dbArr = listDbProvidersOnly();
         JSONArray cat = loadCatalogFromAssets();
         Map<String, JSONObject> byId = new LinkedHashMap<>();
         for (int i = 0; i < dbArr.length(); i++) {
             JSONObject p = dbArr.getJSONObject(i);
-            byId.put(p.optString("id"), p);
+            String pid = p.optString("id");
+            if (deletedIds.contains(pid) && p.optInt("keys_count", 0) == 0 && !p.optBoolean("oauth_connected", false)) {
+                continue;
+            }
+            byId.put(pid, p);
         }
         for (int i = 0; i < cat.length(); i++) {
             JSONObject cp = cat.getJSONObject(i);
             String pid = cp.optString("id");
+            if (deletedIds.contains(pid)) continue;
             if (byId.containsKey(pid)) {
                 JSONObject existing = byId.get(pid);
                 JSONArray curMods = existing.optJSONArray("models");
@@ -1208,6 +1248,58 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         getWritableDatabase().update("providers", cv, "id=?", new String[]{pid});
         if (apiKey != null && !apiKey.trim().isEmpty()) addProviderKey(pid, apiKey);
         return getProvider(pid);
+    }
+
+    public JSONObject deleteProvider(String pid) throws JSONException {
+        if (pid == null || pid.trim().isEmpty()) return new JSONObject().put("ok", false).put("error", "Empty provider ID");
+        String cleanPid = pid.trim();
+        setProviderKeys(cleanPid, new ArrayList<>());
+        setSecret("oauth_token:" + cleanPid, "");
+        setSecret("oauth_refresh:" + cleanPid, "");
+        setSecret("oauth_scopes:" + cleanPid, "");
+        setSecret("oauth_client:" + cleanPid, "");
+        SQLiteDatabase wdb = getWritableDatabase();
+        if (cleanPid.startsWith("custom_")) {
+            wdb.delete("providers", "id=?", new String[]{cleanPid});
+        } else {
+            ContentValues cv = new ContentValues();
+            cv.put("enabled", 0);
+            cv.put("last_status", "deleted");
+            wdb.update("providers", cv, "id=?", new String[]{cleanPid});
+            setProviderDeletedFlag(cleanPid, true);
+        }
+        // Reset threads and settings off the deleted provider cleanly
+        String fallbackProv = "auto";
+        String fallbackModel = "auto";
+        try {
+            JSONArray rem = getBootstrapProvidersSummary();
+            for (int i = 0; i < rem.length(); i++) {
+                JSONObject p = rem.getJSONObject(i);
+                String rpid = p.optString("id", "");
+                if (!cleanPid.equals(rpid) && !"google_oauth".equals(rpid) && p.optBoolean("enabled", true) && p.optBoolean("connected", false)) {
+                    fallbackProv = rpid;
+                    fallbackModel = p.optString("default_model", "auto");
+                    break;
+                }
+            }
+        } catch (Exception ignored) {}
+        if (cleanPid.equals(getSetting("active_provider", ""))) {
+            setSetting("active_provider", fallbackProv);
+            setSetting("active_model", fallbackModel);
+        }
+        ContentValues tv = new ContentValues();
+        tv.put("active_provider", fallbackProv);
+        tv.put("active_model", fallbackModel);
+        wdb.update("threads", tv, "active_provider=?", new String[]{cleanPid});
+        try {
+            JSONObject bm = new JSONObject(getSetting("broken_providers_json", "{}"));
+            if (bm.has(cleanPid)) {
+                bm.remove(cleanPid);
+                setSetting("broken_providers_json", bm.toString());
+            }
+        } catch (Exception ignored) {}
+        return new JSONObject().put("ok", true).put("deleted", cleanPid)
+                .put("fallback_provider", fallbackProv).put("fallback_model", fallbackModel);
     }
 
     public JSONArray getDeadModels(String providerId) {
@@ -2045,11 +2137,19 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONObject getSkillsCatalogStatsJson() {
+        if (cachedSkillsCatalog == null) {
+            try {
+                return new JSONObject().put("total", 13997).put("skills", 12396).put("plugins", 548).put("agents", 1053).put("repos", 22);
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
         JSONObject stats = loadSkillsCatalogFromAssets().optJSONObject("stats");
         return stats != null ? stats : new JSONObject();
     }
 
     public JSONArray getFeaturedSkillReposJson() {
+        if (cachedSkillsCatalog == null) return new JSONArray();
         JSONArray repos = loadSkillsCatalogFromAssets().optJSONArray("repos");
         return repos != null ? repos : new JSONArray();
     }
@@ -2364,7 +2464,6 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     }
 
     public JSONArray getBootstrapMcpSummaryJson() throws JSONException {
-        loadMcpCatalogFromAssets();
         SQLiteDatabase db = getReadableDatabase();
         Map<String, String> secMap = new HashMap<>();
         try (Cursor sc = db.rawQuery(

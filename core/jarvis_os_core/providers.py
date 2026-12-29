@@ -247,7 +247,7 @@ def fit_context_window(
     Guarantees Zero-Amnesia switching even from a 1M-context model (e.g. Gemini)
     down to a compact-context model (e.g. 32K Groq/OpenRouter) without overflow.
     """
-    budget = max(4000, int(max_context_tokens * (0.55 if token_diet else 0.80)))
+    budget = min(24000, max(4000, int(max_context_tokens * 0.55))) if token_diet else max(8000, int(max_context_tokens * 0.80))
     used = estimate_tokens(system_prompt)
     header_blocks: list[str] = []
     if checkpoint and (checkpoint.get("goal") or checkpoint.get("pending_step")):
@@ -263,26 +263,37 @@ def fit_context_window(
         header_blocks.append(f"[EARLIER CONVERSATION DIGEST]\n{rolling_digest}")
 
     selected_recent: list[dict[str, Any]] = []
-    max_tool_chars = 1800 if token_diet else 6000
-    for msg in reversed(canonical_messages):
+    total_raw = len(canonical_messages)
+    for rev_idx, msg in enumerate(reversed(canonical_messages)):
+        orig_idx = total_raw - 1 - rev_idx
+        is_older_tool = orig_idx < total_raw - 2
+        max_tool_chars = (420 if is_older_tool else 1800) if token_diet else 6000
         content = msg.get("content", "")
-        role = msg.get("role", "user")
-        if msg.get("tool_results") and token_diet:
+        if token_diet and orig_idx < total_raw - 4 and len(content) > 1100:
+            content = content[:1100] + "... [trimmed]"
+        new_trs = msg.get("tool_results")
+        if new_trs and token_diet:
             # Compact older verbose tool outputs to save quota
+            trimmed_trs = []
             summaries = []
-            for tr in msg["tool_results"]:
+            for tr in new_trs:
                 out = str(tr.get("output", ""))
                 if len(out) > max_tool_chars:
                     out = out[:max_tool_chars] + f"\n... [trimmed {len(out) - max_tool_chars} chars for Token-Diet]"
+                trimmed_trs.append({**tr, "output": out})
                 summaries.append(f"[{tr.get('name', 'tool')}] {out}")
-            if summaries and not content:
+            new_trs = trimmed_trs
+            if summaries and not content and is_older_tool:
                 content = "\n".join(summaries)
-        msg_tokens = estimate_tokens(content) + 16
-        if used + msg_tokens > budget and len(selected_recent) >= 4:
+        msg_tokens = estimate_tokens(content) + sum(estimate_tokens(str(t.get("output", ""))) for t in (new_trs or [])) + 16
+        if used + msg_tokens > budget and len(selected_recent) >= 2:
             # Compress omitted older turn into digest note
             continue
         used += msg_tokens
-        selected_recent.append({**msg, "content": content})
+        updated_msg = {**msg, "content": content}
+        if new_trs is not None:
+            updated_msg["tool_results"] = new_trs
+        selected_recent.append(updated_msg)
 
     selected_recent.reverse()
     selected_recent = repair_and_sanitize_messages(selected_recent)
@@ -332,7 +343,7 @@ class ProviderClient:
         method: str = "GET",
         payload: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
-        timeout: int = 45,
+        timeout: int = 60,
     ) -> tuple[int, dict[str, Any], int]:
         hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/1.0"}
         if headers:
@@ -648,12 +659,17 @@ class ProviderClient:
                 is_dead_invalid = err.status_code in (401, 403) or (
                     err.status_code == 400 and ("api_key_invalid" in low_e or "api key not valid" in low_e or "invalid api key" in low_e)
                 )
-                is_key_err = is_dead_invalid or err.status_code in (0, 402, 408, 429) or any(
-                    w in low_e for w in ("quota", "rate", "timeout", "timed out", "insufficient", "credit")
+                is_transient_net = err.status_code in (0, 408) or any(w in low_e for w in ("timeout", "timed out", "connect"))
+                is_key_err = is_dead_invalid or is_transient_net or err.status_code in (402, 429) or any(
+                    w in low_e for w in ("quota", "rate", "insufficient", "credit")
                 )
                 if ak == "api_key" and is_key_err:
-                    self.vault.mark_key_cooldown(provider_id, tok, seconds=1800 if is_dead_invalid else 180)
-                    (dead_invalid_keys if is_dead_invalid else soft_failed_keys).append(tok)
+                    cd_sec = 1800 if is_dead_invalid else (20 if is_transient_net else 45)
+                    self.vault.mark_key_cooldown(provider_id, tok, seconds=cd_sec)
+                    if is_dead_invalid:
+                        dead_invalid_keys.append(tok)
+                    elif not is_transient_net:
+                        soft_failed_keys.append(tok)
                     continue
                 raise
         if result is None:
@@ -971,6 +987,54 @@ class FailoverRouter:
             return "connected" in str(prov.get("last_status", "")).lower()
         return bool(self.vault.get_provider_keys(pid) or self.vault.get_oauth_token(pid))
 
+    def _provider_cred_fp(self, pid: str) -> str:
+        keys = self.vault.get_provider_keys(pid)
+        oauth = self.vault.get_oauth_token(pid) or {}
+        tok = str(oauth.get("access_token") or "")
+        return f"{len(keys)}:{hashlib.sha256((keys[0] if keys else '').encode()).hexdigest()[:10]}:{hashlib.sha256(tok.encode()).hexdigest()[:10]}"
+
+    def _is_provider_auto_excluded(self, prov: dict[str, Any]) -> bool:
+        pid = str(prov.get("id") or "")
+        if not pid or pid in self.db.get_deleted_provider_ids():
+            return True
+        if pid == "google_oauth":
+            oauth = self.vault.get_oauth_token("google_oauth") or {}
+            sc = str(oauth.get("scope") or "")
+            if sc and "generative-language" not in sc and "cloud-platform" not in sc:
+                return True
+        try:
+            raw = json.loads(self.db.get_setting("broken_providers_json", "{}") or "{}")
+            ent = raw.get(pid)
+            if isinstance(ent, dict) and float(ent.get("until") or 0.0) > time.time():
+                if str(ent.get("fp") or "") == self._provider_cred_fp(pid):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _record_broken_provider(self, pid: str, ttl_sec: int, reason: str = "") -> None:
+        if not pid:
+            return
+        try:
+            now = time.time()
+            raw = json.loads(self.db.get_setting("broken_providers_json", "{}") or "{}")
+            cleaned = {k: v for k, v in raw.items() if isinstance(v, dict) and float(v.get("until") or 0.0) > now}
+            cleaned[pid] = {"until": now + ttl_sec, "fp": self._provider_cred_fp(pid), "reason": reason[:140]}
+            self.db.set_setting("broken_providers_json", json.dumps(cleaned))
+        except Exception:
+            pass
+
+    def _clear_broken_provider(self, pid: str) -> None:
+        if not pid:
+            return
+        try:
+            raw = json.loads(self.db.get_setting("broken_providers_json", "{}") or "{}")
+            if pid in raw:
+                raw.pop(pid, None)
+                self.db.set_setting("broken_providers_json", json.dumps(raw))
+        except Exception:
+            pass
+
     def _candidate_chain(self, primary_provider: str, primary_model: str) -> list[tuple[str, str, int]]:
         chain: list[tuple[str, str, int]] = []
         seen: set[tuple[str, str]] = set()
@@ -996,8 +1060,12 @@ class FailoverRouter:
             if not auto_switch:
                 return chain
 
-        # 2. Expand ALL remaining models across ALL connected providers (ek ke baad ek!)
-        connected_provs = [cand for cand in all_providers if cand.get("enabled") and self._is_connected(cand)]
+        # 2. Keep same-provider alternate models FIRST before crossing to other providers, and skip broken/unscoped providers
+        connected_provs = [
+            cand for cand in all_providers
+            if cand.get("enabled") and self._is_connected(cand)
+            and (not self._is_provider_auto_excluded(cand) or (not auto_mode and cand.get("id") == primary_provider))
+        ]
         # Put explicitly chosen provider's other models first if not in pure auto mode
         if not auto_mode and primary_provider in by_id:
             connected_provs.sort(key=lambda x: (0 if x["id"] == primary_provider else 1, x.get("priority", 50)))
@@ -1037,6 +1105,8 @@ class FailoverRouter:
         errors: list[str] = []
         pruned: list[str] = []
         saw_auth_fail_on_pref = False
+        auth_failed_provs: set[str] = set()
+        failed_provs: set[str] = set()
 
         for pid, mid, ctx_limit in chain:
             fitted = fit_context_window(
@@ -1052,6 +1122,7 @@ class FailoverRouter:
                     pid, mid, fitted, system_prompt, tool_schemas,
                     token_diet=token_diet, thinking_level=thinking_level,
                 )
+                self._clear_broken_provider(pid)
                 switched = (not is_auto and (pid != preferred_provider or mid != preferred_model))
                 if switched and (not pref_connected or saw_auth_fail_on_pref):
                     self.db.switch_thread_model(thread_id, pid, mid)
@@ -1066,22 +1137,29 @@ class FailoverRouter:
             except ProviderError as e:
                 errors.append(f"{pid}/{mid}: {e}")
                 low_err = str(e).lower()
-                if (
-                    not is_auto
-                    and pid == preferred_provider
-                    and (
-                        e.status_code in (401, 403)
-                        or "expected oauth" in low_err
-                        or "invalid authentication" in low_err
-                        or "unauth" in low_err
-                        or "api_key_invalid" in low_err
-                    )
-                ):
-                    saw_auth_fail_on_pref = True
+                is_auth_or_billing = (
+                    e.status_code in (401, 402, 403)
+                    or "expected oauth" in low_err
+                    or "invalid authentication" in low_err
+                    or "unauth" in low_err
+                    or "api_key_invalid" in low_err
+                    or "credit" in low_err
+                    or "insufficient" in low_err
+                )
+                failed_provs.add(pid)
+                if is_auth_or_billing:
+                    auth_failed_provs.add(pid)
+                    if not _is_dead_model_error(e):
+                        self._record_broken_provider(pid, 21600, str(e))
+                    if not is_auto and pid == preferred_provider:
+                        saw_auth_fail_on_pref = True
                 if _is_dead_model_error(e):
                     self.db.prune_dead_model(pid, mid, str(e))
                     pruned.append(f"{pid}/{mid}")
                     continue
+        for fp in failed_provs:
+            if fp not in auth_failed_provs:
+                self._record_broken_provider(fp, 90, "Transient timeout/429")
         raise ProviderError("All configured keys/providers failed:\n" + "\n".join(errors or ["No API key or OAuth connected yet"]))
 
     def probe_and_prune_all(self) -> dict[str, Any]:

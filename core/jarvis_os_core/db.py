@@ -770,13 +770,34 @@ class JarvisDatabase:
             out.append(d)
         return out
 
+    def get_deleted_provider_ids(self) -> set[str]:
+        try:
+            raw = json.loads(self.get_setting("deleted_providers_json", "[]") or "[]")
+            return {str(x).strip() for x in raw if str(x).strip()}
+        except Exception:
+            return set()
+
+    def set_provider_deleted(self, provider_id: str, deleted: bool) -> None:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return
+        cur = self.get_deleted_provider_ids()
+        if deleted:
+            cur.add(pid)
+        else:
+            cur.discard(pid)
+        self.set_setting("deleted_providers_json", json.dumps(sorted(cur)))
+
     # --- Providers & MCP ---
-    def list_providers(self) -> list[dict[str, Any]]:
+    def list_providers(self, include_deleted: bool = False) -> list[dict[str, Any]]:
+        deleted_ids = set() if include_deleted else self.get_deleted_provider_ids()
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM providers ORDER BY priority ASC, id ASC").fetchall()
         out = []
         for r in rows:
             cfg = json.loads(r["config_json"])
+            if cfg.get("id") in deleted_ids:
+                continue
             cfg["enabled"] = bool(r["enabled"])
             cfg["is_custom"] = bool(r["is_custom"])
             cfg["priority"] = r["priority"]
@@ -864,6 +885,23 @@ class JarvisDatabase:
                 (pid, json.dumps(cfg), json.dumps(cfg["fallback_models"])),
             )
         return self.get_provider(pid)  # type: ignore[return-value]
+
+    def delete_provider(self, provider_id: str) -> dict[str, Any]:
+        pid = (provider_id or "").strip()
+        if not pid:
+            return {"ok": False, "error": "Empty provider_id"}
+        with self._connect() as conn:
+            if pid.startswith("custom_"):
+                conn.execute("DELETE FROM providers WHERE id = ?", (pid,))
+            else:
+                conn.execute("UPDATE providers SET enabled = 0, last_status = 'deleted' WHERE id = ?", (pid,))
+            conn.execute("UPDATE threads SET active_provider = 'auto', active_model = 'auto' WHERE active_provider = ?", (pid,))
+        if not pid.startswith("custom_"):
+            self.set_provider_deleted(pid, True)
+        if self.get_setting("active_provider", "") == pid:
+            self.set_setting("active_provider", "auto")
+            self.set_setting("active_model", "auto")
+        return {"ok": True, "deleted": pid}
 
     def get_dead_models(self, provider_id: str) -> set[str]:
         try:
