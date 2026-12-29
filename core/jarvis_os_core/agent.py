@@ -14,7 +14,7 @@ from typing import Any, Callable
 from .agy_runner import AgyManager
 from .config import auto_match_skills_plugins, extract_capability_keywords, load_skill_plugin_detail
 from .db import JarvisDatabase
-from .providers import FailoverRouter, ProviderClient
+from .providers import FailoverRouter, ProviderClient, strip_inline_tool_xml
 from .tools import CORE_TOOL_SCHEMAS, ToolExecutor, load_dynamic_tool_schemas, load_live_system_rules, smart_fetch_url
 from .vault import SecretVault
 
@@ -280,6 +280,7 @@ class JarvisAgent:
             f"For browser tasks, autonomously chain browser_action (open -> snapshot -> type/click/scroll/get_text/eval) without asking the user to manually click. "
             f"Save new facts/rules/preferences immediately with memory_and_notes(op='save_memory') and search older memories with memory_and_notes(op='search_memories').\n"
             "ON-DEMAND TOOL DISCIPLINE: Do NOT eagerly analyze, scan projects, run commands, or run verification checks automatically unless the user explicitly asks you to analyze, verify, inspect, build, edit, search, browse, or execute something. For normal questions/chat, just stay aware tools exist and reply cleanly.\n"
+            "NATIVE TOOL & CREDENTIAL HONESTY RULES (CRITICAL): (1) NEVER write raw XML `<tool_call>`, `<function=...>`, `<parameter=...>`, or `<invoke>` tags in assistant text! ALWAYS invoke native function calling tools directly. (2) NEVER guess, reconstruct, extrapolate, or invent masked/redacted API keys or tokens (e.g. `KGAT_***e668` -> NEVER fabricate hex digits like `KGAT_01953c...`!). To verify stored Kaggle keys or phone verification status, ALWAYS execute `mcp_call(server_id='kaggle', tool_name='kaggle_check_accounts')` or `run_command` inspecting `~/.kaggle/access_token` / Vault first and report ONLY directly observed values.\n"
             f"When the user pastes ANY YouTube/video/website link, short clip, image, or small file/snippet and says 'iski tarah bana' / 'copy this', deeply study its extracted transcript/description/palette/layout/content and build a complete working original implementation matching their request.\n"
             f"{anchor_block}{custom_rules_block}{auto_cap_block}\n\n"
             f"Long-Term Memory Vault:\n{mem_block}{recent_block}{skill_block}"
@@ -455,8 +456,15 @@ class JarvisAgent:
 
         active_provider = thread["active_provider"]
         active_model = thread["active_model"]
-        low_u = (user_text or "").lower()
-        wants_tools_now = bool(
+        low_u = (user_text or "").lower().strip()
+        prior_msgs = self.db.get_messages(thread_id)
+        has_action_history = any(
+            (m.get("tool_calls") or m.get("tool_results"))
+            for m in prior_msgs[-10:]
+        ) or len(prior_msgs) >= 3
+        followup_triggers = ("kya", "kyu", "kyun", "kaise", "kiske", "dikha", "dikhao", "bata", "batao", "haan", "ha", "yes", "ok", "retry", "phir", "dobara", "status")
+        is_action_followup = has_action_history and (len(low_u) <= 36) and any(k == low_u or k in low_u.split() for k in followup_triggers)
+        wants_tools_now = is_action_followup or bool(
             "http://" in low_u or "https://" in low_u
             or any(ext in low_u for ext in (".py", ".js", ".ts", ".json", ".java", ".html", ".css", ".md", ".txt", ".sh", ".apk", "/sdcard", "~/"))
             or any(kw in low_u for kw in (
@@ -597,7 +605,7 @@ class JarvisAgent:
                 thread_id=thread_id,
                 canonical_messages=history,
                 system_prompt=sys_prompt,
-                tool_schemas=([*CORE_TOOL_SCHEMAS, *load_dynamic_tool_schemas()] if wants_tools_now else []),
+                tool_schemas=([*CORE_TOOL_SCHEMAS, *load_dynamic_tool_schemas()] if (wants_tools_now or _step > 0) else []),
                 preferred_provider=active_provider,
                 preferred_model=active_model,
                 rolling_digest=cp.get("rolling_digest", ""),
@@ -623,7 +631,7 @@ class JarvisAgent:
                     pending_verify_prompt = f"[SELF-VERIFY GATE] Verify edited files ({files_str}) cleanly via project_check or run_command before finalizing your answer."
                     emit({"type": "notice", "text": "Self-Verify Gate: verifying edits before finalizing..."})
                     continue
-                final_text = res.get("content") or "(No text returned)"
+                final_text = strip_inline_tool_xml(res.get("content") or "") or ("Completed executed tool steps." if ui_steps else "(No text returned)")
                 break
             for tc_chk in tcs:
                 tname_chk = tc_chk.get("name", "")
@@ -682,6 +690,7 @@ class JarvisAgent:
                 modified_files=edited_files[-30:],
             )
 
+        final_text = strip_inline_tool_xml(final_text)
         if not final_text and ui_steps:
             final_text = f"Completed {len(ui_steps)} tool steps."
 

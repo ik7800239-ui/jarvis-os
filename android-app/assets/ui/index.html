@@ -257,9 +257,192 @@
   }
 
   /* Active Progress Spinner */
-  .progress-row { display: flex; align-items: center; gap: 9px; color: #94A3B8; font-size: 14px; padding: 4px 0; }
-  .spin-star { display: inline-flex; color: var(--blue); animation: spinStar 1.6s linear infinite; }
+  .progress-row { display: flex; align-items: center; gap: 9px; color: #E0F2FE; font-size: 13.5px; font-weight: 700; padding: 2px 0; }
+  .spin-star { display: inline-flex; color: var(--cyan); animation: spinStar 1.4s linear infinite; }
   @keyframes spinStar { to { transform: rotate(360deg); } }
+
+  /* GOD-LEVEL MOTION GRAPHICS: Views, Reactor HUD, Equalizer, Shimmer, Boot & Progress Overlay */
+  .view.active { display: flex; animation: mgViewIn .24s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes mgViewIn {
+    from { opacity: 0; transform: translateY(8px) scale(0.992); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .mg-enter { animation: mgMsgEnter .34s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes mgMsgEnter {
+    from { opacity: 0; transform: translateY(14px) scale(0.975); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .sheet-back.open .sheet { animation: mgSheetUp .28s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes mgSheetUp {
+    from { opacity: 0; transform: translateY(36px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .dot-live { position: relative; }
+  .dot-live::after {
+    content: ""; position: absolute; inset: -3px; border-radius: 50%;
+    border: 1.5px solid var(--green); opacity: 0;
+    animation: mgSonar 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+  @keyframes mgSonar {
+    0% { transform: scale(0.75); opacity: 0.75; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+  .action-circle { position: relative; overflow: hidden; }
+  .action-circle::after, .btn-ind::after {
+    content: ""; position: absolute; top: -40%; left: -120%; width: 70%; height: 180%;
+    background: linear-gradient(100deg, transparent, rgba(255,255,255,0.22), transparent);
+    transform: skewX(-20deg); pointer-events: none;
+    animation: mgBtnGlint 4.2s ease-in-out infinite;
+  }
+  .btn-ind { position: relative; overflow: hidden; }
+  @keyframes mgBtnGlint {
+    0%, 72% { left: -120%; }
+    100% { left: 160%; }
+  }
+
+  /* Holographic Loading / Boot Screen */
+  #jarvisBootScreen {
+    position: fixed; inset: 0; z-index: 9999;
+    background: radial-gradient(circle at 50% 42%, #0F1D42 0%, #040814 68%, #02040C 100%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+    padding: 28px; transition: opacity .42s ease, transform .42s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #jarvisBootScreen.mg-boot-exit { opacity: 0; transform: scale(1.06); pointer-events: none; }
+  .mg-boot-core {
+    position: relative; width: 148px; height: 148px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .mg-boot-halo {
+    position: absolute; inset: 6px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(34,211,238,0.26) 0%, rgba(99,102,241,0.12) 48%, transparent 72%);
+    animation: mgCorePulse 2s ease-in-out infinite;
+  }
+  @keyframes mgCorePulse {
+    0%, 100% { transform: scale(0.92); opacity: 0.72; }
+    50% { transform: scale(1.1); opacity: 1; }
+  }
+  .mg-ring-cw { transform-origin: center; animation: spinStar 4.8s linear infinite; }
+  .mg-ring-ccw { transform-origin: center; animation: mgSpinCCW 3.4s linear infinite; }
+  @keyframes mgSpinCCW { to { transform: rotate(-360deg); } }
+  .mg-boot-title {
+    font-size: 23px; font-weight: 900; letter-spacing: 3.5px; color: #F8FAFC;
+    text-shadow: 0 0 22px rgba(34,211,238,0.45);
+  }
+  .mg-boot-sub {
+    font-size: 12px; font-family: ui-monospace, monospace; color: #38BDF8;
+    letter-spacing: 1px; text-transform: uppercase; min-height: 16px;
+  }
+  .mg-eq { display: inline-flex; align-items: flex-end; gap: 3px; height: 18px; }
+  .mg-eq span {
+    width: 3px; border-radius: 99px;
+    background: linear-gradient(180deg, #22D3EE, #818CF8);
+    animation: mgEqAnim .9s ease-in-out infinite alternate;
+  }
+  .mg-eq span:nth-child(2n) { animation-delay: .15s; background: linear-gradient(180deg, #34D399, #22D3EE); }
+  .mg-eq span:nth-child(3n) { animation-delay: .32s; }
+  .mg-eq span:nth-child(4n) { animation-delay: .48s; }
+  @keyframes mgEqAnim {
+    from { height: 4px; opacity: 0.45; }
+    to { height: 18px; opacity: 1; }
+  }
+  .mg-boot-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; max-width: 340px; }
+  .mg-chip {
+    font-size: 10.5px; font-family: ui-monospace, monospace; font-weight: 700;
+    padding: 4px 10px; border-radius: 999px;
+    background: rgba(15, 23, 48, 0.9); border: 1px solid rgba(56,189,248,0.28); color: #94A3B8;
+    transition: all .24s ease;
+  }
+  .mg-chip.lit { border-color: #22D3EE; color: #E0F2FE; box-shadow: 0 0 14px rgba(34,211,238,0.28); }
+  .mg-laser-track {
+    position: relative; width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+    background: rgba(255,255,255,0.07); border: 1px solid rgba(56,189,248,0.2);
+  }
+  .mg-laser-fill {
+    position: relative; height: 100%; width: 28%; border-radius: 999px;
+    background: linear-gradient(90deg, #22D3EE, #6366F1, #34D399);
+    box-shadow: 0 0 14px rgba(34,211,238,0.65);
+    transition: width .28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .mg-laser-indet {
+    position: absolute; inset: 0; width: 42%; border-radius: 999px;
+    background: linear-gradient(90deg, transparent, #22D3EE, #A855F7, #34D399, transparent);
+    animation: mgLaserSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes mgLaserSweep {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(260%); }
+  }
+
+  /* God-Level Live Neural Pipeline Progress Card (.live-work-box upgrade) */
+  .live-work-box {
+    position: relative; overflow: hidden;
+    background: linear-gradient(155deg, rgba(14,22,46,0.96), rgba(9,14,32,0.98)) !important;
+    border: 1px solid rgba(56, 189, 248, 0.42) !important;
+    box-shadow: 0 10px 30px rgba(6, 12, 32, 0.65), inset 0 1px 0 rgba(56,189,248,0.22);
+    border-radius: 18px !important; padding: 12px 13px !important; margin: 4px 0 !important;
+    animation: mgMsgEnter .28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .live-work-box::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, transparent, #22D3EE, #818CF8, #10B981, transparent);
+    background-size: 200% 100%; animation: mgBorderFlow 2.2s linear infinite;
+  }
+  @keyframes mgBorderFlow {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+  .mg-stages { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 9px 0 8px; }
+  .mg-stage {
+    text-align: center; font-size: 10px; font-weight: 800; font-family: ui-monospace, monospace;
+    padding: 4px 3px; border-radius: 8px; letter-spacing: 0.3px;
+    background: rgba(255,255,255,0.04); color: #64748B; border: 1px solid rgba(255,255,255,0.06);
+    transition: all .24s ease;
+  }
+  .mg-stage.active {
+    background: rgba(34,211,238,0.16); color: #38BDF8; border-color: rgba(34,211,238,0.55);
+    box-shadow: 0 0 12px rgba(34,211,238,0.25);
+  }
+  .mg-stage.done {
+    background: rgba(16,185,129,0.16); color: #34D399; border-color: rgba(16,185,129,0.42);
+  }
+  .mg-live-step {
+    display: flex; align-items: flex-start; gap: 6px; padding: 4px 7px; border-radius: 9px;
+    background: rgba(255,255,255,0.03); border-left: 2.5px solid #38BDF8;
+    font-size: 11.5px; color: #CBD5E1; font-family: ui-monospace, monospace;
+    word-break: break-word; animation: mgStepIn .22s ease-out both;
+  }
+  .mg-live-step.done { border-left-color: #10B981; color: #A7F3D0; }
+  .mg-live-step.err { border-left-color: #EF4444; color: #FCA5A5; }
+  .mg-live-step.thought { border-left-color: #818CF8; color: #C7D2FE; }
+  .mg-live-step.notice { border-left-color: #F59E0B; color: #FDE68A; }
+  @keyframes mgStepIn {
+    from { opacity: 0; transform: translateX(-8px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+
+  /* Floating Orbital Progress HUD Modal */
+  #jarvisProgressHud {
+    position: fixed; inset: 0; z-index: 260; display: none;
+    align-items: center; justify-content: center; padding: 20px;
+    background: rgba(4, 8, 20, 0.72); backdrop-filter: blur(8px);
+  }
+  #jarvisProgressHud.open { display: flex; animation: mgViewIn .22s ease both; }
+  .mg-hud-card {
+    position: relative; width: 100%; max-width: 340px; border-radius: 24px; padding: 22px 18px 18px;
+    background: linear-gradient(160deg, #121B38 0%, #090F24 100%);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.75), 0 0 40px rgba(34, 211, 238, 0.16);
+    text-align: center; overflow: hidden;
+  }
+  .mg-hud-ring-wrap { position: relative; width: 112px; height: 112px; margin: 0 auto 12px; display: flex; align-items: center; justify-content: center; }
+  .mg-hud-pct { font-size: 22px; font-weight: 900; font-family: ui-monospace, monospace; color: #F8FAFC; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .view.active, .mg-enter, .sheet-back.open .sheet, .dot-live::after,
+    .action-circle::after, .btn-ind::after, .mg-ring-cw, .mg-ring-ccw, .mg-eq span, .mg-laser-indet {
+      animation: none !important;
+    }
+  }
 
   /* Quick Mode Pill Strip */
   .mode-strip {
@@ -501,6 +684,36 @@
 </style>
 </head>
 <body>
+<div id="jarvisBootScreen" onclick="dismissJarvisBootScreen(true)">
+  <div class="mg-boot-core">
+    <div class="mg-boot-halo"></div>
+    <svg width="148" height="148" viewBox="0 0 148 148">
+      <defs>
+        <linearGradient id="mgBootGrad1" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#22D3EE"/>
+          <stop offset="55%" stop-color="#818CF8"/>
+          <stop offset="100%" stop-color="#34D399"/>
+        </linearGradient>
+      </defs>
+      <circle cx="74" cy="74" r="64" fill="none" stroke="rgba(56,189,248,0.14)" stroke-width="1.5"/>
+      <circle class="mg-ring-cw" cx="74" cy="74" r="60" fill="none" stroke="url(#mgBootGrad1)" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="110 38 45 24"/>
+      <circle class="mg-ring-ccw" cx="74" cy="74" r="45" fill="none" stroke="#818CF8" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="75 28 32 22"/>
+      <circle class="mg-ring-cw" cx="74" cy="74" r="30" fill="none" stroke="rgba(34,211,238,0.6)" stroke-width="1.5" stroke-dasharray="16 10"/>
+      <path d="M74 52L79.5 68.5L96 74L79.5 79.5L74 96L68.5 79.5L52 74L68.5 68.5Z" fill="url(#mgBootGrad1)"/>
+    </svg>
+  </div>
+  <div class="mg-boot-title">JARVIS OS</div>
+  <div class="mg-eq" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+  <div class="mg-boot-sub" id="bootStageTxt">Initializing Neural Core...</div>
+  <div style="width:240px"><div class="mg-laser-track"><div class="mg-laser-fill" id="bootProgFill" style="width:24%"></div></div></div>
+  <div class="mg-boot-chips">
+    <span class="mg-chip lit" id="bcCore">CORE ENGINE</span>
+    <span class="mg-chip" id="bcMcp">11,038+ MCPs</span>
+    <span class="mg-chip" id="bcVault">VAULT &amp; GECKO</span>
+    <span class="mg-chip" id="bcMotion">MOTION HUD</span>
+  </div>
+  <div style="font-size:10.5px;color:#64748B;margin-top:4px">Tap anywhere to enter workspace</div>
+</div>
 <canvas id="starBg"></canvas>
 <canvas id="inAppPetCanvas" width="144" height="144" title="Pet"></canvas>
 <button class="sparkle-circle" id="btnVoiceSparkle" title="Voice Assistant" onclick="openVoiceMode()" style="position:fixed;right:10px;top:64px;z-index:42"></button>
@@ -907,6 +1120,27 @@
   </div>
 </aside>
 
+<!-- Floating Orbital Progress HUD -->
+<div id="jarvisProgressHud" onclick="if(event.target===this && window._hudAllowDismiss) JarvisProgressHud.hide()">
+  <div class="mg-hud-card">
+    <div style="position:absolute;top:0;left:0;right:0;height:2.5px;background:linear-gradient(90deg,transparent,#22D3EE,#818CF8,#10B981,transparent)"></div>
+    <div class="mg-hud-ring-wrap">
+      <svg width="112" height="112" viewBox="0 0 112 112" style="position:absolute;inset:0">
+        <defs><linearGradient id="mgHudGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#10B981"/></linearGradient></defs>
+        <circle cx="56" cy="56" r="46" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="6"/>
+        <circle class="mg-ring-cw" cx="56" cy="56" r="51" fill="none" stroke="rgba(129,140,248,0.35)" stroke-width="1.5" stroke-dasharray="18 10"/>
+        <circle id="mgHudArc" cx="56" cy="56" r="46" fill="none" stroke="url(#mgHudGrad)" stroke-width="6" stroke-linecap="round" stroke-dasharray="289" stroke-dashoffset="240" transform="rotate(-90 56 56)" style="transition:stroke-dashoffset .3s ease"/>
+      </svg>
+      <div class="mg-hud-pct" id="mgHudPct">15%</div>
+    </div>
+    <div style="font-size:15.5px;font-weight:800;color:#F8FAFC;margin-bottom:4px" id="mgHudTitle">Processing...</div>
+    <div style="font-size:12px;color:#94A3B8;min-height:18px;margin-bottom:10px" id="mgHudSub">Working smoothly...</div>
+    <div class="mg-eq" style="margin-bottom:10px"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <div class="mg-laser-track" style="margin-bottom:10px"><div class="mg-laser-indet"></div></div>
+    <button type="button" class="btn-ghost" style="min-height:34px;padding:4px 14px;font-size:12px" onclick="JarvisProgressHud.hide()">Run in Background</button>
+  </div>
+</div>
+
 <!-- Bottom Sheet Modal (Add to Chat / Queue / Agents / Models) -->
 <div class="sheet-back" id="bottomSheet" onclick="if(event.target===this)this.classList.remove('open')">
   <div class="sheet">
@@ -1132,8 +1366,62 @@ function callBridge(fn, ...args) {
   return null;
 }
 
+let _bootHidden = false;
+function dismissJarvisBootScreen(immediate) {
+  if (_bootHidden) return;
+  _bootHidden = true;
+  const el = document.getElementById("jarvisBootScreen");
+  if (!el) return;
+  if (immediate) {
+    el.style.display = "none";
+    return;
+  }
+  el.classList.add("mg-boot-exit");
+  setTimeout(() => { if (el) el.style.display = "none"; }, 440);
+}
+
+window._hudAllowDismiss = true;
+window._hudHideTimer = 0;
+window.JarvisProgressHud = {
+  show(title, sub, pct) {
+    if (window._hudHideTimer) { clearTimeout(window._hudHideTimer); window._hudHideTimer = 0; }
+    const hud = document.getElementById("jarvisProgressHud");
+    if (!hud) return;
+    hud.classList.add("open");
+    this.update(pct || 12, sub || "Initializing...", title || "Processing...");
+  },
+  update(pct, sub, title) {
+    const p = Math.max(2, Math.min(100, Math.round(Number(pct) || 0)));
+    const tEl = document.getElementById("mgHudTitle");
+    const sEl = document.getElementById("mgHudSub");
+    const pEl = document.getElementById("mgHudPct");
+    const arc = document.getElementById("mgHudArc");
+    if (title && tEl) tEl.textContent = String(title);
+    if (sub !== undefined && sEl) sEl.textContent = String(sub);
+    if (pEl) pEl.textContent = p + "%";
+    if (arc) arc.setAttribute("stroke-dashoffset", String(Math.round(289 * (1 - p / 100))));
+  },
+  done(sub, ok) {
+    this.update(100, sub || (ok === false ? "Finished with note" : "Complete!"), ok === false ? "Notice" : "Done ✓");
+    window._hudHideTimer = setTimeout(() => this.hide(), 820);
+  },
+  hide() {
+    if (window._hudHideTimer) { clearTimeout(window._hudHideTimer); window._hudHideTimer = 0; }
+    const hud = document.getElementById("jarvisProgressHud");
+    if (hud) hud.classList.remove("open");
+  }
+};
+
 function boot() {
+  const bFill = document.getElementById("bootProgFill");
+  const bStage = document.getElementById("bootStageTxt");
+  const setBoot = (pct, txt, chipId) => {
+    if (bFill) bFill.style.width = pct + "%";
+    if (bStage && txt) bStage.textContent = txt;
+    if (chipId) { const ce = document.getElementById(chipId); if (ce) ce.classList.add("lit"); }
+  };
   hydrateStaticIcons();
+  setBoot(42, "Loading Providers & 11,038+ MCP Matrix...", "bcMcp");
   const raw = callBridge("bootstrap");
   if (raw) {
     const d = JSON.parse(raw);
@@ -1160,6 +1448,7 @@ function boot() {
     state.memories = d.memories || [];
     state.notes = d.notes || [];
   }
+  setBoot(76, "Hydrating Vault & Motion UI...", "bcVault");
   applyTheme(state.settings.theme_id || "starry_night");
   updateComposerHeader();
   renderThreads();
@@ -1170,6 +1459,8 @@ function boot() {
   updateDrawerCloudLabel();
   try { const rawAd = callBridge("getAdsStatusJson"); if (rawAd) window._adsStatus = JSON.parse(rawAd); } catch(e) {}
   renderDrawerSponsorCard();
+  setBoot(100, "JarvisOS Motion Engine Ready", "bcMotion");
+  setTimeout(() => dismissJarvisBootScreen(false), 620);
   // Defer optional bridge/CLI capability checks cleanly after first UI paint; never auto-scrape chats on boot.
   setTimeout(() => {
     try { callBridge("getAgyStatusAsync", false); } catch(e) {}
@@ -1282,16 +1573,10 @@ window.onNativeResumedSync = function(rt) {
         if (feed) {
           const prog = document.createElement("div");
           prog.id = "progressRow";
-          prog.className = "asst-wrap";
-          prog.innerHTML = `<div class="live-work-box">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <div class="progress-row" style="padding:0"><span class="spin-star">${ico("sparkle",16,"#3B82F6")}</span> <span id="liveWorkStatus">${esc(rt.status_line || "Accomplishing...")}</span></div>
-              <button id="btnToggleLiveWork" class="btn-ghost" style="padding:3px 9px;font-size:11px" onclick="toggleLiveWorkPanel()">Hide</button>
-            </div>
-            <div id="liveStepsBody" style="display:flex;flex-direction:column;gap:3px;margin-top:6px;max-height:175px;overflow-y:auto"></div>
-          </div>
-          <div id="liveStreamMd" class="asst-md" style="display:none;margin-top:4px"></div>`;
+          prog.className = "asst-wrap mg-enter";
+          prog.innerHTML = buildLiveWorkHtml(rt.status_line || "Accomplishing...");
           feed.appendChild(prog);
+          startLiveTimerClock();
         }
       }
       state.generating = true;
@@ -1428,29 +1713,65 @@ function _isVideoTarget(target) {
   const s = String(target || "").trim();
   return /\.(?:mp4|webm|mov|m4v)(?:[?#].*)?$/i.test(s) || /^\/api\/media\/(?:vault|file)/i.test(s);
 }
+
+window._uiCbStore = window._uiCbStore || new Map();
+let _nextUiCbId = 1;
+function _regUiAction(fn) {
+  const id = _nextUiCbId++;
+  window._uiCbStore.set(id, fn);
+  if (window._uiCbStore.size > 500) {
+    const oldest = window._uiCbStore.keys().next().value;
+    window._uiCbStore.delete(oldest);
+  }
+  return `_runUiAct(${id})`;
+}
+function _runUiAct(id) {
+  const fn = window._uiCbStore.get(id);
+  if (typeof fn === "function") fn();
+}
+
+function stripInlineToolXmlUi(raw) {
+  let s = String(raw || "");
+  if (!/<tool_call|<function=|<invoke\s|<parameter=/i.test(s)) return s;
+  const fences = [];
+  s = s.replace(/```[\s\S]*?```/g, m => { const t = `\u0000MGF_${fences.length}\u0000`; fences.push(m); return t; });
+  s = s.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "");
+  s = s.replace(/<function=[a-zA-Z0-9_.:-]+>[\s\S]*?(?:<\/function>|$)/gi, "");
+  s = s.replace(/<invoke\s+name=["'][^"']+["'][^>]*>[\s\S]*?(?:<\/invoke>|$)/gi, "");
+  s = s.replace(/<\/?(?:tool_call|function(?:=[^>]+)?|parameter(?:=[^>]+)?|invoke(?:\s+[^>]*)?)>/gi, "");
+  fences.forEach((f, idx) => { s = s.replace(`\u0000MGF_${idx}\u0000`, f); });
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function _chatLinkHtml(label, target) {
   const safeLbl = esc(label || target || "Open");
-  const urlStr = String(target || "").replace(/^file:\/\//i, "").trim();
+  const cleanTarget = String(target || "").trim();
+  const urlStr = cleanTarget.replace(/^file:\/\//i, "").trim();
   if (_isVideoTarget(urlStr)) {
     return `<span class="badge-ok" style="margin:2px;font-size:11px">&#9654; ${safeLbl} (Playing Above)</span>`;
   }
-  const isWeb = /^https?:\/\//i.test(target || "");
+  const isWeb = /^https?:\/\//i.test(cleanTarget);
   if (isWeb) {
-    return `<button class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;padding:3px 10px;min-height:28px;font-size:12px;color:#38BDF8;border-color:rgba(56,189,248,0.4);margin:2px 2px" onclick='callBridge("openMediaOrFile", ${JSON.stringify(target)})'>${ico("globe",12,"#38BDF8")} <span>${safeLbl}</span> <span>&#8599;</span></button>`;
+    const actOpen = _regUiAction(() => callBridge("openMediaOrFile", cleanTarget));
+    return `<button class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;padding:3px 10px;min-height:28px;font-size:12px;color:#38BDF8;border-color:rgba(56,189,248,0.4);margin:2px 2px" onclick="${actOpen}">${ico("globe",12,"#38BDF8")} <span>${safeLbl}</span> <span>&#8599;</span></button>`;
   }
   const isPkgOrMedia = /\.(apk|deb|zip|pdf|png|jpe?g|webp|gif)$/i.test(urlStr) || urlStr.startsWith("/sdcard/") || urlStr.startsWith("/data/");
   if (isPkgOrMedia) {
     const isApk = /\.apk$/i.test(urlStr);
     const chipCol = isApk ? "#34D399" : "#818CF8";
-    return `<span class="edited-chip" style="border-color:${chipCol}66;color:${chipCol};margin:2px" onclick='callBridge("openMediaOrFile", ${JSON.stringify(urlStr)})'>${ico(isApk ? "down" : "file",12,chipCol)}<span>${safeLbl}</span></span>` +
-      `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35);margin:2px" onclick='callBridge("exportArtifactToDownloads", ${JSON.stringify(urlStr)})'>${ico("down",12,"#38BDF8")}<span>Save</span></span>`;
+    const actOpen = _regUiAction(() => callBridge("openMediaOrFile", urlStr));
+    const actSave = _regUiAction(() => callBridge("exportArtifactToDownloads", urlStr));
+    return `<span class="edited-chip" style="border-color:${chipCol}66;color:${chipCol};margin:2px" onclick="${actOpen}">${ico(isApk ? "down" : "file",12,chipCol)}<span>${safeLbl}</span></span>` +
+      `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35);margin:2px" onclick="${actSave}">${ico("down",12,"#38BDF8")}<span>Save</span></span>`;
   }
-  return `<a href="javascript:void(0)" style="color:#38BDF8;text-decoration:underline" onclick='callBridge("openMediaOrFile", ${JSON.stringify(target)})'>${safeLbl}</a>`;
+  const actLink = _regUiAction(() => callBridge("openMediaOrFile", cleanTarget));
+  return `<a href="javascript:void(0)" style="color:#38BDF8;text-decoration:underline" onclick="${actLink}">${safeLbl}</a>`;
 }
 
 function renderMarkdown(raw) {
   const slots = [];
-  let text = String(raw || "").replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_m, lang, code) => {
+  let text = stripInlineToolXmlUi(raw);
+  text = text.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_m, lang, code) => {
     const blockId = nextCodeBlockId++;
     rawCodeBlocks.set(blockId, code);
     if (rawCodeBlocks.size > 60) {
@@ -1464,21 +1785,26 @@ function renderMarkdown(raw) {
     slots.push(blockHtml);
     return token;
   });
+  text = text.replace(/`([^`\n]+)`/g, (_m, inlineC) => {
+    const token = `\u0000JARVISCB_${slots.length}\u0000`;
+    slots.push(`<span class="inline-code">${esc(inlineC)}</span>`);
+    return token;
+  });
   text = text.replace(/\[([^\]]{1,80})\]\(((?:https?:\/\/|file:\/\/\/|\/sdcard\/|\/data\/)[^\s)]+)\)/g, (_m, lbl, target) => {
     const token = `\u0000JARVISCB_${slots.length}\u0000`;
     slots.push(_chatLinkHtml(lbl, target));
     return token;
   });
-  text = text.replace(/(^|[\s(>])(https?:\/\/[^\s<>)\]]+)/g, (_m, pre, url) => {
-    const clean = url.replace(/[.,;:!?]+$/, "");
+  text = text.replace(/(^|[\s(>'"`])(https?:\/\/[^\s<>)\]"'`]+)/g, (_m, pre, url) => {
+    const clean = url.replace(/[.,;:!?'"`)\]]+$/, "");
     const trail = url.slice(clean.length);
+    if (!/^https?:\/\/\S+$/i.test(clean)) return pre + url;
     const token = `\u0000JARVISCB_${slots.length}\u0000`;
     const lbl = clean.replace(/^https?:\/\/(www\.)?/i, "").slice(0, 42) + (clean.length > 50 ? "..." : "");
     slots.push(_chatLinkHtml(lbl, clean));
     return pre + token + trail;
   });
   let s = esc(text);
-  s = s.replace(/`([^`]+)`/g, `<span class="inline-code">$1</span>`);
   s = s.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
   s = s.replace(/\n/g, "<br/>");
   s = s.replace(/\u0000JARVISCB_(\d+)\u0000/g, (_m, idx) => slots[Number(idx)] || "");
@@ -1796,20 +2122,23 @@ function renderMediaCardHtml(mObj) {
   } else if (imgSrc) {
     body += `<img src="${esc(imgSrc)}" />`;
   }
+  const actSave = rawPath ? _regUiAction(() => callBridge("exportArtifactToDownloads", rawPath)) : "";
+  const actWm = (vSrc && !mObj.cleaned_watermark && !mObj.cleaned) ? _regUiAction(() => removeChatVideoWatermarkUi(wmTarget, mObj.company || "auto")) : "";
+  const actShare = openUri ? _regUiAction(() => callBridge("shareMediaOrFile", rawPath || openUri)) : "";
   body += `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-    ${rawPath ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(rawPath)})">${ico("down",12)} Save</button>` : ""}
-    ${vSrc && !mObj.cleaned_watermark && !mObj.cleaned ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#A78BFA;border-color:rgba(167,139,250,0.4)" onclick="removeChatVideoWatermarkUi(${JSON.stringify(wmTarget)}, ${JSON.stringify(mObj.company || 'auto')})">&#10024; Remove Watermark</button>` : ""}
-    ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="callBridge('shareMediaOrFile',${JSON.stringify(rawPath || openUri)})">${ico("share",12)} Share</button>` : ""}
+    ${rawPath ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="${actSave}">${ico("down",12)} Save</button>` : ""}
+    ${actWm ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#A78BFA;border-color:rgba(167,139,250,0.4)" onclick="${actWm}">&#10024; Remove Watermark</button>` : ""}
+    ${openUri ? `<button class="btn-ghost" style="padding:4px 9px;font-size:11px" onclick="${actShare}">${ico("share",12)} Share</button>` : ""}
     <button class="btn-ghost" style="padding:4px 9px;font-size:11px;color:#F472B6" onclick="switchView('social')">${ico("calendar",12,"#F472B6")} 100x Schedule</button>
   </div></div>`;
   return body;
 }
 
-function appendMessageDom(m) {
+function appendMessageDom(m, animateIn) {
   const feed = document.getElementById("chatFeed");
   if (m.role === "user") {
     const r = document.createElement("div");
-    r.className = "user-row";
+    r.className = "user-row" + (animateIn ? " mg-enter" : "");
     let mediaHtml = "";
     (m.attachments || []).forEach(a => {
       if (a.kind === "image" && a.base64) mediaHtml += `<img class="att-img-msg" src="data:image/jpeg;base64,${a.base64}" />`;
@@ -1823,7 +2152,7 @@ function appendMessageDom(m) {
     feed.appendChild(r);
   } else {
     const w = document.createElement("div");
-    w.className = "asst-wrap";
+    w.className = "asst-wrap" + (animateIn ? " mg-enter" : "");
     const steps = m.steps || [];
     const ef = m.edited_files || [];
     let html = "";
@@ -1893,9 +2222,12 @@ function appendMessageDom(m) {
       html += `<div class="edited-row">` + ef.map(f => {
         const isHtml = /\.(html|htm)$/i.test(f);
         const isBin = /\.(mp4|apk|zip|deb|pdf|png|jpg|jpeg)$/i.test(f);
-        return `<span class="edited-chip" onclick="${isBin ? `callBridge('openMediaOrFile',${JSON.stringify(f)})` : `openFileInIde('${esc(f)}')`}">${ico(isBin ? "file" : "code",12,"#34D399")}<span>${esc(f.split("/").pop())}</span></span>` +
-          (isBin ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(f)})">${ico("down",12,"#38BDF8")}<span>Save</span></span>` : "") +
-          (isHtml ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="openUrlInBrowser('file://${esc(f)}')">${ico("globe",12,"#38BDF8")}<span>Preview</span></span>` : "");
+        const actMain = _regUiAction(() => isBin ? callBridge("openMediaOrFile", f) : openFileInIde(f));
+        const actSave = _regUiAction(() => callBridge("exportArtifactToDownloads", f));
+        const actPrev = _regUiAction(() => openUrlInBrowser("file://" + f));
+        return `<span class="edited-chip" onclick="${actMain}">${ico(isBin ? "file" : "code",12,"#34D399")}<span>${esc(f.split("/").pop())}</span></span>` +
+          (isBin ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="${actSave}">${ico("down",12,"#38BDF8")}<span>Save</span></span>` : "") +
+          (isHtml ? `<span class="edited-chip" style="color:#38BDF8;border-color:rgba(56,189,248,0.35)" onclick="${actPrev}">${ico("globe",12,"#38BDF8")}<span>Preview</span></span>` : "");
       }).join("") +
         (m.id ? `<button class="btn-ghost" style="padding:2px 9px;font-size:11px" onclick="restoreMsgCheckpoint('${esc(m.id)}')">Restore Checkpoint</button>` : "") + `</div>`;
     }
@@ -1919,9 +2251,12 @@ function appendMessageDom(m) {
       <span>${esc(modLabel)}</span>
     </div>`;
 
+    const cleanActionText = stripInlineToolXmlUi(m.content || "") || String(m.content || "");
+    const actCopy = _regUiAction(() => callBridge("copyText", cleanActionText));
+    const actSpeak = _regUiAction(() => callBridge("speakText", cleanActionText));
     html += `<div class="action-row">
-      <button class="act-icon-btn" title="Copy" onclick='callBridge("copyText", ${JSON.stringify(m.content || "")})'>${ico("copy",16)}</button>
-      <button class="act-icon-btn" title="Speak" onclick='callBridge("speakText", ${JSON.stringify(m.content || "")})'>${ico("play",16)}</button>
+      <button class="act-icon-btn" title="Copy" onclick="${actCopy}">${ico("copy",16)}</button>
+      <button class="act-icon-btn" title="Speak" onclick="${actSpeak}">${ico("play",16)}</button>
       <button class="act-icon-btn" title="Regenerate" onclick='regenerateCurrentTurn()'>${ico("regen",16)}</button>
       <button class="act-icon-btn" title="Fork Thread" onclick='forkCurrentThread()'>${ico("layers",16)}</button>
     </div>`;
@@ -2191,6 +2526,71 @@ function stopGenerationNow() {
 }
 
 let liveWorkHidden = false;
+window._liveStartedMs = 0;
+window._liveTimerInt = 0;
+window._liveStepCount = 0;
+
+function stopLiveTimerClock() {
+  if (window._liveTimerInt) { clearInterval(window._liveTimerInt); window._liveTimerInt = 0; }
+}
+function startLiveTimerClock() {
+  stopLiveTimerClock();
+  window._liveStartedMs = Date.now();
+  window._liveStepCount = 0;
+  window._liveTimerInt = setInterval(() => {
+    const el = document.getElementById("liveElapsedLbl");
+    if (!el) { stopLiveTimerClock(); return; }
+    const sec = ((Date.now() - window._liveStartedMs) / 1000).toFixed(1);
+    el.textContent = sec + "s";
+  }, 100);
+}
+function setLiveStage(stageNum) {
+  for (let i = 1; i <= 4; i++) {
+    const s = document.getElementById("mgSt" + i);
+    if (!s) continue;
+    s.classList.toggle("done", i < stageNum);
+    s.classList.toggle("active", i === stageNum);
+  }
+  const bar = document.getElementById("mgLiveLaserFill");
+  if (bar) {
+    const widths = {1: 28, 2: 52, 3: 78, 4: 96};
+    bar.style.width = (widths[stageNum] || 30) + "%";
+  }
+}
+function buildLiveWorkHtml(statusLine) {
+  return `<div class="live-work-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">
+          <svg width="26" height="26" viewBox="0 0 28 28" style="flex-shrink:0">
+            <circle class="mg-ring-cw" cx="14" cy="14" r="12" fill="none" stroke="#22D3EE" stroke-width="2" stroke-dasharray="22 10"/>
+            <circle class="mg-ring-ccw" cx="14" cy="14" r="7.5" fill="none" stroke="#818CF8" stroke-width="1.8" stroke-dasharray="14 8"/>
+            <circle cx="14" cy="14" r="2.6" fill="#34D399"/>
+          </svg>
+          <div style="min-width:0;flex:1">
+            <div class="progress-row" style="padding:0"><span id="liveWorkStatus" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(statusLine || "Initializing Neural Core...")}</span></div>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:2px;font-size:10.5px;font-family:ui-monospace,monospace;color:#64748B">
+              <span id="liveElapsedLbl" style="color:#38BDF8">0.0s</span>
+              <span id="liveStepBadge">Step 1</span>
+              <span class="mg-eq" style="height:10px"><span></span><span></span><span></span><span></span></span>
+            </div>
+          </div>
+        </div>
+        <button id="btnToggleLiveWork" class="btn-ghost" style="padding:3px 9px;min-height:30px;font-size:11px;flex-shrink:0" onclick="toggleLiveWorkPanel()">Hide</button>
+      </div>
+      <div class="mg-stages">
+        <div class="mg-stage active" id="mgSt1">INTENT</div>
+        <div class="mg-stage" id="mgSt2">TOOLS</div>
+        <div class="mg-stage" id="mgSt3">EXECUTE</div>
+        <div class="mg-stage" id="mgSt4">REPLY</div>
+      </div>
+      <div class="mg-laser-track" style="height:4px;margin-bottom:4px">
+        <div class="mg-laser-fill" id="mgLiveLaserFill" style="width:28%"></div>
+        <div class="mg-laser-indet" style="opacity:0.45"></div>
+      </div>
+      <div id="liveStepsBody" style="display:flex;flex-direction:column;gap:4px;margin-top:7px;max-height:180px;overflow-y:auto"></div>
+    </div>
+    <div id="liveStreamMd" class="asst-md" style="display:none;margin-top:6px"></div>`;
+}
 
 function toggleLiveWorkPanel() {
   liveWorkHidden = !liveWorkHidden;
@@ -2206,11 +2606,16 @@ function flushLiveStreamRender() {
   if (window._liveRenderTimer) { clearTimeout(window._liveRenderTimer); window._liveRenderTimer = 0; }
   const mdEl = document.getElementById("liveStreamMd");
   if (!mdEl) return;
-  if (window._liveStreamRaw && window._liveStreamRaw.trim()) {
+  const safeLive = stripInlineToolXmlUi(window._liveStreamRaw || "");
+  if (safeLive && safeLive.trim()) {
     mdEl.style.display = "block";
-    mdEl.innerHTML = renderMarkdown(window._liveStreamRaw);
+    mdEl.innerHTML = renderMarkdown(safeLive);
     const feed = document.getElementById("chatFeed");
     if (feed) feed.scrollTop = feed.scrollHeight;
+  } else if (window._liveStreamRaw && /<tool_call|<function=/i.test(window._liveStreamRaw)) {
+    setLiveStage(2);
+    const stLbl = document.getElementById("liveWorkStatus");
+    if (stLbl) stLbl.textContent = "Preparing tool call...";
   }
 }
 function scheduleLiveStreamRender() {
@@ -2225,56 +2630,65 @@ window.onAgentLiveEvent = function(ev) {
   if (!ev) return;
   const stLbl = document.getElementById("liveWorkStatus");
   const body = document.getElementById("liveStepsBody");
+  const sbBadge = document.getElementById("liveStepBadge");
   if (!stLbl || !body) return;
   if (ev.type === "thinking") {
+    setLiveStage(1);
     stLbl.textContent = `Step ${ev.step || 1} · Thinking (${(ev.model || "Auto").slice(0, 20)})...`;
+    if (sbBadge) sbBadge.textContent = "Step " + (ev.step || 1);
   } else if (ev.type === "thought" && ev.text) {
+    setLiveStage(1);
     stLbl.textContent = "Reasoning...";
     let thEl = body.lastElementChild;
     if (thEl && thEl.dataset && thEl.dataset.kind === "thought" && thEl.textContent.length < 360) {
       thEl.textContent = (thEl.textContent + ev.text).slice(0, 420);
     } else {
       const ln = document.createElement("div");
-      ln.className = "live-step-line";
+      ln.className = "mg-live-step thought";
       ln.dataset.kind = "thought";
-      ln.style.color = "#93C5FD";
       ln.textContent = "Thought: " + String(ev.text).slice(0, 320);
       body.appendChild(ln);
     }
   } else if (ev.type === "tool_start") {
-    if (window._liveStreamRaw && window._liveStreamRaw.trim()) {
+    setLiveStage(3);
+    window._liveStepCount = (window._liveStepCount || 0) + 1;
+    if (sbBadge) sbBadge.textContent = "Tool #" + window._liveStepCount;
+    const preClean = stripInlineToolXmlUi(window._liveStreamRaw || "");
+    if (preClean && preClean.trim()) {
       const pre = document.createElement("div");
-      pre.className = "live-step-line";
-      pre.style.color = "#CBD5E1";
-      pre.textContent = window._liveStreamRaw.trim().slice(0, 260);
+      pre.className = "mg-live-step";
+      pre.textContent = preClean.trim().slice(0, 260);
       body.appendChild(pre);
-      window._liveStreamRaw = "";
-      const mdEl = document.getElementById("liveStreamMd");
-      if (mdEl) { mdEl.innerHTML = ""; mdEl.style.display = "none"; }
     }
+    window._liveStreamRaw = "";
+    const mdEl = document.getElementById("liveStreamMd");
+    if (mdEl) { mdEl.innerHTML = ""; mdEl.style.display = "none"; }
     const label = formatLiveStepLine(ev.tool, ev.args, ev.preview || "", false);
     stLbl.textContent = label.slice(0, 72);
     const ln = document.createElement("div");
-    ln.className = "live-step-line";
-    ln.textContent = "> " + label;
+    ln.className = "mg-live-step";
+    ln.textContent = "RUN · " + label;
     body.appendChild(ln);
   } else if (ev.type === "tool_done") {
+    setLiveStage(3);
     const label = formatLiveStepLine(ev.tool, ev.args, ev.preview || "", true);
     const ln = document.createElement("div");
-    ln.className = "live-step-line";
-    ln.style.color = ev.ok === false ? "#FCA5A5" : "#34D399";
-    ln.textContent = (ev.ok === false ? "Err " : "Done ") + label;
+    ln.className = "mg-live-step " + (ev.ok === false ? "err" : "done");
+    ln.textContent = (ev.ok === false ? "ERR · " : "DONE · ") + label;
     body.appendChild(ln);
   } else if (ev.type === "notice" && ev.text) {
+    setLiveStage(2);
     stLbl.textContent = String(ev.text).slice(0, 72);
     const ln = document.createElement("div");
-    ln.className = "live-step-line";
-    ln.style.color = "#FBBF24";
+    ln.className = "mg-live-step notice";
     ln.textContent = String(ev.text);
     body.appendChild(ln);
   } else if (ev.type === "delta" && ev.text) {
-    stLbl.textContent = "Responding...";
     window._liveStreamRaw = (window._liveStreamRaw || "") + ev.text;
+    if (!/<tool_call|<function=/i.test(window._liveStreamRaw)) {
+      setLiveStage(4);
+      stLbl.textContent = "Responding...";
+    }
     scheduleLiveStreamRender();
   }
   while (body.children.length > 42) body.removeChild(body.firstChild);
@@ -2290,20 +2704,14 @@ function executePromptTurn(txt, atts) {
   if (window._liveRenderTimer) { clearTimeout(window._liveRenderTimer); window._liveRenderTimer = 0; }
   appendWaveDivider(formatMsgDate());
   const attLabel = (atts && atts.length) ? ("\n[" + atts.map(a => a.name).join(", ") + "]") : "";
-  appendMessageDom({ role: "user", content: txt + attLabel, attachments: atts || [] });
+  appendMessageDom({ role: "user", content: txt + attLabel, attachments: atts || [] }, true);
   liveWorkHidden = false;
   const prog = document.createElement("div");
   prog.id = "progressRow";
-  prog.className = "asst-wrap";
-  prog.innerHTML = `<div class="live-work-box">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <div class="progress-row" style="padding:0"><span class="spin-star">${ico("sparkle",16,"#3B82F6")}</span> <span id="liveWorkStatus">Accomplishing...</span></div>
-        <button id="btnToggleLiveWork" class="btn-ghost" style="padding:3px 9px;font-size:11px" onclick="toggleLiveWorkPanel()">Hide</button>
-      </div>
-      <div id="liveStepsBody" style="display:flex;flex-direction:column;gap:3px;margin-top:6px;max-height:175px;overflow-y:auto"></div>
-    </div>
-    <div id="liveStreamMd" class="asst-md" style="display:none;margin-top:4px"></div>`;
+  prog.className = "asst-wrap mg-enter";
+  prog.innerHTML = buildLiveWorkHtml("Analyzing prompt & matching tools...");
   document.getElementById("chatFeed").appendChild(prog);
+  startLiveTimerClock();
   document.getElementById("chatFeed").scrollTop = document.getElementById("chatFeed").scrollHeight;
   state.generating = true;
   document.getElementById("btnSend").innerHTML = ico("stop", 18, "#FFFFFF");
@@ -2311,12 +2719,13 @@ function executePromptTurn(txt, atts) {
 }
 
 window.onAgentTurnDone = function(msg) {
+  stopLiveTimerClock();
   if (window._liveRenderTimer) { clearTimeout(window._liveRenderTimer); window._liveRenderTimer = 0; }
   if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
   const p = document.getElementById("progressRow"); if (p) p.remove();
   state.generating = false;
   document.getElementById("btnSend").innerHTML = ico("send", 18, "#FFFFFF");
-  appendMessageDom(msg);
+  appendMessageDom(msg, true);
   if (msg && msg.provider_id === "antigravity") {
     callBridge("getAgyStatusAsync", false);
   }
@@ -2340,16 +2749,17 @@ window.onAgentTurnDone = function(msg) {
   }
 };
 window.onAgentTurnError = function(err) {
+  stopLiveTimerClock();
   if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
   const p = document.getElementById("progressRow"); if (p) p.remove();
   state.generating = false;
   document.getElementById("btnSend").innerHTML = ico("send", 18, "#FFFFFF");
   const msgStr = String((err && err.error) ? err.error : (err || ""));
   if (msgStr.toLowerCase().includes("stopped")) {
-    appendMessageDom({ role: "assistant", content: "[Stopped by user]" });
+    appendMessageDom({ role: "assistant", content: "[Stopped by user]" }, true);
     return;
   }
-  appendMessageDom({ role: "assistant", content: "Error: " + msgStr + "\n\nOpen `Settings -> Providers Hub` to add an API key or Google Sign-In." });
+  appendMessageDom({ role: "assistant", content: "Error: " + msgStr + "\n\nOpen `Settings -> Providers Hub` to add an API key or Google Sign-In." }, true);
 };
 
 /* MESSAGE QUEUE LOGIC */
@@ -3113,9 +3523,9 @@ function openDetail(id, title) {
       <select id="hgToolType" class="field"><option value="http">HTTP REST / Webhook ({{arg}})</option><option value="shell">Shell Command ({{arg}})</option></select>
       <input id="hgToolTarget" class="field" placeholder="URL (https://.../{{city}}) or Command (echo {{city}})" />
       <button class="btn-ind" onclick="hotGateRegisterToolUi()">Save Runtime Tool</button>
-      ${dTools.length ? `<div style="margin-top:10px;font-size:12px"><b>Active Custom Tools:</b>${dTools.map(t => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)"><code>${esc(t.name)} (${esc(t.type||'http')})</code><button class="btn-ghost" style="padding:2px 8px;color:#F87171" onclick="hotGateOpUi('remove_tool',{name:${JSON.stringify(t.name)}})">Del</button></div>`).join("")}</div>` : ""}
+      ${dTools.length ? `<div style="margin-top:10px;font-size:12px"><b>Active Custom Tools:</b>${dTools.map(t => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border)"><code>${esc(t.name)} (${esc(t.type||'http')})</code><button class="btn-ghost" style="padding:2px 8px;color:#F87171" onclick="${_regUiAction(() => hotGateOpUi('remove_tool', {name: t.name}))}">Del</button></div>`).join("")}</div>` : ""}
     </div>
-    ${mApps.length ? `<div class="sub-card"><b>Interactive Mini-Apps</b>${mApps.map(a => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border)"><b>${esc(a.slug)}</b><button class="btn-ind" onclick="callBridge('openMiniApp',${JSON.stringify(a.slug)})">Launch</button></div>`).join("")}</div>` : ""}`;
+    ${mApps.length ? `<div class="sub-card"><b>Interactive Mini-Apps</b>${mApps.map(a => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border)"><b>${esc(a.slug)}</b><button class="btn-ind" onclick="${_regUiAction(() => callBridge('openMiniApp', a.slug))}">Launch</button></div>`).join("")}</div>` : ""}`;
   } else if (id === "files_apps") {
     const batOk = !!perm.battery_ignored;
     html += `<div class="sub-card">
@@ -3795,9 +4205,11 @@ function startAgyLoginPoll() {
 function startAntigravityUi() {
   const lbl = document.getElementById("lblStartAgy");
   if (lbl) lbl.textContent = "Starting AGY...";
+  JarvisProgressHud.show("Waking Antigravity Engine", "Syncing Termux bridge & quota status...", 32);
   callBridge("startAntigravityEngineAsync", state.currentThreadId || "");
 }
 window.onAntigravityStarted = function(res) {
+  JarvisProgressHud.done(res && res.agy_status && res.agy_status.connected ? "Antigravity Ready!" : "Checked Antigravity Bridge", true);
   if (res && res.agy_status) {
     state.agyStatus = res.agy_status;
   }
@@ -4787,7 +5199,7 @@ function verifyProvKeys(pid) {
 function verifyAllWorkingKeys() {
   const el = document.getElementById("pruneStatus");
   if (el) el.textContent = "Verifying every key & keeping working/active keys only (removing dead 401/403 keys)...";
-  showToast("Verifying keys across providers...");
+  JarvisProgressHud.show("Verifying All API Keys", "Testing live quota & pruning dead 401/403 keys...", 35);
   callBridge("verifyAllProviderKeysAsync");
 }
 window.onProviderKeysVerified = function(pid, res) {
@@ -4799,6 +5211,7 @@ window.onProviderKeysVerified = function(pid, res) {
 };
 window.onAllKeysVerified = function(res) {
   const r = typeof res === "string" ? JSON.parse(res || "{}") : (res || {});
+  JarvisProgressHud.done(`Kept ${r.kept || 0} working • Removed ${r.removed || 0} dead`, true);
   const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); openDetail("providers","Providers & Models Hub"); }
   const el = document.getElementById("pruneStatus");
   if (el) el.textContent = `Verified all keys: ${r.kept || 0} active kept • ${r.removed || 0} dead keys removed!`;
@@ -4815,9 +5228,11 @@ window.onModelsLoaded = window.onProviderTested;
 function runProbePruneAll() {
   const el = document.getElementById("pruneStatus");
   if (el) el.textContent = "Probing all connected models & removing broken ones...";
+  JarvisProgressHud.show("Probing Connected Models", "Checking endpoints & cleaning broken model IDs...", 30);
   callBridge("probeAndPruneAllAsync");
 }
 window.onAllProbed = function(res) {
+  JarvisProgressHud.done(`Checked ${res.checked || 0} models • Pruned ${res.pruned || 0}`, true);
   const raw = callBridge("bootstrap"); if (raw) { state.providers = JSON.parse(raw).providers; updateComposerHeader(); openDetail("providers","Providers & Models Hub"); }
   const el = document.getElementById("pruneStatus");
   if (el) el.textContent = `Checked ${res.checked || 0} models • Removed ${res.pruned || 0} dead models!`;
@@ -5140,8 +5555,8 @@ function searchSkillsCatalogUi(kind, resetLimit) {
         </div>
       </div>
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
-        <button class="${isAct ? 'btn-ghost' : 'btn-ind'}" onclick='activateCatalogSkillUi(${JSON.stringify(it.i)}, ${JSON.stringify(it.k || "skill")})'>${isAct ? 'Activated ✅' : '⚡ Activate'}</button>
-        <button class="btn-ghost" onclick='useCatalogItemInChat(${JSON.stringify(it.i)}, ${JSON.stringify(it.n || it.i)}, ${JSON.stringify(it.k || "skill")})'>▶ Use in Chat</button>
+        <button class="${isAct ? 'btn-ghost' : 'btn-ind'}" onclick="${_regUiAction(() => activateCatalogSkillUi(it.i, it.k || 'skill'))}">${isAct ? 'Activated ✅' : '⚡ Activate'}</button>
+        <button class="btn-ghost" onclick="${_regUiAction(() => useCatalogItemInChat(it.i, it.n || it.i, it.k || 'skill'))}">▶ Use in Chat</button>
       </div>
     </div>`;
   }).join("");
@@ -5614,34 +6029,84 @@ function applyPetPrompt() {
   else setPetQuick("mist");
 }
 
-/* Cosmic Starry Night Canvas: Static 1x Stars/Moon + Ultra-Low-CPU Throttled Pet */
+/* Cosmic Starry Night Canvas: Animated Twinkling Stars + Meteors + Smooth Low-CPU Throttle + Pet */
 (function initCosmicCanvas() {
   const sc = document.getElementById("starBg"), sx = sc.getContext("2d");
   const pc = document.getElementById("inAppPetCanvas"), px = pc.getContext("2d");
-  const stars = Array.from({length: 72}, () => ({x: Math.random(), y: Math.random(), r: Math.random() * 1.5 + 0.35, a: 0.25 + Math.random() * 0.55}));
-  const bokeh = Array.from({length: 8}, () => ({x: Math.random(), y: Math.random(), r: Math.random() * 18 + 10}));
+  const lowCpu = (navigator.hardwareConcurrency || 4) <= 2;
+  const reduceMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const stars = Array.from({length: lowCpu ? 46 : 78}, (_, idx) => ({
+    x: Math.random(), y: Math.random(),
+    r: Math.random() * 1.6 + 0.35,
+    baseA: 0.25 + Math.random() * 0.55,
+    phase: Math.random() * 6.28,
+    spd: 0.8 + (idx % 5) * 0.35
+  }));
+  const bokeh = Array.from({length: lowCpu ? 4 : 8}, () => ({x: Math.random(), y: Math.random(), r: Math.random() * 20 + 12}));
+  let meteor = null;
+  let lastSkyTick = 0;
 
-  function drawSkyOnce() {
-    sc.width = innerWidth; sc.height = innerHeight;
+  function resizeSky() {
+    sc.width = innerWidth;
+    sc.height = innerHeight;
+  }
+  resizeSky();
+  addEventListener("resize", () => { resizeSky(); drawSkyFrame(performance.now()); });
+
+  function drawSkyFrame(now) {
+    if (!sx || !sc.width || !sc.height) return;
+    const t = now * 0.001;
     sx.clearRect(0, 0, sc.width, sc.height);
-    const mx = sc.width * 0.76, my = sc.height * 0.24, mr = 34;
+
+    // Subtle Nebula Glow & Crescent Moon
+    const mx = sc.width * 0.78, my = sc.height * 0.22, mr = 34;
     sx.save();
-    sx.fillStyle = "rgba(250, 214, 130, 0.22)";
+    sx.fillStyle = "rgba(34, 211, 238, 0.06)";
+    sx.beginPath(); sx.arc(sc.width * 0.24, sc.height * 0.32, Math.min(sc.width, sc.height) * 0.34, 0, Math.PI * 2); sx.fill();
+    sx.fillStyle = "rgba(99, 102, 241, 0.06)";
+    sx.beginPath(); sx.arc(sc.width * 0.76, sc.height * 0.72, Math.min(sc.width, sc.height) * 0.32, 0, Math.PI * 2); sx.fill();
+    sx.fillStyle = "rgba(250, 214, 130, 0.24)";
     sx.beginPath(); sx.arc(mx, my, mr, 0, Math.PI * 2); sx.fill();
     sx.globalCompositeOperation = "destination-out";
     sx.beginPath(); sx.arc(mx - 12, my - 8, mr * 0.88, 0, Math.PI * 2); sx.fill();
     sx.restore();
+
     bokeh.forEach(b => {
-      sx.fillStyle = "rgba(148, 163, 184, 0.05)";
+      sx.fillStyle = "rgba(148, 163, 184, 0.045)";
       sx.beginPath(); sx.arc(b.x * sc.width, b.y * sc.height, b.r, 0, Math.PI * 2); sx.fill();
     });
     stars.forEach(st => {
-      sx.fillStyle = `rgba(241,245,249,${st.a.toFixed(2)})`;
+      const tw = (lowCpu || reduceMotion) ? 1 : (0.65 + 0.35 * Math.sin(t * st.spd + st.phase));
+      sx.fillStyle = `rgba(241,245,249,${(st.baseA * tw).toFixed(2)})`;
       sx.beginPath(); sx.arc(st.x * sc.width, st.y * sc.height, st.r, 0, Math.PI * 2); sx.fill();
     });
+
+    if (!lowCpu && !reduceMotion) {
+      if (!meteor && Math.random() < 0.012) {
+        meteor = { x: Math.random() * sc.width * 0.75 + sc.width * 0.15, y: Math.random() * sc.height * 0.35, vx: -5.5, vy: 2.8, life: 1.0 };
+      }
+      if (meteor) {
+        const g = sx.createLinearGradient(meteor.x, meteor.y, meteor.x - meteor.vx * 14, meteor.y - meteor.vy * 14);
+        g.addColorStop(0, `rgba(56,189,248,${(0.9 * meteor.life).toFixed(2)})`);
+        g.addColorStop(1, "rgba(56,189,248,0)");
+        sx.strokeStyle = g; sx.lineWidth = 2;
+        sx.beginPath(); sx.moveTo(meteor.x, meteor.y); sx.lineTo(meteor.x - meteor.vx * 14, meteor.y - meteor.vy * 14); sx.stroke();
+        meteor.x += meteor.vx; meteor.y += meteor.vy; meteor.life -= 0.045;
+        if (meteor.life <= 0) meteor = null;
+      }
+    }
   }
-  drawSkyOnce();
-  addEventListener("resize", drawSkyOnce);
+  drawSkyFrame(performance.now());
+  if (!reduceMotion && !lowCpu) {
+    function skyLoop(now) {
+      if (!document.hidden && (now - lastSkyTick) >= 55) {
+        lastSkyTick = now;
+        drawSkyFrame(now);
+      }
+      requestAnimationFrame(skyLoop);
+    }
+    requestAnimationFrame(skyLoop);
+  }
 
   let drag = false;
   pc.addEventListener("touchstart", () => drag = true);
@@ -5734,7 +6199,7 @@ window.onExternalCoderThreadUpdated = function(tid) {
   } catch (e) {}
 };
 function capFirst(s) { return s ? s[0].toUpperCase() + s.slice(1) : ""; }
-function esc(s) { return String(s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;" }[c])); }
+function esc(s) { return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c])); }
 
 /* --- SOCIAL & 100x REELS AUTOMATION UI --- */
 let _socBatchCount = 30;
@@ -5786,7 +6251,7 @@ function refreshSocialView() {
           ${vSrc ? `<video controls playsinline preload="metadata" style="width:100%;max-height:200px;border-radius:10px;background:#000;margin-bottom:8px" src="${esc(vSrc)}"></video>` : ""}
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn-ind" style="padding:5px 11px;min-height:34px;font-size:12px" onclick="callBridge('triggerSocialUploadNowAsync','${esc(it.id)}')">Post Now</button>
-            ${it.video_path ? `<button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px" onclick="callBridge('exportArtifactToDownloads',${JSON.stringify(it.video_path)})">Save</button>` : ""}
+            ${it.video_path ? `<button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px" onclick="${_regUiAction(() => callBridge('exportArtifactToDownloads', it.video_path))}">Save</button>` : ""}
             <button class="btn-ghost" style="padding:5px 10px;min-height:34px;font-size:12px;color:#F87171" onclick="callBridge('deleteSocialPost','${esc(it.id)}');refreshSocialView()">Delete</button>
           </div>
         </div>`;
@@ -5854,20 +6319,23 @@ function renderSingleVideoChatUi() {
   const dur = Number((document.getElementById("socDurIn") || {}).value || 16);
   const m = document.getElementById("socGenMsg");
   if (m) m.textContent = "Rendering playable HD MP4 video & attaching to active chat...";
+  JarvisProgressHud.show("Rendering Motion Video", "Generating voiceover & crisp 1080p frames...", 28);
   callBridge("generateVideoForChatAsync", topic, refUrl, aspect, dur);
 }
 window.onVideoGeneratedForChat = function(res) {
   const m = document.getElementById("socGenMsg");
   if (!res || !res.ok) {
+    JarvisProgressHud.done((res && res.error) || "Render failed", false);
     if (m) m.textContent = (res && res.error) || "Render failed";
     return;
   }
+  JarvisProgressHud.done("Video Rendered & Attached to Chat!", true);
   if (m) m.textContent = "Video rendered cleanly! Sent to Chat.";
   switchView("chat");
   appendMessageDom({
     role: "assistant",
     content: `**Rendered Video Ready:** ${res.title || "JarvisOS Short"} (${res.duration_sec || 16}s)\n[JARVIS_MEDIA:${JSON.stringify(res)}]\n\nYou can play it right here, save to Downloads, or schedule it daily on Instagram & YouTube.`
-  });
+  }, true);
 };
 function generateSocialBatchUi() {
   const refUrl = (document.getElementById("socRefUrl").value || "").trim();
@@ -5879,15 +6347,23 @@ function generateSocialBatchUi() {
   const plats = readSelectedSocPlatforms();
   const m = document.getElementById("socGenMsg");
   if (m) m.textContent = `Planning & generating ${cnt}-day campaign (1/day at ${dTime})...`;
+  JarvisProgressHud.show(`Rendering ${cnt}-Day Campaign`, `Scheduling daily uploads at ${dTime}...`, 12);
   callBridge("generateSocialBatchAsync", topic, refUrl, cnt, dTime, plats, aspect, dur);
 }
 window.onSocialBatchProgress = function(p) {
   const m = document.getElementById("socGenMsg");
   if (m && p && p.message) m.textContent = `[${p.done || 0}/${p.total || 0}] ${p.message}`;
+  if (p && p.total) JarvisProgressHud.update(Math.max(10, Math.round(((p.done || 0) / p.total) * 100)), p.message || "Rendering...");
 };
 window.onSocialBatchReady = function(res) {
   const m = document.getElementById("socGenMsg");
-  if (m) m.textContent = res && res.ok ? `Scheduled ${res.scheduled_count} daily videos (${res.first_date} -> ${res.last_date} at ${res.daily_time})!` : ((res && res.error) || "Schedule error");
+  if (res && res.ok) {
+    JarvisProgressHud.done(`Scheduled ${res.scheduled_count} daily videos!`, true);
+    if (m) m.textContent = `Scheduled ${res.scheduled_count} daily videos (${res.first_date} -> ${res.last_date} at ${res.daily_time})!`;
+  } else {
+    JarvisProgressHud.done((res && res.error) || "Schedule error", false);
+    if (m) m.textContent = (res && res.error) || "Schedule error";
+  }
   refreshSocialView();
 };
 window.onSocialUploadDone = function(res) {
@@ -5917,6 +6393,7 @@ openDetail = function(id, title) {
   return _origOpenDetail(id, title);
 };
 
+setTimeout(() => dismissJarvisBootScreen(false), 1600);
 boot();
 </script>
 </body>

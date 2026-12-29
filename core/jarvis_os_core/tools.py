@@ -2446,6 +2446,7 @@ def call_kaggle_mcp(
         {"name": "kaggle_kernel_status", "description": "Check execution status of a Kaggle notebook", "inputSchema": {"type": "object", "properties": {"kernel_slug": {"type": "string"}}, "required": ["kernel_slug"]}},
         {"name": "kaggle_kernel_output", "description": "List output files of a finished Kaggle notebook", "inputSchema": {"type": "object", "properties": {"kernel_slug": {"type": "string"}}, "required": ["kernel_slug"]}},
         {"name": "kaggle_list_competitions", "description": "Search/list Kaggle competitions", "inputSchema": {"type": "object", "properties": {"search": {"type": "string"}, "page": {"type": "integer"}}}},
+        {"name": "kaggle_check_accounts", "description": "Test EVERY saved Kaggle KGAT_ token/kaggle.json safely (masked KGAT_***XXXX), returning live HTTP status, validity, and GPU/verification hints without guessing keys", "inputSchema": {"type": "object", "properties": {}}},
     ]
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "kaggle-mcp", "version": "8.4.5"}}}
@@ -2489,7 +2490,7 @@ def call_kaggle_mcp(
     base = "https://www.kaggle.com/api/v1"
 
     def _build_hdrs_and_user(tok_raw: str) -> tuple[dict[str, str], str]:
-        hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/8.4.6"}
+        hdrs = {"Accept": "application/json", "User-Agent": "JarvisOS/1.2.31"}
         k_user = ""
         if tok_raw.startswith("{"):
             try:
@@ -2515,6 +2516,64 @@ def call_kaggle_mcp(
         if len(pts) >= 2:
             return pts[0], pts[1]
         return k_user, (pts[0] if pts else "")
+
+    if t_name == "kaggle_check_accounts":
+        file_tokens: list[str] = []
+        for fpath in (Path.home() / ".kaggle" / "access_token", Path.home() / ".kaggle" / "kaggle.json"):
+            if fpath.is_file():
+                try:
+                    for ft in _split_tokens(fpath.read_text(encoding="utf-8", errors="ignore")):
+                        if ft and ft not in tok_candidates and ft not in file_tokens:
+                            file_tokens.append(ft)
+                except Exception:
+                    pass
+        all_check = [c for c in (tok_candidates + file_tokens) if c]
+        if not all_check:
+            return {"ok": False, "error": "No Kaggle tokens found in Vault, KAGGLE_API_TOKEN, or ~/.kaggle/access_token."}
+        report: list[dict[str, Any]] = []
+        for idx_c, raw_t in enumerate(all_check):
+            hdrs_c, k_u = _build_hdrs_and_user(raw_t)
+            raw_clean = raw_t.replace("\r", "").replace("\n", "").strip()
+            masked_t = f"kaggle.json({k_u})" if raw_clean.startswith("{") else (
+                (raw_clean[:5] + "***" + raw_clean[-4:]) if len(raw_clean) > 10 else "***"
+            )
+            st_comp = 0
+            comp_note = ""
+            try:
+                req_c = urllib.request.Request(f"{base}/competitions/list?page=1", headers=hdrs_c, method="GET")
+                with urllib.request.urlopen(req_c, timeout=timeout) as rc:
+                    st_comp = rc.status
+                    comp_note = "Authenticated (competitions/list OK)"
+            except urllib.error.HTTPError as he:
+                st_comp = he.code
+                comp_note = he.read().decode("utf-8", errors="replace")[:260]
+            except Exception as ex_c:
+                comp_note = str(ex_c)
+            st_kern = 0
+            kern_note = ""
+            try:
+                req_k = urllib.request.Request(f"{base}/kernels/list?page=1&group=profile", headers=hdrs_c, method="GET")
+                with urllib.request.urlopen(req_k, timeout=timeout) as rk:
+                    st_kern = rk.status
+                    kern_note = "Profile kernels accessible"
+            except urllib.error.HTTPError as he2:
+                st_kern = he2.code
+                kern_note = he2.read().decode("utf-8", errors="replace")[:260]
+            except Exception as ex_k:
+                kern_note = str(ex_k)
+            low_notes = f"{comp_note} {kern_note}".lower()
+            phone_blocked = ("phone" in low_notes and "verif" in low_notes) or ("unverified" in low_notes)
+            report.append({
+                "index": idx_c + 1,
+                "masked_token": masked_t,
+                "username": k_u,
+                "auth_valid": 200 <= st_comp < 300,
+                "competitions_status": st_comp,
+                "kernels_status": st_kern,
+                "phone_verification_blocked": phone_blocked,
+                "note": comp_note or kern_note,
+            })
+        return {"ok": True, "checked": len(report), "accounts": report}
 
     last_err: dict[str, Any] = {"ok": False, "error": "No Kaggle token configured"}
     for idx_tok, cand_tok in enumerate(tok_candidates):

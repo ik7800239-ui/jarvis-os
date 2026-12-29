@@ -14,7 +14,11 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.SweepGradient;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -71,6 +75,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     private WebView uiWeb;
     private GeckoBrowserEngine geckoBrowser;
     private FrameLayout rootFrame;
+    private JarvisBootSplashView nativeBootSplash;
     private FrameLayout bannerContainer;
     private LevelPlayAdsManager adsManager;
     private static volatile java.lang.ref.WeakReference<MainActivity> activeUiRef = new java.lang.ref.WeakReference<>(null);
@@ -204,6 +209,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 JarvisHotGate.injectExtensionsIntoWebView(MainActivity.this, db, view, url);
+                dismissNativeBootSplash();
             }
         });
         uiWeb.setWebChromeClient(new WebChromeClient() {
@@ -254,6 +260,10 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         bp.topMargin = (int) (116 * getResources().getDisplayMetrics().density);
         bp.bottomMargin = (int) (10 * getResources().getDisplayMetrics().density);
         rootFrame.addView(geckoBrowser.getView(), bp);
+        nativeBootSplash = new JarvisBootSplashView(this);
+        rootFrame.addView(nativeBootSplash, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        mainHandler.postDelayed(this::dismissNativeBootSplash, 1400);
 
         rootContainer.addView(rootFrame, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         bannerContainer = new FrameLayout(this);
@@ -323,6 +333,105 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         handleSharedChatIntent(intent);
         handleCoderTaskIntent(intent);
         handleCompanionSyncIntent(intent);
+    }
+
+    private void dismissNativeBootSplash() {
+        final JarvisBootSplashView sp = nativeBootSplash;
+        if (sp == null || sp.dismissed) return;
+        sp.dismissed = true;
+        mainHandler.post(() -> {
+            try {
+                sp.animate().alpha(0f).scaleX(1.06f).scaleY(1.06f).setDuration(320).withEndAction(() -> {
+                    sp.running = false;
+                    try { if (sp.getParent() != null) rootFrame.removeView(sp); } catch (Exception ignored) {}
+                    nativeBootSplash = null;
+                }).start();
+            } catch (Exception ignored) {
+                sp.running = false;
+                try { if (sp.getParent() != null) rootFrame.removeView(sp); } catch (Exception ignored2) {}
+                nativeBootSplash = null;
+            }
+        });
+    }
+
+    private static final class JarvisBootSplashView extends View {
+        volatile boolean running = true;
+        volatile boolean dismissed = false;
+        private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF oval = new RectF();
+        private final long startMs = System.currentTimeMillis();
+
+        JarvisBootSplashView(Context c) {
+            super(c);
+            pBg.setColor(Color.parseColor("#040814"));
+            pRing.setStyle(Paint.Style.STROKE);
+            pRing.setStrokeCap(Paint.Cap.ROUND);
+            pTxt.setColor(Color.parseColor("#E0F2FE"));
+            pTxt.setTextAlign(Paint.Align.CENTER);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            running = true;
+            postInvalidateOnAnimation();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            running = false;
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            canvas.drawRect(0, 0, w, h, pBg);
+            float cx = w * 0.5f;
+            float cy = h * 0.45f;
+            float d = getResources().getDisplayMetrics().density;
+            float sec = (System.currentTimeMillis() - startMs) / 1000f;
+            float ang = (sec * 165f) % 360f;
+            float r1 = 58f * d;
+            float r2 = 42f * d;
+
+            pGlow.setStyle(Paint.Style.FILL);
+            pGlow.setColor(Color.argb((int) (42 + 24 * Math.sin(sec * 5.0)), 34, 211, 238));
+            canvas.drawCircle(cx, cy, r1 * 1.18f, pGlow);
+
+            pRing.setStrokeWidth(3.2f * d);
+            pRing.setShader(new SweepGradient(cx, cy, new int[]{Color.TRANSPARENT, Color.parseColor("#22D3EE"), Color.parseColor("#818CF8")}, null));
+            canvas.save();
+            canvas.rotate(ang, cx, cy);
+            oval.set(cx - r1, cy - r1, cx + r1, cy + r1);
+            canvas.drawArc(oval, 0, 250, false, pRing);
+            canvas.restore();
+
+            pRing.setShader(null);
+            pRing.setStrokeWidth(2.4f * d);
+            pRing.setColor(Color.parseColor("#818CF8"));
+            canvas.save();
+            canvas.rotate(-ang * 1.35f, cx, cy);
+            oval.set(cx - r2, cy - r2, cx + r2, cy + r2);
+            canvas.drawArc(oval, 25, 190, false, pRing);
+            canvas.restore();
+
+            pGlow.setColor(Color.parseColor("#22D3EE"));
+            canvas.drawCircle(cx, cy, 8f * d + 2f * d * (float) Math.sin(sec * 6.5), pGlow);
+            pTxt.setTextSize(17f * d);
+            pTxt.setFakeBoldText(true);
+            canvas.drawText("JARVIS OS", cx, cy + r1 + 36f * d, pTxt);
+
+            if (running && !dismissed) {
+                postInvalidateOnAnimation();
+            }
+        }
     }
 
     private void syncLegacyAliasComponent() {

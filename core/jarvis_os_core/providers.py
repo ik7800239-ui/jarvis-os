@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +29,209 @@ class ProviderError(RuntimeError):
 
 def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
+
+
+_XML_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_TC_BLOCK_RE = re.compile(r"<tool_call>\s*([\s\S]*?)(?:</tool_call>|$)", re.IGNORECASE)
+_FN_BLOCK_RE = re.compile(r"<function=([a-zA-Z0-9_.:-]+)>\s*([\s\S]*?)(?:</function>|$)", re.IGNORECASE)
+_PARAM_TAG_RE = re.compile(r"<parameter=([a-zA-Z0-9_.:-]+)>\s*([\s\S]*?)(?:</parameter>|(?=<parameter=)|$)", re.IGNORECASE)
+_INVOKE_BLOCK_RE = re.compile(r"<invoke\s+name=[\"']([a-zA-Z0-9_.:-]+)[\"'][^>]*>([\s\S]*?)(?:</invoke>|$)", re.IGNORECASE)
+_INVOKE_PARAM_RE = re.compile(r"<parameter\s+name=[\"']([^\"']+)[\"'][^>]*>([\s\S]*?)</parameter>", re.IGNORECASE)
+_STRAY_TOOL_XML_RE = re.compile(r"</?(?:tool_call|function(?:=[^>]+)?|parameter(?:=[^>]+)?|invoke(?:\s+[^>]*)?)>", re.IGNORECASE)
+
+_JSON_TYPED_ARGS = {"arguments", "args", "params", "headers", "scenes", "edits", "parameters"}
+_INT_TYPED_ARGS = {"timeout_sec", "count", "start_line", "end_line", "aspect", "duration_sec", "limit", "max_results", "page"}
+_BOOL_TYPED_ARGS = {"background", "raw", "schedule_daily", "launch", "mine", "enable_gpu", "enable_internet"}
+
+
+def _coerce_xml_arg(key: str, raw_val: str) -> Any:
+    val = html.unescape(raw_val or "").strip()
+    if key in _JSON_TYPED_ARGS and (val.startswith("{") or val.startswith("[")):
+        try:
+            return json.loads(val)
+        except Exception:
+            return val
+    if key in _INT_TYPED_ARGS:
+        try:
+            return int(val)
+        except Exception:
+            return val
+    if key in _BOOL_TYPED_ARGS:
+        low = val.lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return val
+
+
+def _strip_xml_outside_fences(text: str) -> str:
+    s = str(text or "")
+    if "<tool_call" not in s.lower() and "<function=" not in s.lower() and "<invoke " not in s.lower():
+        return s
+    fences: list[str] = []
+
+    def _hold(m: re.Match[str]) -> str:
+        fences.append(m.group(0))
+        return f"\u0000FENCE_{len(fences) - 1}\u0000"
+
+    masked = _XML_FENCE_RE.sub(_hold, s)
+    masked = _TC_BLOCK_RE.sub("", masked)
+    masked = _FN_BLOCK_RE.sub("", masked)
+    masked = _INVOKE_BLOCK_RE.sub("", masked)
+    masked = _STRAY_TOOL_XML_RE.sub("", masked)
+    for idx, f in enumerate(fences):
+        masked = masked.replace(f"\u0000FENCE_{idx}\u0000", f)
+    return re.sub(r"\n{3,}", "\n\n", masked).strip()
+
+
+def strip_inline_tool_xml(text: str) -> str:
+    """Remove stray inline XML tool-call syntax outside code fences."""
+    return _strip_xml_outside_fences(text)
+
+
+def extract_inline_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse XML/JSON `<tool_call>`, `<function=...>`, or `<invoke>` blocks emitted inside plain text."""
+    s = str(text or "")
+    if not s or ("<tool_call" not in s.lower() and "<function=" not in s.lower() and "<invoke " not in s.lower()):
+        return s.strip(), []
+
+    fences: list[str] = []
+
+    def _hold(m: re.Match[str]) -> str:
+        fences.append(m.group(0))
+        return f"\u0000FENCE_{len(fences) - 1}\u0000"
+
+    work = _XML_FENCE_RE.sub(_hold, s)
+    found: list[dict[str, Any]] = []
+
+    def _parse_fn_body(fn_name: str, inner: str) -> dict[str, Any] | None:
+        name_clean = fn_name.strip()
+        if not name_clean:
+            return None
+        args_obj: dict[str, Any] = {}
+        param_matches = list(_PARAM_TAG_RE.finditer(inner or ""))
+        if param_matches:
+            for pm in param_matches:
+                pk = pm.group(1).strip()
+                pv = pm.group(2)
+                if pv.startswith("\n"):
+                    pv = pv[1:]
+                if pv.endswith("\n"):
+                    pv = pv[:-1]
+                args_obj[pk] = _coerce_xml_arg(pk, pv)
+        else:
+            raw_inner = (inner or "").strip()
+            if raw_inner.startswith("{") and raw_inner.endswith("}"):
+                try:
+                    parsed = json.loads(raw_inner)
+                    if isinstance(parsed, dict):
+                        args_obj = parsed
+                except Exception:
+                    args_obj = {"_parse_error": f"Malformed JSON arguments in <function={name_clean}>"}
+        return {"id": f"xml_{len(found)}", "name": name_clean, "arguments": args_obj}
+
+    def _handle_tc(m: re.Match[str]) -> str:
+        inner = (m.group(1) or "").strip()
+        fn_m = _FN_BLOCK_RE.search(inner)
+        if fn_m:
+            tc = _parse_fn_body(fn_m.group(1), fn_m.group(2))
+            if tc:
+                found.append(tc)
+                return ""
+        inv_m = _INVOKE_BLOCK_RE.search(inner)
+        if inv_m:
+            args_obj = {pm.group(1).strip(): _coerce_xml_arg(pm.group(1).strip(), pm.group(2)) for pm in _INVOKE_PARAM_RE.finditer(inv_m.group(2))}
+            found.append({"id": f"xml_{len(found)}", "name": inv_m.group(1).strip(), "arguments": args_obj})
+            return ""
+        if inner.startswith("{"):
+            try:
+                j = json.loads(inner)
+                if isinstance(j, dict) and j.get("name"):
+                    raw_a = j.get("arguments", j.get("args", j.get("parameters", {})))
+                    if isinstance(raw_a, str):
+                        raw_a = json.loads(raw_a) if raw_a.strip().startswith("{") else {}
+                    found.append({"id": str(j.get("id") or f"xml_{len(found)}"), "name": str(j["name"]), "arguments": raw_a if isinstance(raw_a, dict) else {}})
+                    return ""
+            except Exception:
+                pass
+        return ""
+
+    work = _TC_BLOCK_RE.sub(_handle_tc, work)
+
+    def _handle_bare_fn(m: re.Match[str]) -> str:
+        tc = _parse_fn_body(m.group(1), m.group(2))
+        if tc:
+            found.append(tc)
+            return ""
+        return m.group(0)
+
+    work = _FN_BLOCK_RE.sub(_handle_bare_fn, work)
+
+    def _handle_invoke(m: re.Match[str]) -> str:
+        args_obj = {pm.group(1).strip(): _coerce_xml_arg(pm.group(1).strip(), pm.group(2)) for pm in _INVOKE_PARAM_RE.finditer(m.group(2))}
+        found.append({"id": f"xml_{len(found)}", "name": m.group(1).strip(), "arguments": args_obj})
+        return ""
+
+    work = _INVOKE_BLOCK_RE.sub(_handle_invoke, work)
+    work = _STRAY_TOOL_XML_RE.sub("", work)
+    for idx, f in enumerate(fences):
+        work = work.replace(f"\u0000FENCE_{idx}\u0000", f)
+    return re.sub(r"\n{3,}", "\n\n", work).strip(), found
+
+
+def repair_and_sanitize_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Clean stray XML tool-call text from history and repair orphan tool_calls without tool responses."""
+    cleaned: list[dict[str, Any]] = []
+    n = len(msgs)
+    i = 0
+    while i < n:
+        m = dict(msgs[i])
+        role = m.get("role", "user")
+        if role == "assistant":
+            orig_c = str(m.get("content") or "")
+            new_c = strip_inline_tool_xml(orig_c)
+            tcs = list(m.get("tool_calls") or [])
+            if tcs:
+                # Inspect following tool response(s) to avoid HTTP 400 orphan tool_call_id errors
+                next_trs: list[dict[str, Any]] = []
+                if i + 1 < n and (msgs[i + 1].get("role") == "tool" or msgs[i + 1].get("tool_results")):
+                    next_trs = list(msgs[i + 1].get("tool_results") or [])
+                if not next_trs:
+                    # Drop orphan tool_calls cleanly so providers never reject the sequence
+                    m["tool_calls"] = []
+                    if not new_c:
+                        new_c = "[Interrupted tool step]"
+                    m["content"] = new_c
+                    cleaned.append(m)
+                    i += 1
+                    continue
+                done_ids = {str(tr.get("id") or "") for tr in next_trs if tr.get("id")}
+                if len(next_trs) < len(tcs):
+                    for idx, tc in enumerate(tcs):
+                        tid = str(tc.get("id") or f"tc_{idx}")
+                        if tid not in done_ids:
+                            next_trs.append({"id": tid, "name": tc.get("name", "tool"), "output": '{"ok":false,"error":"Cancelled before completion"}'})
+                m["content"] = new_c
+                m["tool_calls"] = tcs
+                cleaned.append(m)
+                tr_msg = dict(msgs[i + 1])
+                tr_msg["tool_results"] = next_trs
+                cleaned.append(tr_msg)
+                i += 2
+                continue
+            if orig_c and not new_c:
+                new_c = "[Prior turn tool XML cleaned]"
+            m["content"] = new_c
+            cleaned.append(m)
+        elif role == "tool" or m.get("tool_results"):
+            # Skip unattached tool result rows
+            if cleaned and cleaned[-1].get("role") == "assistant" and cleaned[-1].get("tool_calls"):
+                cleaned.append(m)
+        else:
+            cleaned.append(m)
+        i += 1
+    return cleaned
 
 
 def fit_context_window(
@@ -80,6 +285,7 @@ def fit_context_window(
         selected_recent.append({**msg, "content": content})
 
     selected_recent.reverse()
+    selected_recent = repair_and_sanitize_messages(selected_recent)
     if header_blocks and len(selected_recent) < len(canonical_messages):
         omitted = len(canonical_messages) - len(selected_recent)
         header_blocks.append(f"[Resumed seamlessly across {omitted} earlier turns — zero context lost]")
@@ -397,6 +603,7 @@ class ProviderClient:
 
         proto = provider.get("protocol", "openai")
         base = provider["base_url"].rstrip("/")
+        canonical_messages = repair_and_sanitize_messages(canonical_messages)
 
         auth_attempts: list[tuple[str, str]] = [(auth_kind, token)]
         if auth_kind == "api_key":
@@ -484,8 +691,37 @@ class ProviderClient:
         try:
             _, body, latency = self._http_json(f"{base_url}/chat/completions", method="POST", payload=payload, headers=headers)
         except ProviderError as err:
-            msg_low = str(err).lower()
-            if err.status_code == 400 and ("tool" in msg_low or "reasoning" in msg_low or "unsupported" in msg_low) and ("tools" in payload or "reasoning_effort" in payload):
+            msg_str = str(err)
+            msg_low = msg_str.lower()
+            # Rescue Groq/OpenAI `tool_use_failed` with `failed_generation` directly before retrying or failing over
+            if err.status_code == 400 and ("tool_use_failed" in msg_low or "failed_generation" in msg_low):
+                m_fg = re.search(r"['\"]failed_generation['\"]\s*:\s*(['\"])([\s\S]*?)\1(?:\s*,|\s*\})", msg_str)
+                if not m_fg and "failed_generation" in msg_str:
+                    _, fg_tcs = extract_inline_tool_calls(msg_str)
+                elif m_fg:
+                    fg_raw = m_fg.group(2).replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
+                    _, fg_tcs = extract_inline_tool_calls(fg_raw)
+                else:
+                    fg_tcs = []
+                if fg_tcs:
+                    return {
+                        "content": "",
+                        "thought": "",
+                        "tool_calls": fg_tcs,
+                        "tokens_in": 0,
+                        "tokens_out": 0,
+                        "latency_ms": 0,
+                    }
+                raise
+            is_unsupported_tools = (
+                (err.status_code == 413)
+                or (err.status_code == 400 and (
+                    "not support" in msg_low or "unsupported" in msg_low
+                    or "reasoning" in msg_low or "unrecognized request argument" in msg_low
+                    or "too large" in msg_low
+                ))
+            )
+            if is_unsupported_tools and ("tools" in payload or "reasoning_effort" in payload):
                 fallback_payload = {"model": model_id, "messages": oai_msgs, "temperature": 0.25}
                 _, body, latency = self._http_json(f"{base_url}/chat/completions", method="POST", payload=fallback_payload, headers=headers)
             else:
@@ -503,9 +739,14 @@ class ProviderClient:
             if not isinstance(args, dict):
                 args = {"_parse_error": "Arguments must be a JSON object"}
             tcs.append({"id": raw_tc.get("id") or f"tc_{idx}", "name": fn.get("name", ""), "arguments": args})
+        content_txt = message.get("content") or ""
+        if not tcs and content_txt:
+            content_txt, tcs = extract_inline_tool_calls(content_txt)
+        else:
+            content_txt = strip_inline_tool_xml(content_txt)
         usage = body.get("usage", {})
         return {
-            "content": message.get("content") or "",
+            "content": content_txt,
             "thought": message.get("reasoning_content") or "",
             "tool_calls": tcs,
             "tokens_in": int(usage.get("prompt_tokens", 0)),
@@ -583,8 +824,13 @@ class ProviderClient:
                 fc = p["functionCall"]
                 tcs.append({"id": f"gem_{idx}", "name": fc.get("name", ""), "arguments": fc.get("args", {})})
         usage = body.get("usageMetadata", {})
+        gem_content = "\n".join(text_parts).strip()
+        if not tcs and gem_content:
+            gem_content, tcs = extract_inline_tool_calls(gem_content)
+        else:
+            gem_content = strip_inline_tool_xml(gem_content)
         return {
-            "content": "\n".join(text_parts).strip(),
+            "content": gem_content,
             "thought": "\n".join(thought_parts).strip(),
             "tool_calls": tcs,
             "tokens_in": int(usage.get("promptTokenCount", 0)),
@@ -639,8 +885,13 @@ class ProviderClient:
             elif btype == "tool_use":
                 tcs.append({"id": blk.get("id", ""), "name": blk.get("name", ""), "arguments": blk.get("input", {})})
         usage = body.get("usage", {})
+        anth_content = "\n".join(text_parts).strip()
+        if not tcs and anth_content:
+            anth_content, tcs = extract_inline_tool_calls(anth_content)
+        else:
+            anth_content = strip_inline_tool_xml(anth_content)
         return {
-            "content": "\n".join(text_parts).strip(),
+            "content": anth_content,
             "thought": "\n".join(thought_parts).strip(),
             "tool_calls": tcs,
             "tokens_in": int(usage.get("input_tokens", 0)),

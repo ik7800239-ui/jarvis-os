@@ -303,7 +303,7 @@ public class AgentNativeEngine {
                     os.write(bodyJson.getBytes(StandardCharsets.UTF_8));
                 }
             }
-            if (cancelled) throw new IllegalStateException("Stopped by user");
+            if (honorCancel && cancelled) throw new IllegalStateException("Stopped by user");
             int code = conn.getResponseCode();
             InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
             StringBuilder sb = new StringBuilder();
@@ -311,7 +311,7 @@ public class AgentNativeEngine {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = br.readLine()) != null) {
-                        if (cancelled) throw new IllegalStateException("Stopped by user");
+                        if (honorCancel && cancelled) throw new IllegalStateException("Stopped by user");
                         sb.append(line).append('\n');
                     }
                 }
@@ -914,7 +914,20 @@ public class AgentNativeEngine {
             String activeAgent = db.getSetting("active_agent", "antigravity");
             String activeProvider = thread.optString("active_provider", "auto");
             String activeModel = thread.optString("active_model", "auto");
-            boolean wantsToolsNow = needsActionTools(userText, !this.activeTurnMedia.isEmpty());
+            boolean hasActionHistory = false;
+            try {
+                JSONArray prevMsgs = db.getMessages(threadId);
+                hasActionHistory = prevMsgs.length() >= 3;
+                for (int pi = Math.max(0, prevMsgs.length() - 10); pi < prevMsgs.length(); pi++) {
+                    JSONObject pm = prevMsgs.optJSONObject(pi);
+                    if (pm != null && ((pm.optJSONArray("tool_calls") != null && pm.optJSONArray("tool_calls").length() > 0)
+                            || (pm.optJSONArray("tool_results") != null && pm.optJSONArray("tool_results").length() > 0))) {
+                        hasActionHistory = true;
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {}
+            boolean wantsToolsNow = needsActionTools(userText, !this.activeTurnMedia.isEmpty(), hasActionHistory);
             boolean explicitVerifyAsk = containsExplicitVerifyRequest(userText);
 
             boolean autoSwitch = "1".equals(db.getSetting("auto_switch_enabled", "1"));
@@ -1003,7 +1016,7 @@ public class AgentNativeEngine {
                                 .put("text", "Self-Verify Gate: checking edits before finalizing..."));
                         continue;
                     }
-                    finalText = llmRes.optString("content", "");
+                    finalText = stripInlineToolXml(llmRes.optString("content", ""));
                     break;
                 }
                 for (int vi = 0; vi < tcs.length(); vi++) {
@@ -1092,6 +1105,7 @@ public class AgentNativeEngine {
                 db.saveTaskCheckpoint(threadId, storedUserText, "Continuing...", "Executed " + completedSteps.size() + " steps", completedSteps, editedFiles);
             }
 
+            finalText = stripInlineToolXml(finalText);
             if (cancelled && finalText.isEmpty()) finalText = "[Stopped by user — checkpoint saved cleanly]";
             if (finalText.isEmpty() && uiSteps.length() > 0) finalText = "Completed " + uiSteps.length() + " tool steps.";
 
@@ -1245,6 +1259,7 @@ public class AgentNativeEngine {
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
                 "(4) ON-DEMAND TOOL & VERIFY DISCIPLINE: You are aware tools, 13,990+ skills & 26,888+ MCPs exist, but do NOT eagerly analyze projects, verify files, or call heavy tools automatically unless the user explicitly asks you to analyze, verify, inspect, fix, build, search, browse, generate media, or run commands! When the user asks a normal question or chats, answer directly and concisely. When tools ARE requested, call `use_skill_plugin` or `mcp_call` directly without asking user to toggle Settings! " +
+                "(4b) NATIVE TOOL & CREDENTIAL HONESTY RULES (CRITICAL): NEVER write raw XML `<tool_call>`, `<function=...>`, `<parameter=...>`, or `<invoke>` tags as plain assistant text — ALWAYS execute native function calls! AND NEVER guess, extrapolate, or invent masked/redacted tokens (e.g. `KGAT_***e668` -> NEVER invent hex digits like `KGAT_01953c...`). To check stored Kaggle tokens or phone verification status, ALWAYS execute `mcp_call(server_id='kaggle', tool_name='kaggle_check_accounts')` or `run_command` reading `~/.kaggle/access_token` / Vault, and report ONLY directly observed values. " +
                 "(5) Chat Deliverables, Interactive Design Choices, Inline Video & Watermark Clean: when the user asks for UI, website, poster, logo, thumbnail, theme, or visual style options, include `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"Why it fits\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff'>...</div>\",\"prompt_patch\":\"Use Design Name style\"}]]` with 2-3 visual cards so the user can pick cleanly in chat. Whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/PixVerse/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
                 "If user describes realistic scenes, characters, cinematics, stories, or avatars (and AI Video keys/MCPs exist), pass `video_engine='auto_cascade'` (or specific engine `kie_video`/`wireflow_video`/`minimax_video`/`replicate_video`/`eachlabs_video`/`fal_video`/`mcp_video`) WITH rich scene-by-scene English visual prompts in `scenes[].visual` (3+ distinct cuts, continuous Hinglish/English monologue). " +
@@ -1304,10 +1319,22 @@ public class AgentNativeEngine {
     }
 
     private boolean needsActionTools(String userText, boolean hasAttachments) {
+        return needsActionTools(userText, hasAttachments, false);
+    }
+
+    private boolean needsActionTools(String userText, boolean hasAttachments, boolean hasActionHistory) {
         if (hasAttachments) return true;
-        String low = (userText == null ? "" : userText).toLowerCase(Locale.US);
+        String low = (userText == null ? "" : userText).toLowerCase(Locale.US).trim();
         if (low.contains("http://") || low.contains("https://") || low.contains("/sdcard") || low.contains("~/")) return true;
         if (low.matches(".*\\.(py|js|ts|java|json|html|css|md|txt|sh|apk)\\b.*")) return true;
+        if (hasActionHistory && low.length() <= 36) {
+            String[] followups = {"kya", "kyu", "kyun", "kaise", "kiske", "dikha", "dikhao", "bata", "batao", "haan", "ha", "yes", "ok", "retry", "phir", "dobara", "status"};
+            String[] words = low.split("\\s+");
+            for (String f : followups) {
+                if (f.equals(low)) return true;
+                for (String w : words) if (f.equals(w)) return true;
+            }
+        }
         String[] triggers = {
             "analyze", "analyse", "verify", "check", "inspect", "audit", "debug", "fix", "build", "create",
             "edit", "write", "update", "delete", "remove", "run", "cmd", "command", "terminal", "shell",
@@ -1458,6 +1485,185 @@ public class AgentNativeEngine {
         }
     }
 
+    private static final Pattern XML_FENCE_RX = Pattern.compile("```[\\s\\S]*?```");
+    private static final Pattern XML_TC_RX = Pattern.compile("(?is)<tool_call>\\s*([\\s\\S]*?)(?:</tool_call>|$)");
+    private static final Pattern XML_FN_RX = Pattern.compile("(?is)<function=([a-zA-Z0-9_.:-]+)>\\s*([\\s\\S]*?)(?:</function>|$)");
+    private static final Pattern XML_PARAM_RX = Pattern.compile("(?is)<parameter=([a-zA-Z0-9_.:-]+)>\\s*([\\s\\S]*?)(?:</parameter>|(?=<parameter=)|$)");
+    private static final Pattern XML_INVOKE_RX = Pattern.compile("(?is)<invoke\\s+name=[\"']([a-zA-Z0-9_.:-]+)[\"'][^>]*>([\\s\\S]*?)(?:</invoke>|$)");
+    private static final Pattern XML_INVOKE_PARAM_RX = Pattern.compile("(?is)<parameter\\s+name=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</parameter>");
+    private static final Pattern XML_STRAY_TAG_RX = Pattern.compile("(?is)</?(?:tool_call|function(?:=[^>]+)?|parameter(?:=[^>]+)?|invoke(?:\\s+[^>]*)?)>");
+    private static final Set<String> JSON_TYPED_ARGS = new HashSet<>(Arrays.asList("arguments", "args", "params", "headers", "scenes", "edits", "parameters"));
+    private static final Set<String> INT_TYPED_ARGS = new HashSet<>(Arrays.asList("timeout_sec", "count", "start_line", "end_line", "aspect", "duration_sec", "limit", "max_results", "page"));
+    private static final Set<String> BOOL_TYPED_ARGS = new HashSet<>(Arrays.asList("background", "raw", "schedule_daily", "launch", "mine", "enable_gpu", "enable_internet"));
+
+    private static void putCoercedXmlArg(JSONObject obj, String key, String rawVal) {
+        if (obj == null || key == null || key.isEmpty()) return;
+        String val = rawVal == null ? "" : rawVal
+                .replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'")
+                .replace("&amp;", "&").trim();
+        try {
+            if (JSON_TYPED_ARGS.contains(key)) {
+                if (val.startsWith("{")) { obj.put(key, new JSONObject(val)); return; }
+                if (val.startsWith("[")) { obj.put(key, new JSONArray(val)); return; }
+            }
+            if (INT_TYPED_ARGS.contains(key)) {
+                try { obj.put(key, Integer.parseInt(val)); return; } catch (Exception ignored) {}
+            }
+            if (BOOL_TYPED_ARGS.contains(key)) {
+                if ("true".equalsIgnoreCase(val) || "1".equals(val)) { obj.put(key, true); return; }
+                if ("false".equalsIgnoreCase(val) || "0".equals(val)) { obj.put(key, false); return; }
+            }
+            obj.put(key, val);
+        } catch (Exception ignored) {
+            try { obj.put(key, val); } catch (Exception ignored2) {}
+        }
+    }
+
+    private static JSONObject parseXmlFunctionBody(String fnName, String inner) {
+        try {
+            String cleanName = fnName == null ? "" : fnName.trim();
+            if (cleanName.isEmpty()) return null;
+            JSONObject argsObj = new JSONObject();
+            Matcher pm = XML_PARAM_RX.matcher(inner == null ? "" : inner);
+            boolean matchedAny = false;
+            while (pm.find()) {
+                matchedAny = true;
+                String pk = pm.group(1) == null ? "" : pm.group(1).trim();
+                String pv = pm.group(2) == null ? "" : pm.group(2);
+                if (pv.startsWith("\n")) pv = pv.substring(1);
+                if (pv.endsWith("\n")) pv = pv.substring(0, pv.length() - 1);
+                putCoercedXmlArg(argsObj, pk, pv);
+            }
+            if (!matchedAny) {
+                String trimmed = inner == null ? "" : inner.trim();
+                if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                    try { argsObj = new JSONObject(trimmed); }
+                    catch (Exception ex) { argsObj.put("_parse_error", "Malformed JSON arguments in <function=" + cleanName + ">"); }
+                }
+            }
+            return new JSONObject().put("name", cleanName).put("arguments", argsObj);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String stripInlineToolXml(String text) {
+        String s = text == null ? "" : text;
+        if (s.isEmpty()) return "";
+        String low = s.toLowerCase(Locale.US);
+        if (!low.contains("<tool_call") && !low.contains("<function=") && !low.contains("<invoke ") && !low.contains("<parameter=")) {
+            return s.trim();
+        }
+        List<String> fences = new ArrayList<>();
+        Matcher fm = XML_FENCE_RX.matcher(s);
+        StringBuffer sbF = new StringBuffer();
+        while (fm.find()) {
+            String token = "\u0000FENCE_" + fences.size() + "\u0000";
+            fences.add(fm.group(0));
+            fm.appendReplacement(sbF, Matcher.quoteReplacement(token));
+        }
+        fm.appendTail(sbF);
+        String work = sbF.toString();
+        work = XML_TC_RX.matcher(work).replaceAll("");
+        work = XML_FN_RX.matcher(work).replaceAll("");
+        work = XML_INVOKE_RX.matcher(work).replaceAll("");
+        work = XML_STRAY_TAG_RX.matcher(work).replaceAll("");
+        for (int i = 0; i < fences.size(); i++) {
+            work = work.replace("\u0000FENCE_" + i + "\u0000", fences.get(i));
+        }
+        return work.replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    private static String extractInlineToolCalls(String text, JSONArray outTcs) {
+        String s = text == null ? "" : text;
+        if (s.isEmpty()) return "";
+        String low = s.toLowerCase(Locale.US);
+        if (!low.contains("<tool_call") && !low.contains("<function=") && !low.contains("<invoke ")) {
+            return s.trim();
+        }
+        List<String> fences = new ArrayList<>();
+        Matcher fm = XML_FENCE_RX.matcher(s);
+        StringBuffer sbF = new StringBuffer();
+        while (fm.find()) {
+            String token = "\u0000FENCE_" + fences.size() + "\u0000";
+            fences.add(fm.group(0));
+            fm.appendReplacement(sbF, Matcher.quoteReplacement(token));
+        }
+        fm.appendTail(sbF);
+        String work = sbF.toString();
+
+        Matcher mTc = XML_TC_RX.matcher(work);
+        StringBuffer sb1 = new StringBuffer();
+        while (mTc.find()) {
+            String inner = mTc.group(1) == null ? "" : mTc.group(1).trim();
+            boolean handled = false;
+            Matcher mFn = XML_FN_RX.matcher(inner);
+            if (mFn.find()) {
+                JSONObject tc = parseXmlFunctionBody(mFn.group(1), mFn.group(2));
+                if (tc != null) {
+                    try { tc.put("id", "xml_" + outTcs.length()); outTcs.put(tc); handled = true; } catch (Exception ignored) {}
+                }
+            } else {
+                Matcher mInv = XML_INVOKE_RX.matcher(inner);
+                if (mInv.find()) {
+                    try {
+                        JSONObject aObj = new JSONObject();
+                        Matcher pm = XML_INVOKE_PARAM_RX.matcher(mInv.group(2) == null ? "" : mInv.group(2));
+                        while (pm.find()) putCoercedXmlArg(aObj, pm.group(1), pm.group(2));
+                        outTcs.put(new JSONObject().put("id", "xml_" + outTcs.length()).put("name", mInv.group(1).trim()).put("arguments", aObj));
+                        handled = true;
+                    } catch (Exception ignored) {}
+                } else if (inner.startsWith("{")) {
+                    try {
+                        JSONObject j = new JSONObject(inner);
+                        String jName = j.optString("name", "");
+                        if (!jName.isEmpty()) {
+                            Object rawA = j.has("arguments") ? j.get("arguments") : (j.has("args") ? j.get("args") : j.opt("parameters"));
+                            JSONObject aObj = rawA instanceof JSONObject ? (JSONObject) rawA
+                                    : (rawA instanceof String && ((String) rawA).trim().startsWith("{") ? new JSONObject(((String) rawA).trim()) : new JSONObject());
+                            outTcs.put(new JSONObject().put("id", j.optString("id", "xml_" + outTcs.length())).put("name", jName).put("arguments", aObj));
+                            handled = true;
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            mTc.appendReplacement(sb1, handled ? "" : "");
+        }
+        mTc.appendTail(sb1);
+        work = sb1.toString();
+
+        Matcher mBareFn = XML_FN_RX.matcher(work);
+        StringBuffer sb2 = new StringBuffer();
+        while (mBareFn.find()) {
+            JSONObject tc = parseXmlFunctionBody(mBareFn.group(1), mBareFn.group(2));
+            if (tc != null) {
+                try { tc.put("id", "xml_" + outTcs.length()); outTcs.put(tc); } catch (Exception ignored) {}
+            }
+            mBareFn.appendReplacement(sb2, "");
+        }
+        mBareFn.appendTail(sb2);
+        work = sb2.toString();
+
+        Matcher mBareInv = XML_INVOKE_RX.matcher(work);
+        StringBuffer sb3 = new StringBuffer();
+        while (mBareInv.find()) {
+            try {
+                JSONObject aObj = new JSONObject();
+                Matcher pm = XML_INVOKE_PARAM_RX.matcher(mBareInv.group(2) == null ? "" : mBareInv.group(2));
+                while (pm.find()) putCoercedXmlArg(aObj, pm.group(1), pm.group(2));
+                outTcs.put(new JSONObject().put("id", "xml_" + outTcs.length()).put("name", mBareInv.group(1).trim()).put("arguments", aObj));
+            } catch (Exception ignored) {}
+            mBareInv.appendReplacement(sb3, "");
+        }
+        mBareInv.appendTail(sb3);
+        work = XML_STRAY_TAG_RX.matcher(sb3.toString()).replaceAll("");
+        for (int i = 0; i < fences.size(); i++) {
+            work = work.replace("\u0000FENCE_" + i + "\u0000", fences.get(i));
+        }
+        return work.replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
     private JSONArray fitHistory(JSONArray raw, int maxKeep, JSONObject cp) throws JSONException {
         int start = Math.max(0, raw.length() - maxKeep);
         // Never start mid-tool response cleanly
@@ -1469,8 +1675,64 @@ public class AgentNativeEngine {
             out.put(new JSONObject().put("role", "user").put("content",
                     "[CHECKPOINT DIGEST] Goal: " + cp.optString("goal") + " | Digest: " + cp.optString("rolling_digest") + " | Step: " + cp.optString("pending_step")));
         }
-        for (int i = start; i < raw.length(); i++) {
-            out.put(raw.getJSONObject(i));
+        int i = start;
+        while (i < raw.length()) {
+            JSONObject orig = raw.getJSONObject(i);
+            JSONObject m = new JSONObject(orig.toString());
+            String role = m.optString("role", "user");
+            if ("assistant".equals(role)) {
+                String origC = m.optString("content", "");
+                String cleanC = stripInlineToolXml(origC);
+                JSONArray tcs = m.optJSONArray("tool_calls");
+                if (tcs != null && tcs.length() > 0) {
+                    JSONArray nextTrs = null;
+                    if (i + 1 < raw.length()) {
+                        JSONObject nxt = raw.getJSONObject(i + 1);
+                        if ("tool".equals(nxt.optString("role")) || (nxt.optJSONArray("tool_results") != null && nxt.optJSONArray("tool_results").length() > 0)) {
+                            nextTrs = new JSONObject(nxt.toString()).optJSONArray("tool_results");
+                        }
+                    }
+                    if (nextTrs == null || nextTrs.length() == 0) {
+                        m.remove("tool_calls");
+                        m.put("content", cleanC.isEmpty() ? "[Interrupted tool step]" : cleanC);
+                        out.put(m);
+                        i++;
+                        continue;
+                    }
+                    Set<String> doneIds = new HashSet<>();
+                    for (int k = 0; k < nextTrs.length(); k++) {
+                        String tid = nextTrs.getJSONObject(k).optString("id", "");
+                        if (!tid.isEmpty()) doneIds.add(tid);
+                    }
+                    for (int k = 0; k < tcs.length(); k++) {
+                        JSONObject tc = tcs.getJSONObject(k);
+                        String tid = tc.optString("id", "tc_" + k);
+                        if (nextTrs.length() < tcs.length() && !doneIds.contains(tid)) {
+                            nextTrs.put(new JSONObject().put("id", tid).put("name", tc.optString("name", "tool"))
+                                    .put("output", "{\"ok\":false,\"error\":\"Interrupted before completion\"}"));
+                        }
+                    }
+                    m.put("content", cleanC);
+                    out.put(m);
+                    JSONObject nxtCopy = new JSONObject(raw.getJSONObject(i + 1).toString());
+                    nxtCopy.put("tool_results", nextTrs);
+                    out.put(nxtCopy);
+                    i += 2;
+                    continue;
+                }
+                if (!origC.isEmpty() && cleanC.isEmpty()) cleanC = "[Prior turn tool XML cleaned]";
+                m.put("content", cleanC);
+                out.put(m);
+            } else if ("tool".equals(role) || (m.optJSONArray("tool_results") != null && m.optJSONArray("tool_results").length() > 0)) {
+                if (out.length() > 0 && "assistant".equals(out.getJSONObject(out.length() - 1).optString("role"))
+                        && out.getJSONObject(out.length() - 1).optJSONArray("tool_calls") != null
+                        && out.getJSONObject(out.length() - 1).optJSONArray("tool_calls").length() > 0) {
+                    out.put(m);
+                }
+            } else {
+                out.put(m);
+            }
+            i++;
         }
         return out;
     }
@@ -1710,7 +1972,13 @@ public class AgentNativeEngine {
                     tokCounts[1] = usageMeta.optInt("candidatesTokenCount", 0);
                 }
             }
-            return new JSONObject().put("content", outTxt.toString().trim()).put("thought", thoughtTxt.toString().trim())
+            String gemText = outTxt.toString().trim();
+            if (outTcs.length() == 0 && !gemText.isEmpty()) {
+                gemText = extractInlineToolCalls(gemText, outTcs);
+            } else {
+                gemText = stripInlineToolXml(gemText);
+            }
+            return new JSONObject().put("content", gemText).put("thought", thoughtTxt.toString().trim())
                     .put("tool_calls", outTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
         }
 
@@ -1837,7 +2105,13 @@ public class AgentNativeEngine {
                     tokCounts[1] = usageObj.optInt("output_tokens", 0);
                 }
             }
-            return new JSONObject().put("content", txt.toString().trim()).put("thought", thTxt.toString().trim())
+            String anthText = txt.toString().trim();
+            if (outTcs.length() == 0 && !anthText.isEmpty()) {
+                anthText = extractInlineToolCalls(anthText, outTcs);
+            } else {
+                anthText = stripInlineToolXml(anthText);
+            }
+            return new JSONObject().put("content", anthText).put("thought", thTxt.toString().trim())
                     .put("tool_calls", outTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
         }
 
@@ -1966,8 +2240,28 @@ public class AgentNativeEngine {
                     ? httpStreamSse(base + "/chat/completions", payload.toString(), hdrs, 45000, oaiConsumer)
                     : httpCall(base + "/chat/completions", "POST", payload.toString(), hdrs, 35000);
         }
-        if ((hr.code == 400 || hr.code == 413) && payload.has("tools") && hr.body != null
-                && (hr.body.toLowerCase().contains("tool") || hr.body.toLowerCase().contains("too large") || hr.body.toLowerCase().contains("limit"))) {
+        if (hr.code == 400 && payload.has("tools") && hr.body != null
+                && (hr.body.toLowerCase().contains("tool_use_failed") || hr.body.toLowerCase().contains("failed_generation"))) {
+            try {
+                JSONObject errJson = new JSONObject(hr.body);
+                JSONObject errObj = errJson.optJSONObject("error");
+                String fg = errObj != null ? errObj.optString("failed_generation", "") : "";
+                if (fg.isEmpty()) fg = hr.body;
+                JSONArray rescuedTcs = new JSONArray();
+                extractInlineToolCalls(fg, rescuedTcs);
+                if (rescuedTcs.length() > 0) {
+                    return new JSONObject().put("content", "").put("thought", "")
+                            .put("tool_calls", rescuedTcs).put("tokens_in", 0).put("tokens_out", 0);
+                }
+            } catch (Exception ignored) {}
+        }
+        String lowHrBody = hr.body == null ? "" : hr.body.toLowerCase();
+        boolean isUnsupportedTools = (hr.code == 413) || (hr.code == 400
+                && !lowHrBody.contains("tool_use_failed")
+                && (lowHrBody.contains("not support") || lowHrBody.contains("unsupported")
+                    || lowHrBody.contains("unrecognized request argument")
+                    || lowHrBody.contains("too large") || lowHrBody.contains("limit")));
+        if (isUnsupportedTools && payload.has("tools")) {
             payload.remove("tools");
             payload.remove("tool_choice");
             hr = canStream
@@ -1992,11 +2286,13 @@ public class AgentNativeEngine {
                 parsedTcs.put(new JSONObject().put("id", slot[0].isEmpty() ? ("oai_" + e.getKey()) : slot[0])
                         .put("name", slot[1]).put("arguments", parsedArgs));
             }
-            return new JSONObject().put("content", outTxt.toString()).put("thought", thTxt.toString())
+            return new JSONObject().put("content", stripInlineToolXml(outTxt.toString())).put("thought", thTxt.toString())
                     .put("tool_calls", parsedTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
         }
         if (outTxt.length() > 0 || thTxt.length() > 0) {
-            return new JSONObject().put("content", outTxt.toString()).put("thought", thTxt.toString())
+            String sseContent = outTxt.toString();
+            sseContent = extractInlineToolCalls(sseContent, parsedTcs);
+            return new JSONObject().put("content", sseContent).put("thought", thTxt.toString())
                     .put("tool_calls", parsedTcs).put("tokens_in", tokCounts[0]).put("tokens_out", tokCounts[1]);
         }
         JSONObject body = new JSONObject(hr.body);
@@ -2016,13 +2312,19 @@ public class AgentNativeEngine {
                 parsedTcs.put(new JSONObject().put("id", r.optString("id")).put("name", fn.getString("name")).put("arguments", parsedArgs));
             }
         }
-        if (canStream && !msg.optString("content", "").isEmpty()) {
-            emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", msg.optString("content", "")));
+        String oaiContent = msg.optString("content", "");
+        if (parsedTcs.length() == 0 && !oaiContent.isEmpty()) {
+            oaiContent = extractInlineToolCalls(oaiContent, parsedTcs);
+        } else {
+            oaiContent = stripInlineToolXml(oaiContent);
+        }
+        if (canStream && !oaiContent.isEmpty()) {
+            emitTurnEvent(progressListener, threadId, new JSONObject().put("type", "delta").put("text", oaiContent));
         }
         JSONObject usageObj = body.optJSONObject("usage");
         int tin = usageObj != null ? usageObj.optInt("prompt_tokens", 0) : 0;
         int tout = usageObj != null ? usageObj.optInt("completion_tokens", 0) : 0;
-        return new JSONObject().put("content", msg.optString("content", "")).put("thought", msg.optString("reasoning_content", ""))
+        return new JSONObject().put("content", oaiContent).put("thought", msg.optString("reasoning_content", ""))
                 .put("tool_calls", parsedTcs).put("tokens_in", tin).put("tokens_out", tout);
     }
 
@@ -4045,12 +4347,12 @@ public class AgentNativeEngine {
                 if ("tools/list".equals(method) || "tools/call".equals(method)) {
                     boolean siK = okK && !tok.isEmpty();
                     if (siK) {
-                        db.updateMcpToolsCount(sid, 7);
-                        db.setSetting("mcp_probed:" + sid, "7");
+                        db.updateMcpToolsCount(sid, 8);
+                        db.setSetting("mcp_probed:" + sid, "8");
                     } else if ("tools/list".equals(method) && tok.isEmpty()) {
                         db.setSetting("mcp_probed:" + sid, "");
                     }
-                    kRes.put("signed_in", siK).put("tools_count", 7);
+                    kRes.put("signed_in", siK).put("tools_count", 8);
                 }
                 return kRes;
             }
@@ -4266,11 +4568,11 @@ public class AgentNativeEngine {
                 JSONObject kTest = callKaggleMcp("tools/call", "kaggle_list_kernels", new JSONObject().put("page", 1), kTok);
                 if (kTest.optBoolean("ok", false) && kTest.optInt("status", 200) < 400) {
                     db.toggleMcpServer(sid, true);
-                    db.updateMcpToolsCount(sid, 7);
-                    db.setSetting("mcp_probed:" + sid, "7");
+                    db.updateMcpToolsCount(sid, 8);
+                    db.setSetting("mcp_probed:" + sid, "8");
                     return out.put("ok", true).put("mode", "direct_open").put("id", sid).put("token_saved", true)
-                            .put("signed_in", true).put("tools_count", 7)
-                            .put("message", "Kaggle MCP connected & verified (7 tools)!");
+                            .put("signed_in", true).put("tools_count", 8)
+                            .put("message", "Kaggle MCP connected & verified (8 tools)!");
                 }
                 return out.put("ok", false).put("mode", "token_required").put("id", sid)
                         .put("auth_url", "https://www.kaggle.com/settings/api")
@@ -4718,6 +5020,20 @@ public class AgentNativeEngine {
         }
     }
 
+    private static void addSplitKaggleTokens(List<String> out, String raw) {
+        if (raw == null) return;
+        String s = raw.trim();
+        if (s.isEmpty()) return;
+        if (s.startsWith("{") || s.startsWith("[")) {
+            if (!out.contains(s)) out.add(s);
+            return;
+        }
+        for (String p : s.split("[\\r\\n,;]+")) {
+            String t = p.replaceAll("[\\r\\n]+", "").trim();
+            if (!t.isEmpty() && !out.contains(t)) out.add(t);
+        }
+    }
+
     private JSONObject callKaggleMcp(String method, String toolName, JSONObject arguments, String token) {
         JSONObject out = new JSONObject();
         try {
@@ -4728,91 +5044,151 @@ public class AgentNativeEngine {
                     .put(new JSONObject().put("name", "kaggle_push_kernel").put("description", "Push & run Python notebook on Kaggle GPU"))
                     .put(new JSONObject().put("name", "kaggle_kernel_status").put("description", "Get notebook execution status"))
                     .put(new JSONObject().put("name", "kaggle_kernel_output").put("description", "List notebook output files"))
-                    .put(new JSONObject().put("name", "kaggle_list_competitions").put("description", "List Kaggle competitions"));
+                    .put(new JSONObject().put("name", "kaggle_list_competitions").put("description", "List Kaggle competitions"))
+                    .put(new JSONObject().put("name", "kaggle_check_accounts").put("description", "Test all stored Kaggle tokens & verify status safely (masked KGAT_***XXXX)"));
             if ("initialize".equals(method)) {
                 return out.put("ok", true).put("status", 200).put("result", new JSONObject().put("protocolVersion", "2024-11-05").put("serverInfo", new JSONObject().put("name", "kaggle-mcp").put("version", BRIDGE_VERSION)));
             }
             if ("tools/list".equals(method)) {
                 return out.put("ok", true).put("status", 200).put("tools_count", tList.length()).put("result", new JSONObject().put("tools", tList));
             }
-            Map<String, String> hdrs = new HashMap<>();
-            hdrs.put("Accept", "application/json");
-            hdrs.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
-            String tok = token == null ? "" : token.trim();
-            if (tok.isEmpty()) {
-                try {
-                    String envK = System.getenv("KAGGLE_API_TOKEN");
-                    if (envK != null && !envK.trim().isEmpty()) tok = envK.trim();
-                } catch (Exception ignored) {}
-            }
-            if (tok.isEmpty()) {
-                try {
-                    File home = new File(System.getProperty("user.home", ""));
-                    File acc = new File(home, ".kaggle/access_token");
-                    if (acc.isFile()) tok = new String(java.nio.file.Files.readAllBytes(acc.toPath()), StandardCharsets.UTF_8).trim();
-                    else {
-                        File kj = new File(home, ".kaggle/kaggle.json");
-                        if (kj.isFile()) tok = new String(java.nio.file.Files.readAllBytes(kj.toPath()), StandardCharsets.UTF_8).trim();
-                    }
-                } catch (Exception ignored) {}
-            }
-            String kUser = "";
-            if (tok.startsWith("{")) {
-                JSONObject kd = new JSONObject(tok);
-                kUser = kd.optString("username", "").trim();
-                String kKey = kd.optString("key", kd.optString("token", "")).trim();
-                if (kKey.startsWith("KGAT_")) hdrs.put("Authorization", "Bearer " + kKey);
-                else if (!kUser.isEmpty() && !kKey.isEmpty()) hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + kKey).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
-            } else if (tok.contains(":") && !tok.startsWith("KGAT_")) {
-                String[] pts = tok.split(":", 2);
-                kUser = pts[0].trim();
-                hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + pts[1].trim()).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
-            } else if (!tok.isEmpty()) {
-                hdrs.put("Authorization", "Bearer " + tok);
-            }
+            List<String> tokCandidates = new ArrayList<>();
+            addSplitKaggleTokens(tokCandidates, token);
+            try { addSplitKaggleTokens(tokCandidates, System.getenv("KAGGLE_API_TOKEN")); } catch (Exception ignored) {}
+            try { addSplitKaggleTokens(tokCandidates, db.getSecret("mcp_token:kaggle")); } catch (Exception ignored) {}
+            try { addSplitKaggleTokens(tokCandidates, db.getSecret("plat:kaggle")); } catch (Exception ignored) {}
+            try {
+                File home = new File(System.getProperty("user.home", ""));
+                File acc = new File(home, ".kaggle/access_token");
+                if (acc.isFile()) addSplitKaggleTokens(tokCandidates, new String(java.nio.file.Files.readAllBytes(acc.toPath()), StandardCharsets.UTF_8));
+                File kj = new File(home, ".kaggle/kaggle.json");
+                if (kj.isFile()) addSplitKaggleTokens(tokCandidates, new String(java.nio.file.Files.readAllBytes(kj.toPath()), StandardCharsets.UTF_8));
+            } catch (Exception ignored) {}
+            if (tokCandidates.isEmpty()) tokCandidates.add("");
+
             String tn = toolName == null || toolName.isEmpty() ? "kaggle_list_kernels" : toolName.trim();
             JSONObject args = arguments == null ? new JSONObject() : arguments;
             String base = "https://www.kaggle.com/api/v1";
-            String ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20";
-            String httpM = "GET";
-            String body = null;
-            if ("kaggle_list_datasets".equals(tn)) {
-                ep = base + "/datasets/list?page=" + Math.max(1, args.optInt("page", 1))
-                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
-            } else if ("kaggle_list_competitions".equals(tn)) {
-                ep = base + "/competitions/list?page=" + Math.max(1, args.optInt("page", 1))
-                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
-            } else if ("kaggle_list_kernels".equals(tn)) {
-                ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20"
-                        + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"))
-                        + (args.optBoolean("mine", false) ? "&group=profile" : (!args.optString("group", "").isEmpty() ? "&group=" + URLEncoder.encode(args.optString("group"), "UTF-8") : ""));
-            } else if ("kaggle_pull_kernel".equals(tn) || "kaggle_kernel_status".equals(tn) || "kaggle_kernel_output".equals(tn)) {
-                String slug = args.optString("kernel_slug", "").replaceAll("^/+|/+$", "");
-                String[] sp = slug.split("/", 2);
-                String uo = sp.length == 2 ? sp[0] : kUser;
-                String ks = sp.length == 2 ? sp[1] : slug;
-                String path = "kaggle_pull_kernel".equals(tn) ? "/kernels/pull" : ("kaggle_kernel_status".equals(tn) ? "/kernels/status" : "/kernels/output");
-                ep = base + path + "?userName=" + URLEncoder.encode(uo, "UTF-8") + "&kernelSlug=" + URLEncoder.encode(ks, "UTF-8");
-            } else if ("kaggle_push_kernel".equals(tn)) {
-                String slug = args.optString("slug", kUser.isEmpty() ? "jarvis-kernel" : (kUser + "/jarvis-kernel")).trim();
-                httpM = "POST";
-                ep = base + "/kernels/push";
-                body = new JSONObject()
-                        .put("slug", slug)
-                        .put("newTitle", args.optString("title", "JarvisOS GPU Kernel"))
-                        .put("text", args.optString("text", "print('Hello from JarvisOS Kaggle GPU!')"))
-                        .put("language", args.optString("language", "python"))
-                        .put("kernelType", args.optString("kernel_type", "script"))
-                        .put("enableGpu", args.optBoolean("enable_gpu", true))
-                        .put("enableInternet", args.optBoolean("enable_internet", true))
-                        .put("isPrivate", true)
-                        .toString();
+
+            if ("kaggle_check_accounts".equals(tn)) {
+                List<String> checkList = new ArrayList<>();
+                for (String c : tokCandidates) if (c != null && !c.trim().isEmpty()) checkList.add(c.trim());
+                if (checkList.isEmpty()) return out.put("ok", false).put("error", "No Kaggle tokens found in Vault or ~/.kaggle/access_token.");
+                JSONArray accounts = new JSONArray();
+                for (int ci = 0; ci < checkList.size(); ci++) {
+                    String cand = checkList.get(ci).replaceAll("[\\r\\n]+", "").trim();
+                    Map<String, String> ch = new HashMap<>();
+                    ch.put("Accept", "application/json");
+                    ch.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+                    String cu = "";
+                    if (cand.startsWith("{")) {
+                        JSONObject kd = new JSONObject(cand);
+                        cu = kd.optString("username", "").trim();
+                        String ck = kd.optString("key", kd.optString("token", "")).replaceAll("[\\r\\n]+", "").trim();
+                        if (ck.startsWith("KGAT_")) ch.put("Authorization", "Bearer " + ck);
+                        else if (!cu.isEmpty() && !ck.isEmpty()) ch.put("Authorization", "Basic " + Base64.encodeToString((cu + ":" + ck).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+                    } else if (cand.contains(":") && !cand.startsWith("KGAT_")) {
+                        String[] pts = cand.split(":", 2);
+                        cu = pts[0].trim();
+                        ch.put("Authorization", "Basic " + Base64.encodeToString((cu + ":" + pts[1].trim()).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+                    } else {
+                        ch.put("Authorization", "Bearer " + cand);
+                    }
+                    String masked = cand.startsWith("{") ? ("kaggle.json(" + cu + ")")
+                            : (cand.length() > 10 ? cand.substring(0, 5) + "***" + cand.substring(cand.length() - 4) : "***");
+                    HttpResp hc = httpCall(base + "/competitions/list?page=1", "GET", null, ch, 15000);
+                    HttpResp hk = httpCall(base + "/kernels/list?page=1&group=profile", "GET", null, ch, 15000);
+                    String note = hc.code >= 200 && hc.code < 300 ? "Authenticated OK" : (hc.body != null ? hc.body : ("HTTP " + hc.code));
+                    String lowNotes = ((hc.body == null ? "" : hc.body) + " " + (hk.body == null ? "" : hk.body)).toLowerCase(Locale.US);
+                    boolean phoneBlocked = (lowNotes.contains("phone") && lowNotes.contains("verif")) || lowNotes.contains("unverified");
+                    accounts.put(new JSONObject()
+                            .put("index", ci + 1)
+                            .put("masked_token", masked)
+                            .put("username", cu)
+                            .put("auth_valid", hc.code >= 200 && hc.code < 300)
+                            .put("competitions_status", hc.code)
+                            .put("kernels_status", hk.code)
+                            .put("phone_verification_blocked", phoneBlocked)
+                            .put("note", note.length() > 260 ? note.substring(0, 260) : note));
+                }
+                JSONObject summary = new JSONObject().put("ok", true).put("checked", accounts.length()).put("accounts", accounts);
+                return out.put("ok", true).put("status", 200).put("result", new JSONObject().put("content",
+                        new JSONArray().put(new JSONObject().put("type", "text").put("text", summary.toString()))));
             }
-            HttpResp hr = httpCall(ep, httpM, body, hdrs, 25000);
-            boolean ok = hr.code >= 200 && hr.code < 400;
-            return out.put("ok", ok).put("status", hr.code)
-                    .put("error", ok ? "" : (hr.body != null && !hr.body.isEmpty() ? hr.body : ("HTTP " + hr.code)))
-                    .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", hr.body == null ? "" : hr.body))));
+
+            JSONObject lastFail = null;
+            for (int ti = 0; ti < tokCandidates.size(); ti++) {
+                String tok = tokCandidates.get(ti).replaceAll("[\\r\\n]+", "").trim();
+                Map<String, String> hdrs = new HashMap<>();
+                hdrs.put("Accept", "application/json");
+                hdrs.put("User-Agent", "JarvisOS/" + BRIDGE_VERSION);
+                String kUser = "";
+                if (tok.startsWith("{")) {
+                    JSONObject kd = new JSONObject(tok);
+                    kUser = kd.optString("username", "").trim();
+                    String kKey = kd.optString("key", kd.optString("token", "")).replaceAll("[\\r\\n]+", "").trim();
+                    if (kKey.startsWith("KGAT_")) hdrs.put("Authorization", "Bearer " + kKey);
+                    else if (!kUser.isEmpty() && !kKey.isEmpty()) hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + kKey).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+                } else if (tok.contains(":") && !tok.startsWith("KGAT_")) {
+                    String[] pts = tok.split(":", 2);
+                    kUser = pts[0].trim();
+                    hdrs.put("Authorization", "Basic " + Base64.encodeToString((kUser + ":" + pts[1].trim()).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+                } else if (!tok.isEmpty()) {
+                    hdrs.put("Authorization", "Bearer " + tok);
+                }
+                String ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20";
+                String httpM = "GET";
+                String body = null;
+                if ("kaggle_list_datasets".equals(tn)) {
+                    ep = base + "/datasets/list?page=" + Math.max(1, args.optInt("page", 1))
+                            + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
+                } else if ("kaggle_list_competitions".equals(tn)) {
+                    ep = base + "/competitions/list?page=" + Math.max(1, args.optInt("page", 1))
+                            + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"));
+                } else if ("kaggle_list_kernels".equals(tn)) {
+                    ep = base + "/kernels/list?page=" + Math.max(1, args.optInt("page", 1)) + "&pageSize=20"
+                            + (args.optString("search", "").isEmpty() ? "" : "&search=" + URLEncoder.encode(args.optString("search"), "UTF-8"))
+                            + (args.optBoolean("mine", false) ? "&group=profile" : (!args.optString("group", "").isEmpty() ? "&group=" + URLEncoder.encode(args.optString("group"), "UTF-8") : ""));
+                } else if ("kaggle_pull_kernel".equals(tn) || "kaggle_kernel_status".equals(tn) || "kaggle_kernel_output".equals(tn)) {
+                    String slug = args.optString("kernel_slug", "").replaceAll("^/+|/+$", "");
+                    String[] sp = slug.split("/", 2);
+                    String uo = sp.length == 2 ? sp[0] : kUser;
+                    String ks = sp.length == 2 ? sp[1] : slug;
+                    String path = "kaggle_pull_kernel".equals(tn) ? "/kernels/pull" : ("kaggle_kernel_status".equals(tn) ? "/kernels/status" : "/kernels/output");
+                    ep = base + path + "?userName=" + URLEncoder.encode(uo, "UTF-8") + "&kernelSlug=" + URLEncoder.encode(ks, "UTF-8");
+                } else if ("kaggle_push_kernel".equals(tn)) {
+                    String slug = args.optString("slug", kUser.isEmpty() ? "jarvis-kernel" : (kUser + "/jarvis-kernel")).trim();
+                    httpM = "POST";
+                    ep = base + "/kernels/push";
+                    body = new JSONObject()
+                            .put("slug", slug)
+                            .put("newTitle", args.optString("title", "JarvisOS GPU Kernel"))
+                            .put("text", args.optString("text", "print('Hello from JarvisOS Kaggle GPU!')"))
+                            .put("language", args.optString("language", "python"))
+                            .put("kernelType", args.optString("kernel_type", "script"))
+                            .put("enableGpu", args.optBoolean("enable_gpu", true))
+                            .put("enableInternet", args.optBoolean("enable_internet", true))
+                            .put("isPrivate", true)
+                            .toString();
+                }
+                HttpResp hr = httpCall(ep, httpM, body, hdrs, 25000);
+                boolean ok = hr.code >= 200 && hr.code < 400;
+                if (ok) {
+                    return out.put("ok", true).put("status", hr.code).put("token_index", ti)
+                            .put("error", "")
+                            .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", hr.body == null ? "" : hr.body))));
+                }
+                String eb = hr.body != null && !hr.body.isEmpty() ? hr.body : ("HTTP " + hr.code);
+                lastFail = new JSONObject().put("ok", false).put("status", hr.code).put("error", eb)
+                        .put("result", new JSONObject().put("content", new JSONArray().put(new JSONObject().put("type", "text").put("text", eb))));
+                String lowEb = eb.toLowerCase(Locale.US);
+                boolean retryNext = hr.code == 401 || hr.code == 403 || hr.code == 429
+                        || lowEb.contains("phone") || lowEb.contains("verif") || lowEb.contains("quota");
+                if (!retryNext || ti + 1 >= tokCandidates.size()) {
+                    return lastFail;
+                }
+            }
+            return lastFail != null ? lastFail : out.put("ok", false).put("error", "No Kaggle token configured");
         } catch (Exception e) {
             try { return out.put("ok", false).put("error", String.valueOf(e.getMessage())); }
             catch (Exception ignored) { return out; }

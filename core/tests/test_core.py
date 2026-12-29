@@ -2569,7 +2569,7 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
         manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
         self.assertIn("READ_MEDIA_IMAGES", manifest)
         self.assertIn("READ_MEDIA_VIDEO", manifest)
-        self.assertRegex(manifest, r'versionName="8\.4\.[56]"')
+        self.assertRegex(manifest, r'versionName="8\.4\.[567]"')
         ui_html = (root / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Paste KGAT / Token", ui_html)
         self.assertIn("removeProvKeyUi", ui_html)
@@ -2712,11 +2712,101 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertEqual(seen_auth, ["Bearer KGAT_unverified_1", "Bearer KGAT_verified_2"])
 
         repo = Path(__file__).resolve().parents[2]
-        self.assertIn('android:versionName="8.4.6"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
+        self.assertIn('android:versionName="8.4.7"', (repo / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8"))
         self.assertIn("jarvis_browser_action", (repo / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8"))
         self.assertIn("captureScreenshotJson", (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8"))
         self.assertIn("window.__JARVIS_CS_V846__", (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8"))
-        self.assertIn("verifyAllWorkingKeys", (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8"))
+        ui_html = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("verifyAllWorkingKeys", ui_html)
+        self.assertIn("jarvisBootScreen", ui_html)
+        self.assertIn("JarvisProgressHud", ui_html)
+        self.assertIn("_regUiAction", ui_html)
+        java_eng = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+        self.assertIn("extractInlineToolCalls", java_eng)
+        self.assertIn("kaggle_check_accounts", java_eng)
+        main_act = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("JarvisBootSplashView", main_act)
+
+    def test_v847_xml_tool_rescue_history_repair_and_kaggle_check(self) -> None:
+        from jarvis_os_core.providers import extract_inline_tool_calls, repair_and_sanitize_messages
+        from jarvis_os_core.tools import call_kaggle_mcp
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        # 1. Qwen3 XML <tool_call><function=...> extraction + clean text stripping
+        xml_sample = (
+            "Checking now...\n"
+            "<tool_call>\n"
+            "<function=mcp_call>\n"
+            "<parameter=server_id>kaggle</parameter>\n"
+            "<parameter=method>tools/call</parameter>\n"
+            "<parameter=tool_name>kaggle_check_accounts</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        cleaned, tcs = extract_inline_tool_calls(xml_sample)
+        self.assertEqual(cleaned, "Checking now...")
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["name"], "mcp_call")
+        self.assertEqual(tcs[0]["arguments"]["server_id"], "kaggle")
+        self.assertEqual(tcs[0]["arguments"]["tool_name"], "kaggle_check_accounts")
+
+        # 2. Bare <function=run_command> + JSON <tool_call> + fenced code preservation
+        mixed_sample = (
+            "```xml\n<tool_call><function=demo></function></tool_call>\n```\n"
+            "<function=run_command><parameter=command>echo 'hi'</parameter><parameter=timeout_sec>15</parameter></function>"
+        )
+        c2, tcs2 = extract_inline_tool_calls(mixed_sample)
+        self.assertIn("```xml", c2)
+        self.assertEqual(len(tcs2), 1)
+        self.assertEqual(tcs2[0]["name"], "run_command")
+        self.assertEqual(tcs2[0]["arguments"]["command"], "echo 'hi'")
+        self.assertEqual(tcs2[0]["arguments"]["timeout_sec"], 15)
+
+        # 3. History repair removes XML poison and fixes orphan tool_calls
+        dirty_hist = [
+            {"role": "user", "content": "Check"},
+            {"role": "assistant", "content": "<tool_call><function=run_command><parameter=command>ls</parameter></function></tool_call>"},
+            {"role": "assistant", "content": "Working", "tool_calls": [{"id": "tc_1", "name": "list_files", "arguments": {"path": "."}}]},
+            {"role": "user", "content": "Kya"},
+        ]
+        repaired = repair_and_sanitize_messages(dirty_hist)
+        self.assertNotIn("<tool_call>", repaired[1]["content"])
+        self.assertEqual(repaired[2]["tool_calls"], [])
+
+        # 4. kaggle_check_accounts safely masks tokens and classifies auth + phone verification errors
+        class _R:
+            def __init__(self, txt: str, code: int = 200) -> None:
+                self._b = txt.encode("utf-8")
+                self.status = code
+            def read(self) -> bytes:
+                return self._b
+            def __enter__(self) -> "_R":
+                return self
+            def __exit__(self, *a: Any) -> None:
+                pass
+
+        def _fake_k(req, timeout=25):  # type: ignore[no-untyped-def]
+            auth = req.headers.get("Authorization", "")
+            if "badkey" in auth:
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"Invalid token"))
+            if "unverified" in auth and "kernels" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"Phone verification required for notebooks"))
+            return _R("[]", 200)
+
+        with tempfile.TemporaryDirectory() as iso_home, patch.object(Path, "home", return_value=Path(iso_home)), patch("urllib.request.urlopen", side_effect=_fake_k):
+            chk = call_kaggle_mcp(
+                "tools/call",
+                {"name": "kaggle_check_accounts", "arguments": {}},
+                token="KGAT_goodtoken123456\nKGAT_unverified7890\nKGAT_badkey0000",
+            )
+        self.assertTrue(chk["ok"])
+        self.assertEqual(chk["checked"], 3)
+        self.assertEqual(chk["accounts"][0]["masked_token"], "KGAT_***3456")
+        self.assertTrue(chk["accounts"][0]["auth_valid"])
+        self.assertTrue(chk["accounts"][1]["phone_verification_blocked"])
+        self.assertFalse(chk["accounts"][2]["auth_valid"])
 
 
 if __name__ == "__main__":
