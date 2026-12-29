@@ -26,13 +26,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+def _is_antigem_home(home_path: Path | None = None) -> bool:
+    forced = str(os.environ.get("JARVIS_BRIDGE_ENV") or "").strip().lower()
+    if forced:
+        return forced == "antigem"
+    s = str(home_path or Path.home()).replace("\\", "/")
+    return s.startswith(("/data/user/0/ai.antigem/files/home", "/data/data/ai.antigem/files/home"))
+
+
 def sync_agy_mcp_config(
     home: Path | None = None,
     mcp_entries: list[dict[str, Any]] | None = None,
     bridge_url: str = "",
 ) -> list[str]:
-    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json safely without overwriting existing user entries."""
+    """Populate ~/.gemini/config/mcp_config.json & ~/.gemini/antigravity/mcp_config.json safely without colliding with AntiGem."""
     root_home = home or Path.home()
+    if _is_antigem_home(root_home):
+        return []
     resolved_bridge = (bridge_url or "").strip()
     if not resolved_bridge:
         url_file = root_home / ".jarvis-bridge" / "url"
@@ -42,7 +52,7 @@ def sync_agy_mcp_config(
             except Exception:
                 pass
     if not resolved_bridge:
-        resolved_bridge = "http://127.0.0.1:18765"
+        resolved_bridge = "http://127.0.0.1:18775"
     mcp_endpoint = resolved_bridge.rstrip("/")
     if not mcp_endpoint.endswith("/mcp"):
         mcp_endpoint += "/mcp"
@@ -115,9 +125,12 @@ def sync_agy_mcp_config(
                             rec_s["env"] = env_s
                         servers[sid] = rec_s
             data["mcpServers"] = servers
-            tmp = cfg_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, cfg_path)
+            new_raw = json.dumps(data, indent=2, ensure_ascii=False)
+            old_raw = cfg_path.read_text(encoding="utf-8", errors="ignore") if cfg_path.is_file() else ""
+            if new_raw != old_raw:
+                tmp = cfg_path.with_suffix(".tmp")
+                tmp.write_text(new_raw, encoding="utf-8")
+                os.replace(tmp, cfg_path)
             written.append(str(cfg_path))
         except Exception:
             continue
@@ -173,7 +186,6 @@ def find_agy_binary() -> str:
     for cand in (
         Path.home() / ".local" / "bin" / "agy",
         Path("/data/data/com.termux/files/home/.local/bin/agy"),
-        Path("/data/user/0/ai.antigem/files/home/.local/bin/agy"),
     ):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -1084,7 +1096,7 @@ class AgyManager:
         clean_mod = (model or "gemini-4-hydrogen-xhigh").strip()
         if clean_mod in ("auto", "default"):
             clean_mod = "gemini-4-hydrogen-xhigh"
-        cmd = [agy_bin, "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", clean_mod]
+        cmd = [agy_bin, "--no-server", "-p", prompt, "--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions", "--model", clean_mod]
         has_model_tier = any(clean_mod.lower().endswith(sfx) for sfx in ("-xhigh", "-high", "-medium", "-low", "-max"))
         if not has_model_tier and effort and effort.strip() in ("low", "medium", "high", "xhigh", "max"):
             cmd.extend(["--effort", effort.strip()])

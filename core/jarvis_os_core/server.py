@@ -13,12 +13,13 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .agent import JarvisAgent
-from .agy_runner import find_agy_binary, sync_agy_mcp_config
+from .agy_runner import _is_antigem_home, find_agy_binary, sync_agy_mcp_config
 from .antigem_sync import export_antigem_chat, list_antigem_sessions
 from .brain_sync import export_backup_archive, sync_brain
 from .cloud_sync import cloud_login_and_sync, cloud_sync_now, get_cloud_status
@@ -201,13 +202,13 @@ def create_server(
                     return
                 if path == "/api/health":
                     h_str = str(Path.home())
-                    env_kind = "termux" if "com.termux" in h_str else ("antigem" if "ai.antigem" in h_str else "linux")
+                    env_kind = "termux" if "com.termux" in h_str else ("antigem" if _is_antigem_home() else "linux")
                     self._send_json(200, {
                         "ok": True,
                         "app": "JarvisOS",
                         "service": "jarvis-termux-bridge",
                         "version": __version__,
-                        "bridge_version": "8.4.5",
+                        "bridge_version": "8.5.0",
                         "env": env_kind,
                         "db_path": str(db_inst.db_path),
                     })
@@ -848,9 +849,41 @@ def create_server(
 
 
 def serve_forever(host: str = "127.0.0.1", port: int = 18765) -> None:
+    is_ag = _is_antigem_home()
+    is_tmx = "com.termux" in str(Path.home())
+    bdir = Path.home() / ".jarvis-bridge"
+    bdir.mkdir(parents=True, exist_ok=True)
+    lock_fh = None
+    try:
+        import fcntl
+        lock_fh = open(bdir / "bridge.lock", "w", encoding="utf-8")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.write(str(os.getpid()))
+        lock_fh.flush()
+    except OSError:
+        uf = bdir / "url"
+        existing = uf.read_text(encoding="utf-8", errors="ignore").strip() if uf.is_file() else ""
+        if existing:
+            try:
+                urllib.request.urlopen(existing + "/api/health", timeout=1.0).close()
+                print(f"JarvisOS Bridge already active at {existing}")
+                return
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if is_ag:
+        cands = [18795, 18796, 18797, 18798, 18799]
+    elif is_tmx:
+        base_cands = [18775, 18776, 18777, 18778, 18779, 18765, 18766, 18767, 18768, 18769]
+        cands = ([port] + [c for c in base_cands if c != port]) if port and port != 18765 else base_cands
+    else:
+        cands = [port, 18765, 18766, 18767, 18768, 18775, 18776]
+
     srv = None
-    chosen = port
-    for cand in [port, 18765, 18766, 18767, 18768]:
+    chosen = cands[0]
+    for cand in cands:
         try:
             srv = create_server(host=host, port=cand)
             chosen = cand
@@ -861,13 +894,20 @@ def serve_forever(host: str = "127.0.0.1", port: int = 18765) -> None:
         raise RuntimeError("No free localhost bridge port")
     url = f"http://{host}:{chosen}"
     try:
-        bdir = Path.home() / ".jarvis-bridge"
-        bdir.mkdir(parents=True, exist_ok=True)
         (bdir / "url").write_text(url, encoding="utf-8")
-        dl = Path("/sdcard/Download/.jarvis-bridge-url")
-        if dl.parent.is_dir():
-            dl.write_text(url, encoding="utf-8")
-        srv.agent.agy.sync_mcp_config(db=srv.agent.db, vault=srv.agent.vault, extra_mcps=srv.agent._collect_agy_sync_mcps(), bridge_url=f"{url}/mcp")
+        (bdir / "bridge.pid").write_text(str(os.getpid()), encoding="utf-8")
+        if is_ag:
+            dl_ag = Path("/sdcard/Download/.jarvis-antigem-bridge-url")
+            if dl_ag.parent.is_dir():
+                dl_ag.write_text(url, encoding="utf-8")
+        else:
+            dl = Path("/sdcard/Download/.jarvis-bridge-url")
+            dl_tmx = Path("/sdcard/Download/.jarvis-termux-bridge-url")
+            if dl.parent.is_dir():
+                dl.write_text(url, encoding="utf-8")
+                if is_tmx:
+                    dl_tmx.write_text(url, encoding="utf-8")
+            srv.agent.agy.sync_mcp_config(db=srv.agent.db, vault=srv.agent.vault, extra_mcps=srv.agent._collect_agy_sync_mcps(), bridge_url=f"{url}/mcp")
     except Exception:
         pass
     print(f"JarvisOS Bridge Server listening on {url}")

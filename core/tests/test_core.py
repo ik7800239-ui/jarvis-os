@@ -3106,6 +3106,25 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
             eng_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
             self.assertIn("tryRunViaNativeAgy", eng_src)
             self.assertIn("clearBrokenProviderAndCooldowns", eng_src)
+            import os as _os
+            import tempfile as _tempfile
+            from unittest import mock as _mock
+            import jarvis_os_core.agy_runner as agy_runner
+
+            self.assertTrue(agy_runner._is_antigem_home(Path("/data/user/0/ai.antigem/files/home")))
+            self.assertTrue(agy_runner._is_antigem_home(Path("/data/data/ai.antigem/files/home")))
+            with _tempfile.TemporaryDirectory() as _td:
+                self.assertFalse(agy_runner._is_antigem_home(Path(_td)))
+                with _mock.patch.dict(_os.environ, {"JARVIS_BRIDGE_ENV": "antigem"}):
+                    self.assertEqual(agy_runner.sync_agy_mcp_config(home=Path(_td)), [])
+                with _mock.patch.dict(_os.environ, {"JARVIS_BRIDGE_ENV": "termux"}):
+                    synced = agy_runner.sync_agy_mcp_config(home=Path(_td))
+                    self.assertGreaterEqual(len(synced), 1)
+            agy_src = (repo / "core" / "jarvis_os_core" / "agy_runner.py").read_text(encoding="utf-8")
+            self.assertIn('"--no-server"', agy_src)
+            srv_src = (repo / "core" / "jarvis_os_core" / "server.py").read_text(encoding="utf-8")
+            self.assertIn("bridge_version", srv_src)
+            self.assertIn("8.5.0", srv_src)
 
 
 if __name__ == "__main__":

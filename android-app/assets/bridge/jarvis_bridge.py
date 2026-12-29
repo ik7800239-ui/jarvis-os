@@ -721,10 +721,10 @@ def _detect_bridge_env() -> str:
     forced = str(os.environ.get("JARVIS_BRIDGE_ENV") or "").strip().lower()
     if forced:
         return forced
-    h = str(Path.home())
-    if "ai.antigem" in h:
+    h = str(Path.home()).replace("\\", "/")
+    if h.startswith(("/data/user/0/ai.antigem/files/home", "/data/data/ai.antigem/files/home")):
         return "antigem"
-    if "com.termux" in h:
+    if h.startswith(("/data/data/com.termux/files/home", "/data/user/0/com.termux/files/home")):
         return "termux"
     if "com.israil.jarvisos" in h:
         return "jarvis_builtin"
