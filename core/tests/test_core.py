@@ -3243,6 +3243,41 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         ma_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "MainActivity.java").read_text(encoding="utf-8")
         self.assertIn("runSwarmTaskAsync", ma_src)
         self.assertIn("talkSwarmAgentAsync", ma_src)
+        self.assertIn("WebView.enableSlowWholeDocumentDraw()", ma_src)
+
+        # 6. jarvis_os_reel 1:1 parity & video engine selection regression checks
+        se_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "SceneEngine2D.java").read_text(encoding="utf-8")
+        self.assertIn("layoutPaint", se_src)
+        self.assertIn("prepLayoutPaint(", se_src)
+        self.assertNotIn("textPaint, (int)", se_src)
+        self.assertIn("dot_matrix_100", se_src)
+        self.assertIn("node_network", se_src)
+        self.assertIn("phone_hud_orb", se_src)
+        self.assertIn("float wordGap =", se_src)
+        self.assertIn("hasExplicitAiVideoKeyword", vp_src)
+        self.assertIn("setOffscreenPreRaster", hm_src)
+        self.assertIn("postVisualStateCallback", hm_src)
+        mp_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "MediaPrefsAdapter.java").read_text(encoding="utf-8")
+        self.assertIn('db.getSetting("video_provider", "html_motion")', mp_src)
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            t3 = Path(tmp3)
+            db3 = JarvisDatabase(t3 / "v.db")
+            v3 = SecretVault(t3 / "vv.json")
+            v3.set_platform_secret("fal", {"token": "fal_test_key_should_not_hijack"})
+            v3.set_platform_secret("kie", {"token": "kie_test_key_should_not_hijack"})
+            te3 = ToolExecutor(db3, v3)
+            captured_modes: list[str] = []
+
+            def _fake_render(**kwargs):
+                captured_modes.append(str(db3.get_setting("video_provider", "")))
+                return {"ok": True, "video_path": str(t3 / "out.mp4")}
+
+            with patch("jarvis_os_core.video_engine.render_studio_video", side_effect=_fake_render):
+                # Explainer prompt even containing substrings "cookies"/"fallback" must pick html_motion
+                te3.execute("create_video", {"prompt": "API cookies fallback explainer video", "research_first": False}, "tv1", "m", [])
+                te3.execute("create_video", {"prompt": "Goku vs Gojo realistic anime fight AI video", "research_first": False}, "tv2", "m", [])
+            self.assertEqual(captured_modes, ["html_motion", "auto_cascade"])
 
 
 if __name__ == "__main__":

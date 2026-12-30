@@ -1672,26 +1672,25 @@ class ToolExecutor:
                 ref_url = str(args.get("reference_url") or "").strip()
                 explicit_ve = str(args.get("video_engine") or "").strip()
                 custom_html = str(args.get("custom_html") or "")
-                prev_vp = str(self.db.get_setting("video_provider", "auto_cascade") or "auto_cascade").strip().lower()
+                prev_vp = str(self.db.get_setting("video_provider", "html_motion") or "html_motion").strip().lower()
                 ve = explicit_ve
                 if not ve:
                     pl = prompt.lower()
-                    ai_vid_modes = (
-                        "wireflow_video", "kie_video", "wavespeed_video", "piapi_video",
-                        "eachlabs_video", "fal_video", "replicate_video", "minimax_video",
-                        "302ai_video", "luma_video", "gemini_veo", "hf_video", "hf_zerogpu",
-                        "pollinations_video", "mcp_video", "custom_video_api",
-                        "pexels_stock", "pixabay_stock", "documentary_free",
-                    )
                     wants_motion = bool(custom_html.strip()) or any(k in pl for k in ("motion graphic", "infographic", "chart", "hud", "explainer", "html_motion", "dashboard"))
-                    has_video_keys = any(bool((self.vault.get_platform_secret(p) or {}).get("token")) for p in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "replicate", "fal", "mcp:fal", "mcp:runway", "mcp:higgsfield", "mcp:heygen", "mcp:apipod", "mcp:invideo", "mcp:varg", "mcp:ghostviral", "mcp:pictory"))
+                    is_ai_vid = bool(re.search(
+                        r"\b(ai\s+video|real\s+video|realistic|photoreal(?:istic)?|cinematic\s+video|anime|cartoon|"
+                        r"fight|battle|goku|gojo|superhero|stock\s+video|footage|b-roll|wireflow|google[\s_-]?flow|"
+                        r"labs\.google|kie(?:\.ai)?|wavespeed|piapi|eachlabs|minimax|hailuo|302\.ai|luma|fal(?:\.ai)?|"
+                        r"replicate|veo|runway|higgsfield|kling|wan\s?2?(?:\.\d)?|heygen|sora|pexels|pixabay)\b",
+                        pl,
+                    ))
                     if any(k in pl for k in ("documentary", "history of", "nasa documentary", "wildlife", "biography")):
                         ve = "documentary_free"
                     elif wants_motion:
                         ve = "html_motion"
                     elif any(k in pl for k in ("zerogpu", "hfspace", "hf_zerogpu", "cogvideo", "ltx")):
                         ve = "hf_zerogpu"
-                    elif has_video_keys or any(k in pl for k in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "hailuo", "302", "luma", "fal", "replicate", "veo", "runway", "higgsfield", "kling")):
+                    elif is_ai_vid:
                         ve = "auto_cascade" if prev_vp in ("", "auto_cascade", "html_motion") else prev_vp
                     else:
                         ve = "html_motion" if prev_vp in ("", "auto_cascade") else prev_vp
@@ -1888,8 +1887,8 @@ class ToolExecutor:
                     if not cur:
                         return {"ok": False, "error": f"Post not found: {pid}"}
                     topic = str(args.get("topic") or args.get("title") or cur.get("topic") or cur.get("title") or "JarvisOS Video")
-                    prev_vp = str(self.db.get_setting("video_provider", "auto_cascade") or "auto_cascade")
-                    apply_voice_and_video_overrides(self.db, str(args.get("voice_persona") or ""), str(args.get("video_engine") or ""), topic)
+                    prev_vp = str(self.db.get_setting("video_provider", "html_motion") or "html_motion")
+                    apply_voice_and_video_overrides(self.db, str(args.get("voice_persona") or ""), str(args.get("video_engine") or "html_motion"), topic)
                     vres = render_studio_video(
                         prompt=topic,
                         out_dir=_hot_home() / "media_vault",

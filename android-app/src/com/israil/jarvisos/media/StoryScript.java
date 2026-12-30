@@ -151,7 +151,7 @@ public class StoryScript {
             String narr = sc.getString("narration");
             float dw = (float) sc.optDouble("duration_weight", 1.0);
             script.scenes.add(new Scene(
-                sc.optString("badge", "SHOT " + (i + 1)),
+                sc.optString("badge", i == 0 ? "INTRO" : String.format(java.util.Locale.US, "STEP %02d", i + 1)),
                 narr,
                 sc.optString("subtitle", narr),
                 sc.optString("visual", ""),

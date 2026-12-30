@@ -121,6 +121,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        try { WebView.enableSlowWholeDocumentDraw(); } catch (Throwable ignored) {}
         super.onCreate(savedInstanceState);
         activeUiRef = new java.lang.ref.WeakReference<>(this);
         JarvisRuntimeHost host = JarvisRuntimeHost.get(this);
@@ -3755,7 +3756,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                     if (cur == null) throw new IllegalStateException("Post not found");
                     String topic = (promptOverride != null && !promptOverride.trim().isEmpty())
                             ? promptOverride.trim() : cur.optString("topic", cur.optString("title", "JarvisOS Short"));
-                    String prevVp = db.getSetting("video_provider", "auto_cascade");
+                    String prevVp = db.getSetting("video_provider", "html_motion");
                     JarvisSocialEngine.applyVoiceAndVideoOverrides(db, voicePersona, videoEngine, topic);
                     JSONObject rr = JarvisSocialEngine.renderSingleStyledVideo(MainActivity.this, db, engine, topic,
                             cur.optString("source_ref", ""), cur.optInt("aspect", 0), cur.optInt("duration_sec", 16), "", "", false);

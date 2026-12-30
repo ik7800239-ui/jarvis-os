@@ -90,7 +90,7 @@ public class MediaPrefsAdapter {
     }
 
     public String getVideoProvider() {
-        return db.getSetting("video_provider", "auto_cascade");
+        return db.getSetting("video_provider", "html_motion");
     }
 
     public boolean hasGoogleFlowCookies() {

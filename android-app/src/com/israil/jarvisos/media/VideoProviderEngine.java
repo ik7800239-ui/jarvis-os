@@ -163,15 +163,26 @@ public class VideoProviderEngine {
                 Bitmap f = sceneClips[idx].sampleAt(sceneProgress);
                 if (f != null && !f.isRecycled()) return f;
             }
-            if (sceneClips[0] != null) {
-                Bitmap f0 = sceneClips[0].sampleAt((sceneIdx * 0.10f) + (sceneProgress * 0.10f));
-                if (f0 != null && !f0.isRecycled()) return f0;
-            }
             if (sceneImages[idx] != null && !sceneImages[idx].isRecycled()) {
                 return sceneImages[idx];
             }
+            // Only cycle across distinct populated clips/images when >= 2 unique assets exist;
+            // never repeat a single fallback clip/sign endlessly across 5+ scenes.
+            java.util.List<Integer> clipSlots = new java.util.ArrayList<>();
+            for (int i = 0; i < MAX_SCENES; i++) {
+                if (sceneClips[i] != null) clipSlots.add(i);
+            }
+            if (clipSlots.size() >= 2) {
+                int slot = clipSlots.get(idx % clipSlots.size());
+                Bitmap f = sceneClips[slot].sampleAt(sceneProgress);
+                if (f != null && !f.isRecycled()) return f;
+            }
+            java.util.List<Bitmap> distinctImgs = new java.util.ArrayList<>();
             for (Bitmap b : sceneImages) {
-                if (b != null && !b.isRecycled()) return b;
+                if (b != null && !b.isRecycled()) distinctImgs.add(b);
+            }
+            if (distinctImgs.size() >= 2) {
+                return distinctImgs.get(idx % distinctImgs.size());
             }
             return null;
         }
@@ -255,14 +266,21 @@ public class VideoProviderEngine {
             return media;
         }
 
+        boolean wantAiVideo = isAiAnimPrompt(script);
         boolean forceHtml = (script != null && script.customHtml != null && !script.customHtml.trim().isEmpty())
-                || "html_motion".equals(chosen);
+                || "html_motion".equals(chosen)
+                || ("auto_cascade".equals(chosen) && !wantAiVideo);
         if (forceHtml) {
             attachSceneStickers(prefs, script, media);
             media.providerUsed = "html_motion";
             media.providerLabel = labelFor("html_motion");
             if (cb != null) cb.onStage("Preparing HTML5 + WAAPI Motion Studio...");
             prefs.addLog("Video Engine active: " + media.providerLabel);
+            return media;
+        }
+        if ("auto2d_pro".equals(chosen) || "auto3d_pro".equals(chosen)) {
+            media.providerUsed = "html_motion";
+            media.providerLabel = labelFor("html_motion");
             return media;
         }
         boolean hasExternalVideoKey = !prefs.getFalKey().isEmpty()
@@ -282,16 +300,13 @@ public class VideoProviderEngine {
                 || !prefs.getCustomVideoUrl().isEmpty()
                 || prefs.hasGoogleFlowCookies()
                 || hasConnectedVideoMcp(prefs);
-        boolean forceZeroGpu = isAiAnimPrompt(script);
+        boolean forceZeroGpu = wantAiVideo;
         if ("auto_cascade".equals(chosen) && !hasExternalVideoKey && firstAiStudioKey(prefs).isEmpty() && !forceZeroGpu) {
             attachSceneStickers(prefs, script, media);
             media.providerUsed = "html_motion";
             media.providerLabel = labelFor("html_motion");
             if (cb != null) cb.onStage("Preparing Dynamic HTML5 Motion Graphics Studio...");
             prefs.addLog("Video Engine active: " + media.providerLabel);
-            return media;
-        }
-        if ("auto2d_pro".equals(chosen) || "auto3d_pro".equals(chosen)) {
             return media;
         }
 
@@ -400,7 +415,10 @@ public class VideoProviderEngine {
             }
         }
 
-        prefs.addLog("Video Engine: JarvisOS Media GPU Offline active");
+        attachSceneStickers(prefs, script, media);
+        media.providerUsed = "html_motion";
+        media.providerLabel = labelFor("html_motion");
+        prefs.addLog("Video Engine: " + media.providerLabel + " active");
         return media;
     }
 
@@ -1636,21 +1654,29 @@ public class VideoProviderEngine {
         }
     }
 
+    private static final java.util.regex.Pattern EXPLICIT_AI_VID_PATTERN = java.util.regex.Pattern.compile(
+            "\\b(ai\\s+video|real\\s+video|realistic|photoreal(?:istic)?|cinematic\\s+video|anime|cartoon|"
+            + "fight|battle|goku|gojo|superhero|stock\\s+video|footage|b-roll|wireflow|google[\\s_-]?flow|"
+            + "labs\\.google|kie(?:\\.ai)?|wavespeed|piapi|eachlabs|minimax|hailuo|302\\.ai|luma|fal(?:\\.ai)?|"
+            + "replicate|veo|runway|higgsfield|kling|wan\\s?2?(?:\\.\\d)?|heygen|sora|pexels|pixabay|"
+            + "zerogpu|hfspace|hf_zerogpu|cogvideo|ltx)\\b",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+    public static boolean hasExplicitAiVideoKeyword(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return false;
+        return EXPLICIT_AI_VID_PATTERN.matcher(rawText).find();
+    }
+
     private static boolean isAiAnimPrompt(StoryScript script) {
         if (script == null) return false;
         StringBuilder sb = new StringBuilder();
         if (script.title != null) sb.append(script.title).append(' ');
         if (script.scenes != null) {
             for (StoryScript.Scene sc : script.scenes) {
-                if (sc.visualPrompt != null) sb.append(sc.visualPrompt).append(' ');
                 if (sc.subtitle != null) sb.append(sc.subtitle).append(' ');
             }
         }
-        String low = sb.toString().toLowerCase(Locale.US);
-        for (String w : new String[]{"zerogpu", "hfspace", "anime", "real video", "ai video", "cinematic", "fight", "ltx", "cogvideo", "wan2"}) {
-            if (low.contains(w)) return true;
-        }
-        return false;
+        return hasExplicitAiVideoKeyword(sb.toString());
     }
 
     private static boolean fillHfZeroGpuVideo(MediaPrefsAdapter prefs, StoryScript script, File cacheDir, PreparedMedia media) {

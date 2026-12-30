@@ -3141,28 +3141,12 @@ public class AgentNativeEngine {
                             || pl.contains("explainer") || pl.contains("html_motion") || pl.contains("dashboard");
                     boolean isZeroGpuReq = pl.contains("zerogpu") || pl.contains("hfspace")
                             || pl.contains("hf_zerogpu") || pl.contains("cogvideo") || pl.contains("ltx");
-                    boolean isAiVidPrompt = pl.contains("wireflow") || pl.contains("google flow") || pl.contains("google_flow")
-                            || pl.contains("labs.google") || pl.contains("kie") || pl.contains("wavespeed")
-                            || pl.contains("piapi") || pl.contains("eachlabs") || pl.contains("minimax") || pl.contains("hailuo")
-                            || pl.contains("302") || pl.contains("luma")
-                            || pl.contains("fal") || pl.contains("replicate") || pl.contains("veo")
-                            || pl.contains("runway") || pl.contains("higgsfield") || pl.contains("kling")
-                            || pl.contains("wan") || pl.contains("ai video") || pl.contains("real video")
-                            || pl.contains("realistic") || pl.contains("cinematic") || pl.contains("anime") || pl.contains("scene");
-                    boolean hasVideoKeys = com.israil.jarvisos.GeckoBrowserEngine.hasCookieInVault(db, "labs.google", "");
-                    if (!hasVideoKeys) {
-                        for (String vp : new String[]{"plat:kie", "plat:wireflow", "plat:minimax", "plat:replicate",
-                                "plat:eachlabs", "plat:fal", "plat:piapi", "plat:wavespeed",
-                                "mcp_token:fal", "mcp_token:runway", "mcp_token:higgsfield", "mcp_token:heygen", "mcp_token:apipod",
-                                "mcp_token:invideo", "mcp_token:varg", "mcp_token:ghostviral", "mcp_token:pictory"}) {
-                            if (!db.getSecret(vp).isEmpty()) { hasVideoKeys = true; break; }
-                        }
-                    }
+                    boolean isAiVidPrompt = com.israil.jarvisos.media.VideoProviderEngine.hasExplicitAiVideoKeyword(pl);
                     if (pl.contains("google flow") || pl.contains("labs.google")) videoEngine = "google_flow";
                     else if (isDocu) videoEngine = "documentary_free";
                     else if (wantsMotionGraphic) videoEngine = "html_motion";
                     else if (isZeroGpuReq) videoEngine = "hf_zerogpu";
-                    else if (isAiVidPrompt || hasVideoKeys) {
+                    else if (isAiVidPrompt) {
                         videoEngine = ("auto_cascade".equals(prevVideoPref) || prevVideoPref.isEmpty() || "html_motion".equals(prevVideoPref))
                                 ? "auto_cascade" : prevVideoPref;
                     } else {
@@ -3280,7 +3264,7 @@ public class AgentNativeEngine {
                     JSONObject cur = db.getSocialPost(pid);
                     if (cur == null) return new JSONObject().put("ok", false).put("error", "Post not found: " + pid).toString();
                     String nextTopic = args.optString("topic", args.optString("title", cur.optString("topic", cur.optString("title", "JarvisOS Video"))));
-                    String prevVp = db.getSetting("video_provider", "auto_cascade");
+                    String prevVp = db.getSetting("video_provider", "html_motion");
                     JarvisSocialEngine.applyVoiceAndVideoOverrides(db, args.optString("voice_persona", ""), args.optString("video_engine", ""), nextTopic);
                     JSONObject rr = JarvisSocialEngine.renderSingleStyledVideo(ctx, db, this, nextTopic,
                             cur.optString("source_ref", ""), cur.optInt("aspect", 0), cur.optInt("duration_sec", 16), "", "", false);

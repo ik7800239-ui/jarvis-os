@@ -32,18 +32,18 @@ public class VideoStyleCloner {
         public String styleArchetype = "viral_kinetic"; // app_promo | viral_kinetic | dark_suspense | desi_banter | warm_story | clean_cinematic | tech_hud | news_alert | minimal_aesthetic
         public String captionStyle = "center_pop";      // center_pop | lower_third | top_hook | minimal | none
         public String transitionStyle = "zoom_punch";   // whip_left | zoom_punch | cross_dissolve
-        public boolean showTopHeader = false;
+        public boolean showTopHeader = true;
         public boolean showEqualizer = false;
         public boolean showParticles = true;
         public boolean darkMode = true;
         public boolean visualCloneOnly = true;
         public float cutCadenceSec = 2.0f;
         public String motionStyle = "fast_cut";         // fast_cut | ken_burns | smooth_drift | pulse_beat
-        public int colorBgTop = Color.parseColor("#0B1020");
-        public int colorBgBottom = Color.parseColor("#1E1B4B");
+        public int colorBgTop = Color.parseColor("#070B14");
+        public int colorBgBottom = Color.parseColor("#0B1224");
         public int colorAccent = Color.parseColor("#22D3EE");
         public int colorText = Color.WHITE;
-        public int suggestedTheme = StoryScript.THEME_3D_CITY;
+        public int suggestedTheme = StoryScript.THEME_3D_POLY;
         public int suggestedFormat = StoryScript.FORMAT_STORY;
         public int suggestedBgm = 2;
         public float cutEnergy = 0.16f;
@@ -353,7 +353,7 @@ public class VideoStyleCloner {
                     bp.transitionStyle = "whip_left";
                     bp.cutCadenceSec = 1.6f;
                     bp.captionStyle = "center_pop";
-                    bp.showTopHeader = false;
+                    bp.showTopHeader = true;
                 } else if (bp.cutEnergy > 0.12f) {
                     bp.motionStyle = "pulse_beat";
                     bp.transitionStyle = "zoom_punch";

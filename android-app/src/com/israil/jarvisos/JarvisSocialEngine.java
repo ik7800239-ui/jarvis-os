@@ -323,7 +323,12 @@ public class JarvisSocialEngine {
             db.setSetting("video_provider", "pollinations_motion");
         } else if (!ve.isEmpty()) {
             db.setSetting("video_provider", ve);
-        } else if (combined.contains("html motion") || combined.contains("waapi") || combined.contains("html5 video")) {
+        } else if (com.israil.jarvisos.media.VideoProviderEngine.hasExplicitAiVideoKeyword(combined)) {
+            String cur = db.getSetting("video_provider", "html_motion");
+            if (cur == null || cur.trim().isEmpty() || "html_motion".equals(cur)) {
+                db.setSetting("video_provider", "auto_cascade");
+            }
+        } else {
             db.setSetting("video_provider", "html_motion");
         }
     }

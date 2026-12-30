@@ -236,8 +236,15 @@ def _fmt_ass_ts(sec: float) -> str:
     return f"{h}:{m:02d}:{int(rem):02d}.{cs:02d}"
 
 
-def _write_ass_karaoke(ass_path: Path, words: list[dict[str, Any]], w: int, h: int) -> None:
-    fs = 60 if h > w else 48
+def _write_ass_karaoke(
+    ass_path: Path,
+    words: list[dict[str, Any]],
+    w: int,
+    h: int,
+    scenes_meta: list[dict[str, Any]] | None = None,
+    title: str = "JARVIS OS",
+) -> None:
+    fs = 54 if h > w else 44
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -246,26 +253,154 @@ def _write_ass_karaoke(ass_path: Path, words: list[dict[str, Any]], w: int, h: i
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: JarvisPop,Sans,{fs},&H0015CCFA,&H00FFFFFF,&H00170602,&H00000000,-1,0,0,0,100,100,0,0,1,5,3,2,24,24,110,1",
+        f"Style: JarvisPop,Sans,{fs},&H00EED322,&H00FFFFFF,&H00170602,&H90180904,-1,0,0,0,100,100,1.5,0,1,4,2,2,28,28,118,1",
+        f"Style: JarvisPill,Sans,{max(20, fs // 2)},&H00F8FAFC,&H00EED322,&H0028180A,&HCC180B07,-1,0,0,0,100,100,1.0,0,3,8,0,7,28,28,28,1",
+        f"Style: JarvisHero,Sans,{int(fs * 0.96)},&H00FFFFFF,&H00EED322,&H00170602,&H00000000,-1,0,0,0,100,100,0.4,0,1,3,2,5,48,48,24,1",
+        f"Style: JarvisWm,Sans,{int(fs * 2.5)},&HEFFFFFFF,&HEFFFFFFF,&HEF000000,&H00000000,-1,0,0,0,100,100,4.0,0,1,0,0,5,24,24,24,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    for idx in range(0, len(words), 2):
-        chunk = words[idx : idx + 2]
+    total_sc = len(scenes_meta or [])
+    for si, sm in enumerate(scenes_meta or []):
+        s_val = float(sm.get("start", 0.0))
+        e_val = float(sm.get("end") or (s_val + max(0.5, float(sm.get("dur") or 2.0))))
+        s_t = _fmt_ass_ts(s_val)
+        e_t = _fmt_ass_ts(e_val)
+        sc_title = re.sub(r"[{}\\\n]+", " ", str(sm.get("title") or title or "JARVIS OS")).strip()
+        if len(sc_title) > 36:
+            cut = sc_title[:36].rsplit(" ", 1)[0].strip()
+            if len(cut) >= 12:
+                sc_title = cut
+        wm_word = (sc_title.split()[0] if sc_title.split() else "JARVIS").upper()[:9]
+        badge = re.sub(r"[{}\\\n]+", " ", str(sm.get("badge") or f"STEP {si + 1:02d}")).strip().upper()[:14]
+        lines.append(f"Dialogue: 0,{s_t},{e_t},JarvisWm,,0,0,0,,{{\\an5\\pos({w // 2},{int(h * 0.44)})}}{wm_word}")
+        lines.append(
+            f"Dialogue: 2,{s_t},{e_t},JarvisPill,,0,0,0,,"
+            f"{{\\an7\\pos(28,28)\\3c&H20120B&}}{{\\c&HEED322&}}● {{\\c&HF8FAFC&}}JARVIS OS // {badge}"
+        )
+        lines.append(
+            f"Dialogue: 2,{s_t},{e_t},JarvisPill,,0,0,0,,"
+            f"{{\\an9\\pos({w - 28},28)\\3c&H20120B&}}{{\\c&HEED322&}}{si + 1:02d} / {max(1, total_sc):02d}"
+        )
+        hero_y = int(h * (0.64 if (si % 4) in (0, 2) else 0.58))
+        if (si % 4) == 3:
+            hero_txt = f"{{\\fnmonospace\\an4\\pos({int(w * 0.14)},{int(h * 0.39)})\\c&HEED322&}}$ jarvis-os --run\\N{{\\c&H99D334&}}✓ {sc_title[:24]}"
+            lines.append(f"Dialogue: 3,{s_t},{e_t},JarvisHero,,0,0,0,,{hero_txt}")
+        else:
+            lines.append(f"Dialogue: 3,{s_t},{e_t},JarvisHero,,0,0,0,,{{\\an5\\pos({w // 2},{hero_y})}}{sc_title}")
+
+    for idx in range(0, len(words), 3):
+        chunk = words[idx : idx + 3]
         if not chunk:
             continue
         st = float(chunk[0].get("start", 0.0))
-        en = max(st + 0.18, float(chunk[-1].get("end", st + 0.5)))
+        en = max(st + 0.22, float(chunk[-1].get("end", st + 0.5)))
         k_parts = []
         for wd in chunk:
             cs = max(6, int(round((float(wd.get("end", st + 0.25)) - float(wd.get("start", st))) * 100)))
-            clean_w = re.sub(r"[{}\\\n]", "", str(wd.get("word") or "")).upper()
+            clean_w = re.sub(r"[{}\\\n]", "", str(wd.get("word") or "")).strip().upper()
             if clean_w:
                 k_parts.append(f"{{\\kf{cs}}}{clean_w}")
         if k_parts:
-            lines.append(f"Dialogue: 0,{_fmt_ass_ts(st)},{_fmt_ass_ts(en)},JarvisPop,,0,0,0,,{' '.join(k_parts)}")
+            lines.append(f"Dialogue: 4,{_fmt_ass_ts(st)},{_fmt_ass_ts(en)},JarvisPop,,0,0,0,,{'   '.join(k_parts)}")
     ass_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _draw_hud_ppm(out_path: Path, pw: int, ph: int, si: int, acc_rgb: tuple[int, int, int]) -> None:
+    """Fast pure-stdlib #070B14 JarvisOS cosmic HUD rasterizer (zero PIL dependency)."""
+    buf = bytearray(pw * ph * 3)
+    cx, cy = pw // 2, int(ph * 0.42)
+    step = max(16, pw // 10)
+    ar, ag, ab = acc_rgb
+    for py in range(ph):
+        t_y = py / float(max(1, ph - 1))
+        base_r = int(7 + 5 * t_y)
+        base_g = int(11 + 7 * t_y)
+        base_b = int(20 + 16 * t_y)
+        on_hgrid = (py % step == 0)
+        off = py * pw * 3
+        for px in range(pw):
+            d = math.hypot(px - cx, py - cy)
+            glow = max(0.0, 1.0 - d / (pw * 0.65))
+            r = base_r + int(ar * 0.20 * glow)
+            g = base_g + int(ag * 0.20 * glow)
+            b = base_b + int(ab * 0.22 * glow)
+            if on_hgrid or (px % step == 0):
+                r += 7
+                g += 10
+                b += 16
+            buf[off + px * 3] = min(255, r)
+            buf[off + px * 3 + 1] = min(255, g)
+            buf[off + px * 3 + 2] = min(255, b)
+
+    def _put(x: int, y: int, col: tuple[int, int, int]) -> None:
+        if 0 <= x < pw and 0 <= y < ph:
+            o = (y * pw + x) * 3
+            buf[o], buf[o + 1], buf[o + 2] = col
+
+    def _rect(x0: int, y0: int, x1: int, y1: int, col: tuple[int, int, int], fill: bool = True) -> None:
+        xa, xb = max(0, min(x0, x1)), min(pw - 1, max(x0, x1))
+        ya, yb = max(0, min(y0, y1)), min(ph - 1, max(y0, y1))
+        if fill:
+            for yy in range(ya, yb + 1):
+                for xx in range(xa, xb + 1):
+                    _put(xx, yy, col)
+        else:
+            for xx in range(xa, xb + 1):
+                _put(xx, ya, col)
+                _put(xx, yb, col)
+            for yy in range(ya, yb + 1):
+                _put(xa, yy, col)
+                _put(xb, yy, col)
+
+    def _circle(xc: int, yc: int, rad: int, col: tuple[int, int, int], fill: bool = False) -> None:
+        r2 = rad * rad
+        for dy in range(-rad, rad + 1):
+            for dx in range(-rad, rad + 1):
+                d2 = dx * dx + dy * dy
+                if (fill and d2 <= r2) or (not fill and abs(d2 - r2) <= max(rad * 2, 3)):
+                    _put(xc + dx, yc + dy, col)
+
+    mode = si % 4
+    if mode == 0:
+        _circle(cx, cy - ph // 16, int(pw * 0.24), acc_rgb, fill=False)
+        _circle(cx, cy - ph // 16, int(pw * 0.16), (99, 102, 241), fill=False)
+        s_half = max(10, pw // 14)
+        _rect(cx - s_half, cy - ph // 16 - s_half, cx + s_half, cy - ph // 16 + s_half, (11, 18, 36), fill=True)
+        _rect(cx - s_half, cy - ph // 16 - s_half, cx + s_half, cy - ph // 16 + s_half, acc_rgb, fill=False)
+        _circle(cx, cy - ph // 16, max(4, s_half // 3), acc_rgb, fill=True)
+    elif mode == 1:
+        _rect(int(pw * 0.10), int(ph * 0.25), int(pw * 0.90), int(ph * 0.52), (11, 18, 36), fill=True)
+        _rect(int(pw * 0.10), int(ph * 0.25), int(pw * 0.90), int(ph * 0.52), acc_rgb, fill=False)
+        for rr in range(5):
+            for cc in range(12):
+                dot_col = acc_rgb if rr * 12 + cc < 24 else ((52, 211, 153) if rr * 12 + cc < 46 else (45, 55, 72))
+                _circle(int(pw * 0.16 + cc * pw * 0.06), int(ph * 0.30 + rr * ph * 0.032), max(3, pw // 70), dot_col, fill=True)
+        _rect(int(pw * 0.16), int(ph * 0.47), int(pw * 0.84), int(ph * 0.49), (30, 41, 59), fill=True)
+        _rect(int(pw * 0.16), int(ph * 0.47), int(pw * 0.72), int(ph * 0.49), (16, 185, 129), fill=True)
+    elif mode == 2:
+        orb = int(pw * 0.23)
+        _circle(cx, cy - ph // 18, orb, (45, 75, 105), fill=False)
+        _circle(cx, cy - ph // 18, max(12, pw // 14), (11, 18, 36), fill=True)
+        _circle(cx, cy - ph // 18, max(12, pw // 14), acc_rgb, fill=False)
+        for k in range(6):
+            ang = k * math.pi / 3.0 - math.pi / 2.0
+            sx = cx + int(orb * math.cos(ang))
+            sy = (cy - ph // 18) + int(orb * math.sin(ang))
+            _circle(sx, sy, max(6, pw // 28), (16, 185, 129) if k % 2 else acc_rgb, fill=True)
+    else:
+        _rect(int(pw * 0.09), int(ph * 0.27), int(pw * 0.91), int(ph * 0.56), (5, 10, 22), fill=True)
+        _rect(int(pw * 0.09), int(ph * 0.27), int(pw * 0.91), int(ph * 0.56), acc_rgb, fill=False)
+        for d, dc in enumerate(((239, 68, 68), (245, 158, 11), (34, 197, 94))):
+            _circle(int(pw * 0.14 + d * pw * 0.045), int(ph * 0.305), max(3, pw // 75), dc, fill=True)
+
+    # Cosmic stars
+    for i in range(18):
+        _circle(int((math.sin(i * 2.1 + si) * 0.44 + 0.5) * pw), int(((i * 37 + si * 29) % ph)), 1, (226, 232, 240), fill=True)
+
+    header = f"P6\n{pw} {ph}\n255\n".encode("ascii")
+    out_path.write_bytes(header + bytes(buf))
 
 
 def search_free_documentary_video(query: str) -> str:
@@ -909,13 +1044,13 @@ def _try_download_broll_clip(
     out_file: Path,
     portrait: bool,
     allow_docu_free: bool = False,
-    v_mode: str = "auto_cascade",
+    v_mode: str = "html_motion",
     db: Any = None,
     full_prompt: str = "",
 ) -> bool:
     if vault is None and db is None:
         return False
-    mode = str(v_mode or "auto_cascade").strip().lower()
+    mode = str(v_mode or "html_motion").strip().lower()
     ai_prompt = full_prompt.strip() or kw
     async_rest_modes = {"kie_video", "wavespeed_video", "piapi_video", "eachlabs_video", "minimax_video", "302ai_video", "luma_video"}
     if mode == "wireflow_video" and _try_generate_wireflow_video(ai_prompt, vault, db, out_file):
@@ -1042,6 +1177,8 @@ def apply_voice_and_video_overrides(db: Any, voice_persona: str = "", video_engi
         db.set_setting("video_provider", "auto2d_pro")
     elif ve:
         db.set_setting("video_provider", ve)
+    else:
+        db.set_setting("video_provider", "html_motion")
 
 
 def render_studio_video(
@@ -1137,9 +1274,9 @@ def render_studio_video(
             voice_path.write_bytes(voice_bytes)
 
         ass_path = tdp / "captions.ass"
-        use_ass = _ffmpeg_has_ass() and bool(words)
+        use_ass = _ffmpeg_has_ass() and (bool(words) or bool(scenes_meta))
         if use_ass:
-            _write_ass_karaoke(ass_path, words, w, h)
+            _write_ass_karaoke(ass_path, words, w, h, scenes_meta=scenes_meta, title=prompt[:42])
 
         v_mode = str(db.get_setting("video_provider", "html_motion") if db else "html_motion").strip().lower()
         is_docu_mode = v_mode == "documentary_free"
@@ -1147,7 +1284,7 @@ def render_studio_video(
 
         # Normalize every scene to a uniform seg_dur YUV420p segment clip
         norm_clips: list[Path] = []
-        pw, ph = w // 4, h // 4  # Fast low-RAM gradient canvas for Core 2 Duo
+        pw, ph = max(240, w // 2), max(240, h // 2)  # Crisp yet fast low-RAM HUD canvas
         palettes = [
             ((11, 16, 32), (30, 27, 75), (34, 211, 238)),
             ((16, 20, 44), (49, 46, 129), (99, 102, 241)),
@@ -1196,23 +1333,12 @@ def render_studio_video(
                 if src_still is None:
                     c_top, c_bot, c_acc = palettes[(si + seed) % len(palettes)]
                     ppm_p = tdp / f"s_{si}.ppm"
-                    rows_b = bytearray(f"P6\n{pw} {ph}\n255\n".encode("ascii"))
-                    cy, cx = int(ph * (0.35 + 0.06 * si)), int(pw * (0.38 + 0.1 * (si % 3)))
-                    for py in range(ph):
-                        t_y = py / float(max(1, ph - 1))
-                        r0 = int(c_top[0] * (1 - t_y) + c_bot[0] * t_y)
-                        g0 = int(c_top[1] * (1 - t_y) + c_bot[1] * t_y)
-                        b0 = int(c_top[2] * (1 - t_y) + c_bot[2] * t_y)
-                        for px in range(pw):
-                            glow = max(0.0, 1.0 - math.hypot(px - cx, py - cy) / (pw * 0.62))
-                            rows_b.append(min(255, int(r0 + c_acc[0] * 0.36 * glow)))
-                            rows_b.append(min(255, int(g0 + c_acc[1] * 0.36 * glow)))
-                            rows_b.append(min(255, int(b0 + c_acc[2] * 0.36 * glow)))
-                    ppm_p.write_bytes(bytes(rows_b))
+                    _draw_hud_ppm(ppm_p, pw, ph, si, c_acc)
                     src_still = ppm_p
 
                 crop_prefix = "crop=iw:ih*0.87:0:0," if src_still == raw_img else ""
-                vf = f"{crop_prefix}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='min(zoom+0.0014,1.14)':d=1:s={w}x{h}:fps=24,format=yuv420p"
+                z_expr = "min(zoom+0.0005,1.03)" if src_still == ppm_p else "min(zoom+0.0014,1.14)"
+                vf = f"{crop_prefix}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='{z_expr}':d=1:s={w}x{h}:fps=24,format=yuv420p"
                 r_still = subprocess.run(
                     [
                         "ffmpeg", "-y", "-threads", "2", "-loop", "1", "-t", f"{seg_dur:.2f}", "-i", str(src_still),
