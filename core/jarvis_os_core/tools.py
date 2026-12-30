@@ -836,6 +836,32 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ffmpeg_video",
+        "description": "Local zero-API FFmpeg + Pillow + edge-tts video & reel toolkit (kajisho5/n0an/bryanwhl skills): probe, crop_vertical (9:16), trim, concat, xfade_merge (40+ transitions + Ken Burns), reel_from_slides (1080x1920 30fps + ASS karaoke), burn_captions, normalize_audio (loudnorm), extract_frames.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "description": "probe | crop_vertical | trim | concat | xfade_merge | reel_from_slides | burn_captions | normalize_audio | extract_frames"},
+                "input_path": {"type": "string"},
+                "inputs": {"type": "array", "items": {"type": "string"}},
+                "output_path": {"type": "string"},
+                "prompt": {"type": "string"},
+                "narration": {"type": "string"},
+                "text": {"type": "string"},
+                "audio_path": {"type": "string"},
+                "transition": {"type": "string"},
+                "slide_sec": {"type": "number"},
+                "transition_sec": {"type": "number"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "fps": {"type": "integer"},
+                "start_sec": {"type": "number"},
+                "duration_sec": {"type": "integer"},
+            },
+            "required": ["op"],
+        },
+    },
+    {
         "name": "social_campaign",
         "description": "Manage Studio videos (list, edit_post, reschedule_post, bulk_update, spread_daily, pause_post, resume_post, regenerate_video, retry_waiting_net, delete_post) and automate Instagram, YouTube & Facebook scheduling.",
         "parameters": {
@@ -900,6 +926,33 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["op"],
         },
     },
+    {
+        "name": "spawn_swarm",
+        "description": "Dispatch up to 10 AI agents simultaneously in parallel for a shared task (Architect, Coder, UI/3D, Research, Video/FFmpeg, Browser, Security, QA, DevOps, Social) and merge results.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string"},
+                "count": {"type": "integer"},
+                "roles": {"type": "array", "items": {"type": "string"}},
+                "cwd": {"type": "string"},
+            },
+            "required": ["task"],
+        },
+    },
+]
+
+SWARM_DEFAULT_ROLES: list[dict[str, str]] = [
+    {"id": "architect", "role": "Architect", "color": "#818CF8", "focus": "Architecture, interfaces, modularity & file plan"},
+    {"id": "coder", "role": "Coder", "color": "#22D3EE", "focus": "Clean core implementation & surgical edits"},
+    {"id": "designer", "role": "UI / 3D Designer", "color": "#F472B6", "focus": "Interactive UI, 3D visuals, animations & UX"},
+    {"id": "researcher", "role": "Researcher", "color": "#38BDF8", "focus": "Facts, docs, APIs, references & examples"},
+    {"id": "video", "role": "Video / FFmpeg", "color": "#FB923C", "focus": "Reels, FFmpeg transitions, voiceover & captions"},
+    {"id": "browser", "role": "Browser Ops", "color": "#A78BFA", "focus": "Web automation, cookies, auth & scraping"},
+    {"id": "security", "role": "Security Audit", "color": "#F87171", "focus": "Secret safety, edge-case guards & failure modes"},
+    {"id": "tester", "role": "Tester / QA", "color": "#34D399", "focus": "Unit tests, syntax checks, verification & edge cases"},
+    {"id": "devops", "role": "DevOps / Git", "color": "#FBBF24", "focus": "Build pipeline, Termux/CLI commands, git & deploy"},
+    {"id": "social", "role": "Growth / Studio", "color": "#EC4899", "focus": "Packaging, titles, descriptions, upload & launch"},
 ]
 
 _VALID_CUSTOM_TOOL = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
@@ -908,8 +961,8 @@ _HOT_RESERVED = {
     "read_file", "write_file", "edit_file", "multi_edit", "find_files", "code_symbols",
     "git_tool", "project_check", "list_files", "grep_search", "run_command", "manage_task",
     "search_web", "fetch_url", "browser_action", "platform_action", "memory_and_notes",
-    "mcp_call", "install_git_tool", "use_skill_plugin", "create_video", "social_campaign",
-    "remove_video_watermark", "hot_gate",
+    "mcp_call", "install_git_tool", "use_skill_plugin", "create_video", "ffmpeg_video",
+    "social_campaign", "remove_video_watermark", "hot_gate", "spawn_swarm",
 }
 
 
@@ -1632,16 +1685,16 @@ class ToolExecutor:
                     )
                     wants_motion = bool(custom_html.strip()) or any(k in pl for k in ("motion graphic", "infographic", "chart", "hud", "explainer", "html_motion", "dashboard"))
                     has_video_keys = any(bool((self.vault.get_platform_secret(p) or {}).get("token")) for p in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "replicate", "fal", "mcp:fal", "mcp:runway", "mcp:higgsfield", "mcp:heygen", "mcp:apipod", "mcp:invideo", "mcp:varg", "mcp:ghostviral", "mcp:pictory"))
-                    if any(k in pl for k in ("documentary", "history", "space", "nasa", "science", "mystery")):
+                    if any(k in pl for k in ("documentary", "history of", "nasa documentary", "wildlife", "biography")):
                         ve = "documentary_free"
                     elif wants_motion:
                         ve = "html_motion"
                     elif any(k in pl for k in ("zerogpu", "hfspace", "hf_zerogpu", "cogvideo", "ltx")):
                         ve = "hf_zerogpu"
-                    elif any(k in pl for k in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "hailuo", "302", "luma", "fal", "replicate", "veo", "runway", "higgsfield", "wan", "kling", "ai video", "real video", "realistic", "cinematic", "anime", "scene")) or has_video_keys:
+                    elif has_video_keys or any(k in pl for k in ("wireflow", "kie", "wavespeed", "piapi", "eachlabs", "minimax", "hailuo", "302", "luma", "fal", "replicate", "veo", "runway", "higgsfield", "kling")):
                         ve = "auto_cascade" if prev_vp in ("", "auto_cascade", "html_motion") else prev_vp
                     else:
-                        ve = prev_vp or "html_motion"
+                        ve = "html_motion" if prev_vp in ("", "auto_cascade") else prev_vp
                 apply_voice_and_video_overrides(
                     self.db,
                     str(args.get("voice_persona") or ""),
@@ -1724,6 +1777,21 @@ class ToolExecutor:
                 if st_post:
                     res_obj["studio_id"] = st_post.get("id", "")
                 return res_obj
+
+            if name == "ffmpeg_video":
+                from .video_engine import ffmpeg_video_tool
+                fres = ffmpeg_video_tool(
+                    op=str(args.get("op") or "probe"),
+                    args=args,
+                    out_dir=_hot_home() / "media_vault",
+                    vault=self.vault,
+                    db=self.db,
+                )
+                vp = str(fres.get("video_path") or "")
+                if vp and Path(vp).is_file():
+                    edited_files.append(vp)
+                    fres.setdefault("video_uri", f"/api/media/vault/{Path(vp).name}")
+                return fres
 
             if name == "social_campaign":
                 from .social_automation import (
@@ -2127,6 +2195,9 @@ class ToolExecutor:
                         res_wm["thumb_uri"] = f"/api/media/vault/{Path(str(res_wm['thumb_path'])).name}"
                 return res_wm
 
+            if name == "spawn_swarm":
+                return self._handle_spawn_swarm(args, cwd)
+
             if name == "hot_gate":
                 return self._handle_hot_gate(args)
 
@@ -2137,6 +2208,131 @@ class ToolExecutor:
             return {"ok": False, "error": f"Unknown tool: {name}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def _handle_spawn_swarm(
+        self,
+        args: dict[str, Any],
+        default_cwd: str = "",
+        progress_cb: Any = None,
+    ) -> dict[str, Any]:
+        """Run up to 10 worker agents concurrently for one goal and return combined output."""
+        import concurrent.futures
+
+        task = str(args.get("task") or args.get("prompt") or "").strip()
+        if not task:
+            return {"ok": False, "error": "Swarm task is required."}
+        count = max(1, min(10, int(args.get("count") or 10)))
+        req_roles = args.get("roles") if isinstance(args.get("roles"), list) else []
+        workers: list[dict[str, str]] = []
+        for idx in range(count):
+            base = dict(SWARM_DEFAULT_ROLES[idx % len(SWARM_DEFAULT_ROLES)])
+            if idx < len(req_roles) and str(req_roles[idx]).strip():
+                custom_r = str(req_roles[idx]).strip()
+                base = {"id": f"agent_{idx + 1}", "role": custom_r, "color": base["color"], "focus": custom_r}
+            workers.append(base)
+
+        from .providers import FailoverRouter, ProviderClient
+        client = ProviderClient(self.db, self.vault)
+        router = FailoverRouter(self.db, self.vault, client)
+        t0 = time.time()
+
+        def _run_worker(idx: int, spec: dict[str, str]) -> dict[str, Any]:
+            w_start = time.time()
+            aid = spec["id"]
+            role = spec["role"]
+            if callable(progress_cb):
+                try:
+                    progress_cb({"type": "worker", "index": idx, "id": aid, "role": role, "status": "running", "summary": f"Working on {spec['focus']}..."})
+                except Exception:
+                    pass
+            prompt_msg = (
+                f"You are Swarm Agent #{idx + 1}/{count}: {role} (Specialty: {spec['focus']}).\n"
+                f"Working Directory: {default_cwd}\n"
+                f"Shared Goal: {task}\n"
+                "Deliver ONLY your crisp, actionable domain plan/output in 3-5 bullet points."
+            )
+            try:
+                res = router.invoke_with_failover(
+                    f"swarm_{aid}_{int(t0)}",
+                    [{"role": "user", "content": prompt_msg}],
+                    f"You are JarvisOS {role}. Be brief, concrete, and non-redundant.",
+                    [],
+                    "auto",
+                    "auto",
+                )
+                txt = str(res.get("content") or "").strip() or f"{role} completed analysis."
+                out_w = {
+                    "id": aid,
+                    "index": idx,
+                    "role": role,
+                    "color": spec["color"],
+                    "status": "done",
+                    "model": f"{res.get('provider_id', '')}/{res.get('model_id', '')}".strip("/"),
+                    "summary": txt[:1200],
+                    "elapsed_ms": int((time.time() - w_start) * 1000),
+                }
+            except Exception as exc:
+                out_w = {
+                    "id": aid,
+                    "index": idx,
+                    "role": role,
+                    "color": spec["color"],
+                    "status": "standby",
+                    "summary": f"{role} prepared offline checklist for '{task[:60]}' ({spec['focus']}): {exc}",
+                    "elapsed_ms": int((time.time() - w_start) * 1000),
+                }
+            if callable(progress_cb):
+                try:
+                    progress_cb({"type": "worker", **out_w})
+                except Exception:
+                    pass
+            return out_w
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+            futs = [pool.submit(_run_worker, i, w) for i, w in enumerate(workers)]
+            results = [f.result() for f in futs]
+
+        done_cnt = sum(1 for r in results if r.get("status") == "done")
+        lines = [f"[{r['role']}] ({r['status']}): {r['summary']}" for r in results]
+        return {
+            "ok": True,
+            "agent_count": len(results),
+            "completed": done_cnt,
+            "elapsed_ms": int((time.time() - t0) * 1000),
+            "agents": results,
+            "combined_summary": "\n\n".join(lines),
+        }
+
+    def talk_swarm_agent(self, agent_id: str, role: str, message: str) -> dict[str, Any]:
+        """Direct 1-on-1 conversation with one of the 10 Swarm Agents."""
+        aid = (agent_id or "architect").strip()
+        spec = next((r for r in SWARM_DEFAULT_ROLES if r["id"] == aid), SWARM_DEFAULT_ROLES[0])
+        use_role = role.strip() or spec["role"]
+        msg = (message or "").strip()
+        if not msg:
+            return {"ok": False, "id": aid, "role": use_role, "error": "Empty message"}
+        from .providers import FailoverRouter, ProviderClient
+        client = ProviderClient(self.db, self.vault)
+        router = FailoverRouter(self.db, self.vault, client)
+        try:
+            res = router.invoke_with_failover(
+                f"swarm_dm_{aid}",
+                [{"role": "user", "content": msg}],
+                f"You are JarvisOS 3D Swarm Agent '{use_role}' (Focus: {spec['focus']}). Reply directly in the user's language (Hindi/Hinglish/English), helpful and concise.",
+                [],
+                "auto",
+                "auto",
+            )
+            return {
+                "ok": True,
+                "id": aid,
+                "role": use_role,
+                "color": spec["color"],
+                "reply": str(res.get("content") or "").strip(),
+                "model": f"{res.get('provider_id', '')}/{res.get('model_id', '')}".strip("/"),
+            }
+        except Exception as exc:
+            return {"ok": False, "id": aid, "role": use_role, "color": spec["color"], "error": str(exc)}
 
     def _handle_hot_gate(self, args: dict[str, Any]) -> dict[str, Any]:
         op = str(args.get("op") or "status").strip().lower()

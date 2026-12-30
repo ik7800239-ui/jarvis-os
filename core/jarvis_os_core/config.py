@@ -267,6 +267,121 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
         ],
         "priority": 95,
     },
+    {
+        "id": "xai",
+        "name": "xAI Grok",
+        "short": "Grok",
+        "color": "#0F172A",
+        "logo": "xai",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.x.ai/v1",
+        "models_url": "https://api.x.ai/v1/models",
+        "default_model": "grok-3-mini",
+        "fallback_models": [
+            {"id": "grok-3", "name": "Grok 3", "context": 131072, "tools": True, "vision": True, "tier": "pro"},
+            {"id": "grok-3-mini", "name": "Grok 3 Mini", "context": 131072, "tools": True, "vision": False, "tier": "fast"},
+        ],
+        "priority": 7,
+    },
+    {
+        "id": "nvidia",
+        "name": "NVIDIA NIM Inference",
+        "short": "NVIDIA",
+        "color": "#76B900",
+        "logo": "nvidia",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "models_url": "https://integrate.api.nvidia.com/v1/models",
+        "default_model": "meta/llama-3.3-70b-instruct",
+        "fallback_models": [
+            {"id": "meta/llama-3.3-70b-instruct", "name": "Llama 3.3 70B Instruct", "context": 131072, "tools": True, "vision": False, "tier": "pro"},
+            {"id": "nvidia/nemotron-3.5-lightning-30b-a3b", "name": "Nemotron 3.5 Lightning", "context": 262144, "tools": True, "vision": False, "tier": "fast"},
+        ],
+        "priority": 8,
+    },
+    {
+        "id": "perplexity",
+        "name": "Perplexity Sonar",
+        "short": "Perplexity",
+        "color": "#20B2AA",
+        "logo": "perplexity",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.perplexity.ai",
+        "models_url": "",
+        "default_model": "sonar-pro",
+        "fallback_models": [
+            {"id": "sonar-pro", "name": "Sonar Pro Search", "context": 127072, "tools": False, "vision": False, "tier": "pro"},
+            {"id": "sonar", "name": "Sonar Fast", "context": 127072, "tools": False, "vision": False, "tier": "fast"},
+        ],
+        "priority": 14,
+    },
+    {
+        "id": "cohere",
+        "name": "Cohere Command",
+        "short": "Cohere",
+        "color": "#39594D",
+        "logo": "cohere",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.cohere.ai/compatibility/v1",
+        "models_url": "https://api.cohere.ai/compatibility/v1/models",
+        "default_model": "command-a-03-2025",
+        "fallback_models": [
+            {"id": "command-a-03-2025", "name": "Command A", "context": 256000, "tools": True, "vision": False, "tier": "pro"},
+        ],
+        "priority": 15,
+    },
+    {
+        "id": "sambanova",
+        "name": "SambaNova Cloud",
+        "short": "SambaNova",
+        "color": "#EE5D1A",
+        "logo": "sambanova",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.sambanova.ai/v1",
+        "models_url": "https://api.sambanova.ai/v1/models",
+        "default_model": "Meta-Llama-3.3-70B-Instruct",
+        "fallback_models": [
+            {"id": "Meta-Llama-3.3-70B-Instruct", "name": "Llama 3.3 70B", "context": 131072, "tools": True, "vision": False, "tier": "fast"},
+        ],
+        "priority": 16,
+    },
+    {
+        "id": "fireworks-ai",
+        "name": "Fireworks AI",
+        "short": "Fireworks",
+        "color": "#6D28D9",
+        "logo": "fireworks",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.fireworks.ai/inference/v1",
+        "models_url": "https://api.fireworks.ai/inference/v1/models",
+        "default_model": "accounts/fireworks/routers/kimi-latest",
+        "fallback_models": [
+            {"id": "accounts/fireworks/routers/kimi-latest", "name": "Kimi Latest", "context": 1048576, "tools": True, "vision": True, "tier": "pro"},
+        ],
+        "priority": 17,
+    },
+    {
+        "id": "deepinfra",
+        "name": "DeepInfra Inference",
+        "short": "DeepInfra",
+        "color": "#2563EB",
+        "logo": "deepinfra",
+        "protocol": "openai",
+        "auth_type": "api_key",
+        "base_url": "https://api.deepinfra.com/v1/openai",
+        "models_url": "https://api.deepinfra.com/v1/openai/models",
+        "default_model": "meta-llama/Llama-3.3-70B-Instruct",
+        "fallback_models": [
+            {"id": "meta-llama/Llama-3.3-70B-Instruct", "name": "Llama 3.3 70B", "context": 131072, "tools": True, "vision": False, "tier": "fast"},
+        ],
+        "priority": 18,
+    },
 ]
 
 # 44 Built-in Themes matching complete Light & Dark palette variety
@@ -489,6 +604,7 @@ BUILTIN_MCP_PACKS: list[dict[str, Any]] = [
     {"id": "monetag_api", "name": "Monetag SSP Publisher API v5 (Token)", "tools_count": 8, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://api.monetag.com/v5", "auth_type": "oauth_or_token", "oauth_url": "https://monetag.com/"},
     {"id": "playwright_mcp", "name": "Playwright Browser MCP (Zero-Auth Stdio)", "tools_count": 20, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y @playwright/mcp@latest", "auth_type": "none"},
     {"id": "minimax_mcp", "name": "MiniMax Hailuo Video & Voice MCP (API Key)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "uvx minimax-mcp", "auth_type": "oauth_or_token"},
+    {"id": "ffmpeg_skill_local", "name": "FFmpeg Local Editor & Reel Skill (kajisho5 / n0an / bryanwhl — Zero-Key)", "tools_count": 41, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y ffmpeg-skill setup", "auth_type": "none", "pricing_tier": "daily_free", "category": "video", "description": "Zero-key local FFmpeg video editor, 40+ xfade transitions, Ken Burns reels, vertical 9:16 crop & karaoke ASS subtitle burn-in."},
 ]
 
 PET_PRESETS: list[dict[str, Any]] = [
@@ -708,7 +824,8 @@ _CAPABILITY_STOPWORDS = {
 _CAPABILITY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "monetag": ("monetag", "ad", "ads", "monetization", "banner", "vignette", "push", "sdk"),
     "openmontage": ("openmontage", "montage", "reel", "reels", "shorts", "video", "edit"),
-    "remotion": ("remotion", "motion", "animation", "video", "render"),
+    "ffmpeg": ("ffmpeg", "xfade", "zoompan", "drawtext", "captions", "loudnorm", "crop", "subtitles", "concat", "probe", "reel", "kajisho5", "n0an", "bryanwhl", "pillow", "edge_tts"),
+    "remotion": ("remotion", "motion", "animation", "video", "render", "haidrrrry", "arisynn", "gpu"),
     "video": ("video", "videos", "reel", "reels", "shorts"),
     "heygen": ("heygen", "avatar", "talking", "lipsync", "dub"),
     "invideo": ("invideo", "seedance"),
@@ -775,7 +892,12 @@ def auto_match_skills_plugins(user_text: str, limit: int = 3) -> list[dict[str, 
     cat = load_skills_plugins_catalog()
     items = list(cat.get("items") or [])
     cap = max(1, min(8, int(limit or 3)))
-    top_repos = {"openmontage", "monetag-tg-sdk", "ecc", "superpowers", "claude-plugins-official", "awesome-openclaw-skills"}
+    top_repos = {
+        "openmontage", "monetag-tg-sdk", "ecc", "superpowers", "claude-plugins-official",
+        "awesome-openclaw-skills", "kajisho5/ffmpeg-skill", "n0an/ffmpeg-skill",
+        "bryanwhl/ffmpeg-video-editor", "haidrrrry/claude-remotion-skill",
+        "arisynn/remotion-gpu-bridge", "jarvis-os/native-video", "remotion-dev/skills",
+    }
 
     scored: list[tuple[int, dict[str, Any]]] = []
     for it in items:

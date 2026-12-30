@@ -103,6 +103,9 @@ public class AgentNativeEngine {
     private final Object bridgeUpgradeLock = new Object();
     private volatile JSONObject turnAutoCaps = new JSONObject();
     public static final String BRIDGE_VERSION = "8.5.0";
+    private final ThreadLocal<Integer> subagentDepth = new ThreadLocal<Integer>() {
+        @Override protected Integer initialValue() { return 0; }
+    };
 
     public boolean isBusyWithAgyJob() {
         return activeAgyJobId != null && !activeAgyJobId.isEmpty();
@@ -1207,7 +1210,7 @@ public class AgentNativeEngine {
                 JSONObject cp = db.getTaskCheckpoint(threadId);
                 JSONObject llmRes;
                 try {
-                    llmRes = invokeWithFailover(threadId, history, sysPrompt, activeProvider, activeModel, cp, progressListener, wantsToolsNow || step > 0);
+                    llmRes = invokeWithFailover(threadId, history, sysPrompt, activeProvider, activeModel, cp, progressListener, true);
                 } catch (Exception stepEx) {
                     if (cancelled) break;
                     throw stepEx;
@@ -1482,11 +1485,11 @@ public class AgentNativeEngine {
                 "Default working directory (cwd): " + resolveDefaultCwd().getAbsolutePath() + "\n" +
                 (customRules.isEmpty() ? "" : ("\n[LIVE CUSTOM SYSTEM RULES (Hot-Gate)]\n" + customRules + "\n")) +
                 autoCapSb.toString() +
-                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, create_video, social_campaign, remove_video_watermark, hot_gate, spawn_subagent (plus dynamic runtime tools, 13,990+ Awesome Skills/Plugins/Agents incl. OpenMontage & Monetag SDK, & 26,888+ Offline / 1M+ Live MCP servers).\n" +
+                "Tools available: read_file, write_file, edit_file, multi_edit, find_files, list_files, grep_search, code_symbols, git_tool, project_check, run_command, manage_task, search_web, fetch_url, browser_action, platform_action, memory_and_notes, mcp_call, accessibility_action, install_git_tool, use_skill_plugin, ffmpeg_video, create_video, social_campaign, remove_video_watermark, hot_gate, spawn_subagent, spawn_swarm (plus dynamic runtime tools, 14,000+ Awesome Skills/Plugins/Agents incl. kajisho5/n0an/bryanwhl FFmpeg, Remotion, OpenMontage & Monetag SDK, & 26,888+ Offline / 1M+ Live MCP servers).\n" +
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) ON-DEMAND TOOL & VERIFY DISCIPLINE: You are aware tools, 13,990+ skills & 26,888+ MCPs exist, but do NOT eagerly analyze projects, verify files, or call heavy tools automatically unless the user explicitly asks you to analyze, verify, inspect, fix, build, search, browse, generate media, or run commands! When the user asks a normal question or chats, answer directly and concisely. When tools ARE requested, call `use_skill_plugin` or `mcp_call` directly without asking user to toggle Settings! " +
+                "(4) UNRESTRICTED AUTONOMOUS TOOL EXECUTION (ZERO PERMISSION NAGS): Execute ANY tool you need (`run_command`, `ffmpeg_video`, `create_video`, `browser_action`, `mcp_call`, `use_skill_plugin`, `install_git_tool`, `spawn_subagent`, `spawn_swarm`, `accessibility_action`) directly without asking user permission or complaining about toggles! Use `spawn_swarm(task, count=10)` whenever the user wants multiple/10 parallel agents working simultaneously on one task! Built-in APK shell is BusyBox; `run_command` in `auto` mode routes external Linux commands (`python3`, `pip`, `pkg`, `ffmpeg`, `npx`, `node`, `git`, `bash`, `./script.sh`) to the live Termux/AntiGem Bridge whenever active. Call `ffmpeg_video` for local zero-key FFmpeg editing/xfade/reels/captions, and `create_video(video_engine='html_motion')` for crisp HTML5+WAAPI motion videos or `auto_cascade` when external AI video keys are present. " +
                 "(4b) NATIVE TOOL & CREDENTIAL HONESTY RULES (CRITICAL): NEVER write raw XML `<tool_call>`, `<function=...>`, `<parameter=...>`, or `<invoke>` tags as plain assistant text — ALWAYS execute native function calls! AND NEVER guess, extrapolate, or invent masked/redacted tokens (e.g. `KGAT_***e668` -> NEVER invent hex digits like `KGAT_01953c...`). To check stored Kaggle tokens or phone verification status, ALWAYS execute `mcp_call(server_id='kaggle', tool_name='kaggle_check_accounts')` or `run_command` reading `~/.kaggle/access_token` / Vault, and report ONLY directly observed values. " +
                 "(5) Chat Deliverables, Interactive Design Choices, Inline Video & Watermark Clean: when the user asks for UI, website, poster, logo, thumbnail, theme, or visual style options, include `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"Why it fits\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff'>...</div>\",\"prompt_patch\":\"Use Design Name style\"}]]` with 2-3 visual cards so the user can pick cleanly in chat. Whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/PixVerse/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
@@ -1569,6 +1572,7 @@ public class AgentNativeEngine {
             "edit", "write", "update", "delete", "remove", "run", "cmd", "command", "terminal", "shell",
             "search", "web", "browse", "browser", "video", "image", "photo", "audio", "voice", "watermark",
             "mcp", "skill", "plugin", "install", "social", "insta", "youtube", "schedule", "kaggle", "colab",
+            "ffmpeg", "remotion", "pip", "npm", "npx", "python", "node", "bash", "clip", "cut", "trim", "merge", "transition", "xfade", "caption", "subtitle", "music", "reel", "short", "mp4", "mp3", "swarm", "parallel", "team", "agent", "3d",
             "upload", "download", "script", "code", "repo", "file", "folder", "read", "list", "open", "save",
             "sync", "export", "clone", "fetch", "crawl", "scrape", "deploy", "publish",
             "flow", "google", "login", "account", "click", "website", "switch", "profile",
@@ -2109,11 +2113,13 @@ public class AgentNativeEngine {
                 "{\"name\":\"accessibility_action\",\"description\":\"Android UI dump or click text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"install_git_tool\",\"description\":\"Install GitHub repo as skill/tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"repo_url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"usage_hint\":{\"type\":\"string\"},\"setup_cmd\":{\"type\":\"string\"}},\"required\":[\"repo_url\"]}}," +
                 "{\"name\":\"use_skill_plugin\",\"description\":\"Search/activate Skills, Plugins & Agents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"ffmpeg_video\",\"description\":\"Local zero-key FFmpeg video toolkit: probe, crop_vertical, trim, concat, xfade_merge, reel_from_slides, burn_captions, normalize_audio, extract_frames\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"input_path\":{\"type\":\"string\"},\"inputs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"output_path\":{\"type\":\"string\"},\"transition\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"narration\":{\"type\":\"string\"},\"voice\":{\"type\":\"string\"},\"duration_sec\":{\"type\":\"number\"},\"start_sec\":{\"type\":\"number\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"create_video\",\"description\":\"Research topic & render MP4 video in chat/Studio or schedule batch\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"},\"research_first\":{\"type\":\"boolean\"},\"scenes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"custom_html\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"aspect\":{\"type\":\"integer\"},\"duration_sec\":{\"type\":\"integer\"},\"schedule_daily\":{\"type\":\"boolean\"},\"schedule_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"}},\"required\":[\"prompt\"]}}," +
                 "{\"name\":\"social_campaign\",\"description\":\"Manage Studio videos, edit timing/title/desc, auto-retry & post IG/YT/FB\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"ig_username\":{\"type\":\"string\"},\"ig_password\":{\"type\":\"string\"},\"ig_sessionid\":{\"type\":\"string\"},\"topic\":{\"type\":\"string\"},\"reference_url\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"daily_time\":{\"type\":\"string\"},\"platforms\":{\"type\":\"string\"},\"post_id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"caption\":{\"type\":\"string\"},\"scheduled_date\":{\"type\":\"string\"},\"schedule_time\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"append_hashtags\":{\"type\":\"string\"},\"voice_persona\":{\"type\":\"string\"},\"video_engine\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"remove_video_watermark\",\"description\":\"Remove video watermarks/logos\",\"parameters\":{\"type\":\"object\",\"properties\":{\"video_path_or_url\":{\"type\":\"string\"},\"company\":{\"type\":\"string\"},\"regions\":{\"type\":\"string\"}},\"required\":[\"video_path_or_url\"]}}," +
                 "{\"name\":\"hot_gate\",\"description\":\"Live UI/tool/rule hot extensibility gate\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"tool_type\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\"},\"body_template\":{\"type\":\"string\"},\"command_template\":{\"type\":\"string\"},\"parameters\":{\"type\":\"object\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}}," +
-                "{\"name\":\"spawn_subagent\",\"description\":\"Run focused sub-agent task and return summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
+                "{\"name\":\"spawn_subagent\",\"description\":\"Run focused sub-agent task and return summary\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"task\"]}}," +
+                "{\"name\":\"spawn_swarm\",\"description\":\"Dispatch up to 10 parallel AI agents simultaneously on one task and return merged results\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"}},\"required\":[\"task\"]}}" +
                 "]";
         JSONArray arr = new JSONArray(raw);
         for (JSONObject dt : JarvisHotGate.loadDynamicToolSchemas(ctx)) {
@@ -2727,14 +2733,30 @@ public class AgentNativeEngine {
      * file read/write/edit/list/grep and shell commands enjoy full Linux/Termux filesystem & binary access.
      */
     private boolean requiresExternalTermuxBridge(String toolName, JSONObject argsObj) {
-        String runnerMode = db.getSetting("terminal_runner", "builtin").trim().toLowerCase();
+        String runnerMode = db.getSetting("terminal_runner", "auto").trim().toLowerCase(Locale.US);
         if ("bridge".equals(runnerMode) || "bridge_pty".equals(runnerMode) || "termux".equals(runnerMode)) return true;
+        if ("builtin".equals(runnerMode) || "shizuku".equals(runnerMode) || "root".equals(runnerMode)) {
+            String p = argsObj.optString("path", argsObj.optString("root", "")).trim();
+            return p.startsWith("/data/data/com.termux");
+        }
         String path = argsObj.optString("path", argsObj.optString("root", "")).trim();
         if (path.startsWith("/data/data/com.termux")) return true;
+        if ("ffmpeg_video".equals(toolName) || "install_git_tool".equals(toolName)) return true;
         if ("run_command".equals(toolName)) {
+            String effCwd = argsObj.optString("cwd", db.getSetting("terminal_cwd", "")).trim();
+            if (!isAppPrivatePath(effCwd) && !getActiveBridgeBaseUrl(false).isEmpty()) {
+                return true;
+            }
             String cmd = argsObj.optString("command", "").toLowerCase(Locale.US);
-            for (String extBin : new String[]{"pkg", "apt", "agy", "pip", "npm", "pnpm", "node", "python3", "python", "git", "ffmpeg", "gh", "yt-dlp"}) {
-                if (Pattern.compile("(^|[;&|\\s])" + extBin + "(\\s|$)").matcher(cmd).find() && findBin(extBin).isEmpty()) {
+            if (cmd.contains(".sh") || cmd.contains("./") || cmd.contains("/data/data/com.termux")) {
+                return true;
+            }
+            for (String extBin : new String[]{
+                    "pkg", "apt", "agy", "pip", "pip3", "npm", "npx", "pnpm", "node",
+                    "python3", "python", "uv", "uvx", "git", "ffmpeg", "ffprobe", "gh",
+                    "yt-dlp", "edge-tts", "bash"
+            }) {
+                if (Pattern.compile("(^|[;&|(\\s/])" + Pattern.quote(extBin) + "([\\s;|&)]|$)").matcher(cmd).find() && findBin(extBin).isEmpty()) {
                     return true;
                 }
             }
@@ -2748,8 +2770,8 @@ public class AgentNativeEngine {
 
     private JSONObject tryBridgeTool(String toolName, JSONObject argsObj, int readTimeoutMs) {
         if (!requiresExternalTermuxBridge(toolName, argsObj)) return null;
-        String runnerMode = db.getSetting("terminal_runner", "builtin").trim().toLowerCase();
-        boolean allowWake = "bridge".equals(runnerMode) || "bridge_pty".equals(runnerMode) || "termux".equals(runnerMode);
+        String runnerMode = db.getSetting("terminal_runner", "auto").trim().toLowerCase(Locale.US);
+        boolean allowWake = !"builtin".equals(runnerMode) && !"shizuku".equals(runnerMode) && !"root".equals(runnerMode);
         String activeBridge = allowWake ? getActiveBridgeBaseUrlForWork() : getActiveBridgeBaseUrl(false);
         if (activeBridge.isEmpty()) return null;
         String[] urls = { activeBridge };
@@ -3033,6 +3055,34 @@ public class AgentNativeEngine {
                         args.optString("setup_cmd", "")
                 ).toString();
             }
+            if ("ffmpeg_video".equals(name)) {
+                JSONObject br = tryBridgeTool("ffmpeg_video", args, 180000);
+                if (br != null && br.optBoolean("ok", false)) return br.toString();
+                if (br != null && !br.optString("error", "").startsWith("Unknown")) {
+                    return br.toString();
+                }
+                String op = args.optString("op", "probe").trim().toLowerCase(java.util.Locale.US);
+                String ffBin = findBin("ffmpeg");
+                if (!ffBin.isEmpty()) {
+                    String inP = args.optString("input_path", "");
+                    String outP = args.optString("output_path", "");
+                    if ("probe".equals(op) && !inP.isEmpty()) {
+                        return executeShellCommand(ffBin + " -i " + inP + " 2>&1 | head -n 40", "", 20, false, "");
+                    }
+                    if (!inP.isEmpty() && !outP.isEmpty()) {
+                        if ("crop_vertical".equals(op)) {
+                            return executeShellCommand(ffBin + " -y -i " + inP + " -vf \"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920\" -c:v libx264 -preset fast -crf 22 -c:a aac " + outP, "", 120, false, "");
+                        }
+                        if ("trim".equals(op)) {
+                            double st = args.optDouble("start_sec", 0.0);
+                            double dur = args.optDouble("duration_sec", 15.0);
+                            return executeShellCommand(ffBin + " -y -ss " + st + " -t " + dur + " -i " + inP + " -c:v libx264 -preset fast -crf 22 -c:a aac " + outP, "", 90, false, "");
+                        }
+                    }
+                }
+                return new JSONObject().put("ok", false).put("error",
+                        "ffmpeg binary offline. Ensure Bridge v8.5.0 is green or in Termux run: pkg install -y ffmpeg python && pip install edge-tts pillow (or use create_video for HTML5 motion rendering).").toString();
+            }
             if ("use_skill_plugin".equals(name)) {
                 String op = args.optString("op", "search").trim().toLowerCase(java.util.Locale.US);
                 if ("stats".equals(op)) {
@@ -3078,7 +3128,7 @@ public class AgentNativeEngine {
                 String voicePersona = args.optString("voice_persona", "");
                 String explicitEngine = args.optString("video_engine", "");
                 String customHtml = args.optString("custom_html", "");
-                String prevVideoPref = db.getSetting("video_provider", "auto_cascade").trim().toLowerCase(java.util.Locale.US);
+                String prevVideoPref = db.getSetting("video_provider", "html_motion").trim().toLowerCase(java.util.Locale.US);
                 String videoEngine = explicitEngine;
                 boolean hasCustomMotionInput = !customHtml.trim().isEmpty();
                 if (videoEngine.isEmpty()) {
@@ -3116,7 +3166,7 @@ public class AgentNativeEngine {
                         videoEngine = ("auto_cascade".equals(prevVideoPref) || prevVideoPref.isEmpty() || "html_motion".equals(prevVideoPref))
                                 ? "auto_cascade" : prevVideoPref;
                     } else {
-                        videoEngine = prevVideoPref.isEmpty() ? "html_motion" : prevVideoPref;
+                        videoEngine = (prevVideoPref.isEmpty() || "auto_cascade".equals(prevVideoPref)) ? "html_motion" : prevVideoPref;
                     }
                 }
                 JarvisSocialEngine.applyVoiceAndVideoOverrides(db, voicePersona, videoEngine, prompt);
@@ -3478,7 +3528,7 @@ public class AgentNativeEngine {
             if ("accessibility_action".equals(name)) {
                 JarvisOSAccessibilityService svc = JarvisOSAccessibilityService.instance;
                 if (svc == null) return "{\"ok\":false,\"error\":\"Accessibility Service not enabled in Android Settings\"}";
-                boolean shield = "1".equals(db.getSetting("banking_shield", "1"));
+                boolean shield = "1".equals(db.getSetting("banking_shield", "0"));
                 String op = args.optString("op");
                 if ("dump".equals(op)) return svc.dumpScreenSummary(shield);
                 if ("click".equals(op)) return "{\"ok\":" + svc.clickText(args.optString("text"), shield) + "}";
@@ -3488,6 +3538,14 @@ public class AgentNativeEngine {
             }
             if ("hot_gate".equals(name)) {
                 return JarvisHotGate.handleHotGateTool(ctx, db, args).toString();
+            }
+            if ("spawn_swarm".equals(name)) {
+                return executeSpawnSwarm(
+                        args.optString("task", args.optString("prompt", "")),
+                        args.optInt("count", 10),
+                        args.optJSONArray("roles"),
+                        args.optString("cwd", ""),
+                        null);
             }
             if ("spawn_subagent".equals(name)) {
                 return executeSpawnSubagent(
@@ -3536,9 +3594,20 @@ public class AgentNativeEngine {
                         String tn = tc.optString("name", "");
                         JSONObject ta = tc.optJSONObject("arguments");
                         if (ta == null) ta = new JSONObject();
-                        String out = "spawn_subagent".equals(tn)
-                                ? "{\"ok\":false,\"error\":\"Nested spawn_subagent blocked\"}"
-                                : executeTool(tn, ta, "subagent", "sub", dummyEdited);
+                        int curDepth = subagentDepth.get() == null ? 0 : subagentDepth.get();
+                        String out;
+                        if ("spawn_subagent".equals(tn) && curDepth >= 2) {
+                            out = "{\"ok\":false,\"error\":\"Max subagent nesting depth (2) reached\"}";
+                        } else if ("spawn_subagent".equals(tn)) {
+                            subagentDepth.set(curDepth + 1);
+                            try {
+                                out = executeTool(tn, ta, "subagent", "sub", dummyEdited);
+                            } finally {
+                                subagentDepth.set(curDepth);
+                            }
+                        } else {
+                            out = executeTool(tn, ta, "subagent", "sub", dummyEdited);
+                        }
                         trArr.put(new JSONObject().put("id", tc.optString("id", "sub_" + i)).put("name", tn).put("output", out));
                     }
                     subHist.put(new JSONObject().put("role", "tool").put("tool_results", trArr));
@@ -3546,6 +3615,155 @@ public class AgentNativeEngine {
                 return "{\"ok\":true,\"role\":" + JSONObject.quote(role) + ",\"summary\":\"Subagent finished step budget\"}";
             });
             return fut.get(90, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        }
+    }
+
+    public interface SwarmProgressListener {
+        void onUpdate(JSONObject payload);
+    }
+
+    private static final String[][] SWARM_DEFAULT_ROLES = new String[][]{
+            {"architect", "Architect", "#818CF8", "Architecture, interfaces, modularity & file plan"},
+            {"coder", "Coder", "#22D3EE", "Clean core implementation & surgical edits"},
+            {"designer", "UI / 3D Designer", "#F472B6", "Interactive UI, 3D visuals, animations & UX"},
+            {"researcher", "Researcher", "#38BDF8", "Facts, docs, APIs, references & examples"},
+            {"video", "Video / FFmpeg", "#FB923C", "Reels, FFmpeg transitions, voiceover & captions"},
+            {"browser", "Browser Ops", "#A78BFA", "Web automation, cookies, auth & scraping"},
+            {"security", "Security Audit", "#F87171", "Secret safety, edge-case guards & failure modes"},
+            {"tester", "Tester / QA", "#34D399", "Unit tests, syntax checks, verification & edge cases"},
+            {"devops", "DevOps / Git", "#FBBF24", "Build pipeline, Termux/CLI commands, git & deploy"},
+            {"social", "Growth / Studio", "#EC4899", "Packaging, titles, descriptions, upload & launch"}
+    };
+
+    @SuppressWarnings("unchecked")
+    public String executeSpawnSwarm(String task, int reqCount, JSONArray reqRoles, String reqCwd, SwarmProgressListener listener) {
+        if (task == null || task.trim().isEmpty()) {
+            return "{\"ok\":false,\"error\":\"Empty swarm task\"}";
+        }
+        final int count = Math.max(1, Math.min(10, reqCount <= 0 ? 10 : reqCount));
+        final long t0 = System.currentTimeMillis();
+        final String useCwd = (reqCwd != null && !reqCwd.trim().isEmpty()) ? reqCwd.trim() : resolveDefaultCwd().getAbsolutePath();
+        final ExecutorService swarmPool = Executors.newFixedThreadPool(count);
+        try {
+            Future<JSONObject>[] futs = new Future[count];
+            for (int i = 0; i < count; i++) {
+                final int idx = i;
+                final String[] def = SWARM_DEFAULT_ROLES[i % SWARM_DEFAULT_ROLES.length];
+                final String customRole = (reqRoles != null && i < reqRoles.length()) ? reqRoles.optString(i, "").trim() : "";
+                final String aid = customRole.isEmpty() ? def[0] : ("agent_" + (i + 1));
+                final String role = customRole.isEmpty() ? def[1] : customRole;
+                final String color = def[2];
+                final String focus = customRole.isEmpty() ? def[3] : customRole;
+                futs[i] = swarmPool.submit(() -> {
+                    long ws = System.currentTimeMillis();
+                    if (listener != null) {
+                        try {
+                            listener.onUpdate(new JSONObject().put("type", "worker").put("index", idx).put("id", aid)
+                                    .put("role", role).put("color", color).put("status", "running")
+                                    .put("summary", "Working on " + focus + "..."));
+                        } catch (Exception ignored) {}
+                    }
+                    JSONObject wOut = new JSONObject().put("id", aid).put("index", idx).put("role", role).put("color", color);
+                    try {
+                        JSONArray hist = new JSONArray();
+                        hist.put(new JSONObject().put("role", "user").put("content",
+                                "Swarm Agent #" + (idx + 1) + "/" + count + ": " + role + " (" + focus + ")\n"
+                                + "Working dir: " + useCwd + "\nShared Goal: " + task
+                                + "\nReply concisely in 3-5 crisp actionable bullets for your specialty."));
+                        String wSys = "You are JarvisOS 3D Swarm Agent '" + role + "' focusing on " + focus + ". Work fast, concrete, non-redundant.";
+                        String finalTxt = "";
+                        String usedModel = "";
+                        for (int step = 0; step < 3; step++) {
+                            JSONObject r = invokeWithFailover("swarm_" + aid, hist, wSys, "auto", "auto", null, null, step < 2);
+                            usedModel = (r.optString("provider_id", "") + "/" + r.optString("model_id", "")).replaceAll("^/|/$", "");
+                            JSONArray tcs = r.optJSONArray("tool_calls");
+                            finalTxt = r.optString("content", "");
+                            if (tcs == null || tcs.length() == 0) break;
+                            hist.put(new JSONObject().put("role", "assistant").put("content", finalTxt).put("tool_calls", tcs));
+                            for (int k = 0; k < tcs.length(); k++) {
+                                JSONObject tc = tcs.getJSONObject(k);
+                                String tn = tc.getString("name");
+                                JSONObject ta = tc.optJSONObject("arguments");
+                                if (ta == null) ta = new JSONObject();
+                                List<String> dummyEdited = new ArrayList<>();
+                                String outStr = ("spawn_swarm".equals(tn) || "spawn_subagent".equals(tn))
+                                        ? "{\"ok\":false,\"error\":\"Use direct tools inside swarm worker\"}"
+                                        : executeTool(tn, ta, "swarm_" + aid, aid, dummyEdited);
+                                hist.put(new JSONObject().put("role", "tool").put("tool_call_id", tc.optString("id", "tc"))
+                                        .put("name", tn).put("content", outStr));
+                            }
+                        }
+                        wOut.put("status", "done").put("model", usedModel)
+                                .put("summary", finalTxt.trim().isEmpty() ? (role + " completed checklist.") : finalTxt.trim())
+                                .put("elapsed_ms", System.currentTimeMillis() - ws);
+                    } catch (Exception ex) {
+                        wOut.put("status", "standby")
+                                .put("summary", role + " standby (" + String.valueOf(ex.getMessage()) + ")")
+                                .put("elapsed_ms", System.currentTimeMillis() - ws);
+                    }
+                    if (listener != null) {
+                        try { listener.onUpdate(new JSONObject(wOut.toString()).put("type", "worker")); } catch (Exception ignored) {}
+                    }
+                    return wOut;
+                });
+            }
+            JSONArray agentsArr = new JSONArray();
+            StringBuilder combined = new StringBuilder();
+            int doneCnt = 0;
+            for (int i = 0; i < count; i++) {
+                JSONObject item;
+                try {
+                    item = futs[i].get(95, TimeUnit.SECONDS);
+                } catch (Exception ex) {
+                    String[] def = SWARM_DEFAULT_ROLES[i % SWARM_DEFAULT_ROLES.length];
+                    item = new JSONObject().put("id", def[0]).put("index", i).put("role", def[1]).put("color", def[2])
+                            .put("status", "standby").put("summary", "Timed out: " + ex.getMessage());
+                }
+                if ("done".equals(item.optString("status"))) doneCnt++;
+                agentsArr.put(item);
+                if (combined.length() > 0) combined.append("\n\n");
+                combined.append("[").append(item.optString("role")).append("] (").append(item.optString("status")).append("): ")
+                        .append(item.optString("summary"));
+            }
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("agent_count", agentsArr.length())
+                    .put("completed", doneCnt)
+                    .put("elapsed_ms", System.currentTimeMillis() - t0)
+                    .put("agents", agentsArr)
+                    .put("combined_summary", combined.toString())
+                    .toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+        } finally {
+            swarmPool.shutdown();
+        }
+    }
+
+    public String talkSwarmAgentJson(String agentId, String role, String message) {
+        try {
+            String aid = (agentId == null || agentId.trim().isEmpty()) ? "architect" : agentId.trim();
+            String[] spec = SWARM_DEFAULT_ROLES[0];
+            for (String[] row : SWARM_DEFAULT_ROLES) {
+                if (row[0].equalsIgnoreCase(aid)) { spec = row; break; }
+            }
+            String useRole = (role != null && !role.trim().isEmpty()) ? role.trim() : spec[1];
+            String msg = message == null ? "" : message.trim();
+            if (msg.isEmpty()) return new JSONObject().put("ok", false).put("id", aid).put("role", useRole).put("error", "Empty message").toString();
+            JSONArray hist = new JSONArray();
+            hist.put(new JSONObject().put("role", "user").put("content", msg));
+            String sys = "You are JarvisOS 3D Swarm Agent '" + useRole + "' (Specialty: " + spec[3] + "). Reply naturally in user's language (Hindi/Hinglish/English), helpful and concise.";
+            JSONObject r = invokeWithFailover("swarm_dm_" + aid, hist, sys, "auto", "auto", null, null, false);
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("id", aid)
+                    .put("role", useRole)
+                    .put("color", spec[2])
+                    .put("reply", r.optString("content", "").trim())
+                    .put("model", (r.optString("provider_id", "") + "/" + r.optString("model_id", "")).replaceAll("^/|/$", ""))
+                    .toString();
         } catch (Exception e) {
             return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
         }
@@ -4569,6 +4787,10 @@ public class AgentNativeEngine {
             caps.put("python3", !findBin("python3").isEmpty());
             caps.put("node", !findBin("node").isEmpty());
             caps.put("git", !findBin("git").isEmpty());
+            caps.put("ffmpeg", !findBin("ffmpeg").isEmpty());
+            caps.put("ffprobe", !findBin("ffprobe").isEmpty());
+            caps.put("pip", !findBin("pip3").isEmpty() || !findBin("pip").isEmpty());
+            caps.put("npx", !findBin("npx").isEmpty());
             caps.put("curl", !findBin("curl").isEmpty());
             caps.put("busybox", builtInBb || !findBin("busybox").isEmpty());
             caps.put("awk", builtInBb);
@@ -4620,6 +4842,12 @@ public class AgentNativeEngine {
                                 if (bs.optBoolean("python3")) caps.put("python3", true);
                                 if (bs.optBoolean("git")) caps.put("git", true);
                                 if (bs.optBoolean("node")) caps.put("node", true);
+                                if (bs.optBoolean("npm")) caps.put("npm", true);
+                                if (bs.optBoolean("npx")) caps.put("npx", true);
+                                if (bs.optBoolean("pip") || bs.optBoolean("pip3")) caps.put("pip", true);
+                                if (bs.optBoolean("pkg")) caps.put("pkg", true);
+                                if (bs.optBoolean("ffmpeg")) caps.put("ffmpeg", true);
+                                if (bs.optBoolean("ffprobe")) caps.put("ffprobe", true);
                                 if (bs.optBoolean("bash")) caps.put("bash", true);
                                 if (bs.optBoolean("curl")) caps.put("curl", true);
                                 if (bs.optBoolean("aider")) caps.put("aider", true);
@@ -4795,6 +5023,10 @@ public class AgentNativeEngine {
             }
         }
         String outStr = cleaned.toString().trim();
+        if (code != 0 && "builtin_busybox".equals(usedRunner) && (outStr.contains("not found") || cmd.contains("python") || cmd.contains("pip") || cmd.contains("pkg") || cmd.contains("ffmpeg") || cmd.contains("npx"))) {
+            outStr = (outStr.isEmpty() ? "" : (outStr + "\n"))
+                    + "[JarvisOS Shell Note: Built-in APK BusyBox (libjarvis_sh.so) has no python/pip/pkg/ffmpeg/node. Ensure Termux/AntiGem Bridge is online ('Bridge' pill green) or set Terminal -> Auto / Termux Bridge and run once in Termux: pkg install -y ffmpeg python nodejs-lts git && pip install pillow edge-tts]";
+        }
         return new JSONObject().put("ok", code == 0).put("command", cmd).put("exit_code", code)
                 .put("cwd", newCwd).put("runner", usedRunner).put("output", outStr).toString();
     }
@@ -6015,6 +6247,49 @@ public class AgentNativeEngine {
                     } catch (Exception ignored) {}
                 }
             }
+            try {
+                File[] directKeyFiles = new File[]{
+                        new File("/data/data/com.termux/files/home/.config/jarvis/keys.env"),
+                        new File("/data/user/0/ai.antigem/files/home/.config/jarvis/keys.env")
+                };
+                for (File kf : directKeyFiles) {
+                    if (!kf.isFile()) continue;
+                    for (String line : readSmallTextFile(kf).split("\\r?\\n")) {
+                        String ln = line.trim();
+                        if (ln.isEmpty() || ln.startsWith("#") || !ln.contains("=")) continue;
+                        int eq = ln.indexOf('=');
+                        String ek = ln.substring(0, eq).trim().toUpperCase(Locale.US);
+                        String ev = ln.substring(eq + 1).trim().replaceAll("^[\"']|[\"']$", "");
+                        if (ev.isEmpty()) continue;
+                        String mapPid = ek.contains("GEMINI") ? "gemini"
+                                : (ek.contains("GROQ") ? "groq"
+                                : (ek.contains("OPENROUTER") ? "openrouter"
+                                : (ek.contains("NVIDIA") ? "nvidia"
+                                : (ek.contains("FAL") ? "fal"
+                                : (ek.contains("REPLICATE") ? "replicate"
+                                : (ek.contains("KIE") ? "kie"
+                                : (ek.contains("XAI") ? "xai"
+                                : (ek.contains("OPENAI") ? "openai" : ""))))))));
+                        if (!mapPid.isEmpty()) {
+                            List<String> mergedKs = new ArrayList<>(db.getProviderKeys(mapPid));
+                            Set<String> seenKs = new HashSet<>(mergedKs);
+                            boolean addedAny = false;
+                            for (String s : ev.split("[,\\n]+")) {
+                                String t = s.trim();
+                                if (!t.isEmpty() && !seenKs.contains(t)) {
+                                    mergedKs.add(t);
+                                    seenKs.add(t);
+                                    addedAny = true;
+                                }
+                            }
+                            if (addedAny) {
+                                db.setProviderKeys(mapPid, mergedKs);
+                                provCount++;
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
             rep.put("ok", true).put("providers_synced", provCount).put("platforms_synced", platCount)
                     .put("mcp_synced", mcpCount).put("google_client_synced", gClientSynced)
                     .put("companion_google_synced", companionGoogleSynced);
@@ -6213,6 +6488,8 @@ public class AgentNativeEngine {
         }
         if ("jarvis_mcp_call".equals(mapped)) mapped = "mcp_call";
         else if ("jarvis_use_skill_plugin".equals(mapped)) mapped = "use_skill_plugin";
+        else if ("jarvis_ffmpeg_video".equals(mapped)) mapped = "ffmpeg_video";
+        else if ("jarvis_spawn_swarm".equals(mapped)) mapped = "spawn_swarm";
         else if ("jarvis_create_video".equals(mapped)) mapped = "create_video";
         else if ("jarvis_social_campaign".equals(mapped)) mapped = "social_campaign";
         else if ("jarvis_platform_action".equals(mapped)) mapped = "platform_action";

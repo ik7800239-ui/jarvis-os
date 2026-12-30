@@ -97,7 +97,9 @@
     "openMiniApp",
     "openYoutubeStudioBrowser",
     "cloudEmailLoginAsync",
-    "cloudSyncNowAsync"
+    "cloudSyncNowAsync",
+    "runSwarmTaskAsync",
+    "talkSwarmAgentAsync"
   ]);
 
   function _postSync(fn, args) {

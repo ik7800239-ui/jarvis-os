@@ -220,9 +220,13 @@ def run_shell_command(cmd: str, req_cwd: str = "", timeout_sec: int = 45, backgr
     shell = _find_bin("bash") or _find_bin("sh") or "/system/bin/sh"
 
     env = os.environ.copy()
-    local_bin = str(Path.home() / ".local" / "bin")
-    if local_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    path_segs = [
+        str(Path.home() / ".local" / "bin"),
+        "/data/data/com.termux/files/usr/bin",
+        "/data/user/0/ai.antigem/files/usr/bin",
+        env.get("PATH", ""),
+    ]
+    env["PATH"] = ":".join(p for p in path_segs if p)
 
     if background:
         tid = "task-" + uuid.uuid4().hex[:8]
@@ -652,13 +656,46 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         return _handle_bridge_skill_plugin(args)
 
     core_mod = _try_import_jarvis_core()
+    if tool == "ffmpeg_video":
+        if core_mod is not None:
+            try:
+                from jarvis_os_core.video_engine import ffmpeg_video_tool  # type: ignore
+                return ffmpeg_video_tool(
+                    op=str(args.get("op") or "probe"),
+                    args=dict(args or {}),
+                    out_dir=Path.home() / ".jarvis-os" / "media_vault",
+                )
+            except Exception:
+                pass
+        op = str(args.get("op") or "probe").strip().lower()
+        in_p = str(args.get("input_path") or "").strip()
+        out_p = str(args.get("output_path") or "").strip()
+        ff = _find_bin("ffmpeg")
+        if not ff:
+            return {"ok": False, "error": "ffmpeg not installed. In Termux run: pkg install -y ffmpeg python && pip install edge-tts pillow"}
+        if op == "probe" and in_p:
+            ffp = _find_bin("ffprobe") or ff
+            cmd_p = [ffp, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", in_p] if ffp.endswith("ffprobe") else [ff, "-i", in_p]
+            pr = subprocess.run(cmd_p, capture_output=True, text=True, timeout=20)
+            return {"ok": pr.returncode == 0 or ("Stream #" in (pr.stderr or "")), "output": ((pr.stdout or "") + "\n" + (pr.stderr or "")).strip()[:4000]}
+        if in_p and out_p:
+            if op == "crop_vertical":
+                r = subprocess.run([ff, "-y", "-i", in_p, "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30", "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-c:a", "aac", out_p], capture_output=True, text=True, timeout=180)
+                return {"ok": r.returncode == 0 and Path(out_p).is_file(), "output_path": out_p, "error": (r.stderr or "")[-600:]}
+            if op == "trim":
+                st = str(args.get("start_sec") or 0)
+                du = str(args.get("duration_sec") or 15)
+                r = subprocess.run([ff, "-y", "-ss", st, "-t", du, "-i", in_p, "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-c:a", "aac", out_p], capture_output=True, text=True, timeout=120)
+                return {"ok": r.returncode == 0 and Path(out_p).is_file(), "output_path": out_p, "error": (r.stderr or "")[-600:]}
+        return {"ok": False, "error": f"Standalone bridge ffmpeg_video op '{op}' needs jarvis_os_core or valid input_path/output_path"}
+
     if tool == "remove_video_watermark" and core_mod is not None:
         try:
             _, _, tools_c = core_mod
             return tools_c.execute("remove_video_watermark", args, thread_id="bridge", turn_msg_id="bridge", edited_files=[], default_cwd=req_cwd)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
-    if core_mod is not None and tool in ("create_video", "social_campaign", "platform_action", "hot_gate"):
+    if core_mod is not None and tool in ("create_video", "social_campaign", "platform_action", "hot_gate", "spawn_swarm"):
         try:
             db_c, vault_c, tools_c = core_mod
             return tools_c.execute(tool, args, thread_id="bridge", turn_msg_id="bridge", edited_files=[], default_cwd=req_cwd)
@@ -2348,7 +2385,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, collect_local_device_bundle_standalone())
             return
         if path == "/api/cli/status":
-            bins = {n: bool(_find_bin(n)) for n in ("python3", "git", "node", "bash", "curl", "pkg", "apt", "npm", "aider", "opencode", "claude", "codex", "gemini", "agy")}
+            bins = {n: bool(_find_bin(n)) for n in ("python3", "pip", "pip3", "git", "node", "npm", "npx", "pkg", "apt", "ffmpeg", "ffprobe", "edge-tts", "bash", "curl", "aider", "opencode", "claude", "codex", "gemini", "agy")}
             agy_bin = _find_bin("agy")
             agy_ver = ""
             if agy_bin:
@@ -2628,6 +2665,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     {"name": "jarvis_mcp_search", "description": "Search synced/cached JarvisOS MCP servers (incl. Ootto, Meta, IG, FB, Monetag, fal, Canva, GitHub).", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
                     {"name": "jarvis_mcp_call", "description": "Invoke ANY MCP server by ID or name (HTTP/OAuth/Stdio).", "inputSchema": {"type": "object", "properties": {"server_id": {"type": "string"}, "method": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["server_id"]}},
                     {"name": "jarvis_use_skill_plugin", "description": "Search, auto-match & load Skills, Plugins & Agents (OpenMontage, Monetag SDK, ECC, OpenClaw).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "query": {"type": "string"}, "item_id": {"type": "string"}, "kind": {"type": "string"}}, "required": ["op"]}},
+                    {"name": "jarvis_ffmpeg_video", "description": "Local zero-key FFmpeg video editor (probe, crop_vertical, trim, concat, xfade_merge, reel_from_slides, burn_captions, normalize_audio, extract_frames).", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "input_path": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "string"}}, "output_path": {"type": "string"}, "transition": {"type": "string"}, "text": {"type": "string"}, "narration": {"type": "string"}, "duration_sec": {"type": "number"}}, "required": ["op"]}},
+                    {"name": "jarvis_spawn_swarm", "description": "Dispatch up to 10 AI agents in parallel for a single task and return merged results.", "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "count": {"type": "integer"}, "roles": {"type": "array", "items": {"type": "string"}}}, "required": ["task"]}},
                     {"name": "jarvis_create_video", "description": "Render motion-graphics, documentary or AI video MP4 and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "duration_sec": {"type": "integer"}}, "required": ["prompt"]}},
                     {"name": "jarvis_remove_watermark", "description": "Remove company watermarks/logos (HeyGen, InVideo, Runway, Kling, etc.) from video path or URL.", "inputSchema": {"type": "object", "properties": {"video_path_or_url": {"type": "string"}, "company": {"type": "string"}, "regions": {"type": "string"}}, "required": ["video_path_or_url"]}},
                     {"name": "jarvis_browser_action", "description": "Control JarvisOS Brain+Eyes GeckoView browser invisibly (open, snapshot, screenshot, click ref or xy:x,y, type, submit, press_key, hover, select_option, scroll, wait_for, list_profiles, save_profile, switch_profile, new_profile, delete_profile)", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"}, "text": {"type": "string"}, "script": {"type": "string"}}, "required": ["op"]}},
@@ -2641,6 +2680,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "jarvis_mcp_search": "mcp_call",
                     "jarvis_mcp_call": "mcp_call",
                     "jarvis_use_skill_plugin": "use_skill_plugin",
+                    "jarvis_ffmpeg_video": "ffmpeg_video",
+                    "jarvis_spawn_swarm": "spawn_swarm",
                     "jarvis_create_video": "create_video",
                     "jarvis_social_campaign": "social_campaign",
                     "jarvis_platform_action": "platform_action",

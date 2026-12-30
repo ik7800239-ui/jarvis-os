@@ -308,6 +308,8 @@ class JarvisDesktopBridge:
             "regenerateSocialVideoAsync": self.regenerate_social_video_async,
             "openProviderBrowserSignIn": self.open_provider_browser_sign_in,
             "syncBrowserProviderCookies": self.sync_browser_provider_cookies,
+            "runSwarmTaskAsync": self.run_swarm_task_async,
+            "talkSwarmAgentAsync": self.talk_swarm_agent_async,
         }
 
     # --- Event Streaming (SSE -> window.on*) ---
@@ -740,8 +742,8 @@ class JarvisDesktopBridge:
         return att
 
     # --- 5. Providers & Catalog ---
-    def search_catalog(self, query: str = "", limit: int = 80) -> str:
-        raw = self.db.search_catalog(query=str(query or ""), limit=max(10, min(120, int(limit or 80))))
+    def search_catalog(self, query: str = "", limit: int = 120) -> str:
+        raw = self.db.search_catalog(query=str(query or ""), limit=max(10, min(400, int(limit or 120))))
         enriched_provs = [self._enrich_provider(p) for p in raw.get("providers", [])]
         enriched_provs.sort(key=lambda x: (0 if x.get("connected") else 1, x.get("priority", 50)))
         conn_map = {p["id"]: p.get("connected", False) for p in enriched_provs}
@@ -2387,6 +2389,26 @@ class JarvisDesktopBridge:
     def sync_browser_provider_cookies(self, provider_id: str = "") -> str:
         self.emit_callback("onSocialStateUpdated")
         return json.dumps({"ok": True, "provider": str(provider_id or "all")})
+
+    def run_swarm_task_async(self, task: str = "", count: int = 10, roles_json: str = "[]") -> None:
+        def _run() -> None:
+            try:
+                roles = json.loads(roles_json or "[]")
+            except Exception:
+                roles = []
+            res = self.agent.tools._handle_spawn_swarm(
+                {"task": str(task or ""), "count": int(count or 10), "roles": roles if isinstance(roles, list) else []},
+                self.agent.tools.tasks.get_cwd(),
+                progress_cb=lambda ev: self.emit_callback("onSwarmUpdate", ev),
+            )
+            self.emit_callback("onSwarmDone", res)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def talk_swarm_agent_async(self, agent_id: str = "architect", role: str = "", message: str = "") -> None:
+        def _run() -> None:
+            res = self.agent.tools.talk_swarm_agent(str(agent_id or "architect"), str(role or ""), str(message or ""))
+            self.emit_callback("onSwarmAgentReply", res)
+        threading.Thread(target=_run, daemon=True).start()
 
     def _social_scheduler_loop(self) -> None:
         while not self._social_stop.wait(45):

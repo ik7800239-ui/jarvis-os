@@ -55,6 +55,9 @@ public final class HtmlMotionRenderer {
     private WebView webView;
     private int width;
     private int height;
+    private boolean transparentMode = false;
+    private android.graphics.Bitmap overlayBmp;
+    private Canvas overlayCanvas;
     private volatile boolean ready = false;
     private volatile boolean failed = false;
 
@@ -66,6 +69,9 @@ public final class HtmlMotionRenderer {
         if (ctx == null || htmlContent == null || htmlContent.isEmpty()) return false;
         this.width = Math.max(320, w);
         this.height = Math.max(320, h);
+        this.transparentMode = transparentBg;
+        this.overlayBmp = android.graphics.Bitmap.createBitmap(this.width, this.height, android.graphics.Bitmap.Config.ARGB_8888);
+        this.overlayCanvas = new Canvas(this.overlayBmp);
         final CountDownLatch loadLatch = new CountDownLatch(1);
         final AtomicBoolean pageFinished = new AtomicBoolean(false);
 
@@ -86,7 +92,7 @@ public final class HtmlMotionRenderer {
                     @Override
                     public void onPageFinished(WebView view, String url) {
                         if (pageFinished.compareAndSet(false, true)) {
-                            loadLatch.countDown();
+                            view.postDelayed(loadLatch::countDown, 120L);
                         }
                     }
                 });
@@ -103,12 +109,12 @@ public final class HtmlMotionRenderer {
         });
 
         try {
-            boolean loaded = loadLatch.await(4500L, TimeUnit.MILLISECONDS);
+            boolean loaded = loadLatch.await(5000L, TimeUnit.MILLISECONDS);
             if (!loaded || failed || webView == null) {
                 release();
                 return false;
             }
-            Thread.sleep(90L);
+            Thread.sleep(60L);
             ready = true;
             return true;
         } catch (InterruptedException ie) {
@@ -118,30 +124,62 @@ public final class HtmlMotionRenderer {
         }
     }
 
+    private static boolean hasVisiblePaintedPixels(android.graphics.Bitmap bmp, boolean transparentOverlay) {
+        if (bmp == null || bmp.isRecycled()) return false;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int capHits = 0;
+        int heroHits = 0;
+        int bgCol = bmp.getPixel(4, 4);
+        for (int xi = 1; xi <= 7; xi++) {
+            int px = Math.min(w - 1, (w * xi) / 8);
+            int pCap = bmp.getPixel(px, Math.min(h - 1, (int) (h * 0.87f)));
+            int pHero = bmp.getPixel(px, Math.min(h - 1, (int) (h * 0.45f)));
+            if (transparentOverlay) {
+                if (Color.alpha(pCap) > 18) capHits++;
+                if (Color.alpha(pHero) > 18) heroHits++;
+            } else {
+                if (pCap != bgCol) capHits++;
+                if (pHero != bgCol) heroHits++;
+            }
+        }
+        return (capHits + heroHits) >= 2;
+    }
+
     public boolean renderFrame(Canvas dstCanvas, float tSec, float energy, int activeWordIdx) {
-        if (!ready || failed || webView == null || dstCanvas == null) return false;
+        if (!ready || failed || webView == null || dstCanvas == null || overlayBmp == null || overlayCanvas == null) {
+            return false;
+        }
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicBoolean drawn = new AtomicBoolean(false);
         final String js = String.format(
                 Locale.US,
-                "window.__seekTo && window.__seekTo(%.4f, %.3f, %d);",
+                "window.__seekTo && window.__seekTo(%.4f, %.3f, %d); void(document.body && document.body.offsetHeight);",
                 tSec, energy, activeWordIdx);
 
         mainHandler.post(() -> {
             WebView wv = this.webView;
-            if (wv == null) {
+            if (wv == null || overlayBmp == null || overlayCanvas == null) {
                 latch.countDown();
                 return;
             }
             try {
                 wv.evaluateJavascript(js, val -> {
-                    try {
-                        wv.draw(dstCanvas);
-                        drawn.set(true);
-                    } catch (Throwable ignored) {
-                    } finally {
-                        latch.countDown();
-                    }
+                    Runnable captureRun = () -> {
+                        try {
+                            overlayBmp.eraseColor(Color.TRANSPARENT);
+                            wv.invalidate();
+                            wv.draw(overlayCanvas);
+                            if (hasVisiblePaintedPixels(overlayBmp, transparentMode)) {
+                                dstCanvas.drawBitmap(overlayBmp, 0f, 0f, null);
+                                drawn.set(true);
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            latch.countDown();
+                        }
+                    };
+                    wv.postDelayed(captureRun, 16L);
                 });
             } catch (Throwable t) {
                 latch.countDown();
@@ -149,7 +187,7 @@ public final class HtmlMotionRenderer {
         });
 
         try {
-            latch.await(320L, TimeUnit.MILLISECONDS);
+            latch.await(420L, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
@@ -158,6 +196,11 @@ public final class HtmlMotionRenderer {
 
     public void release() {
         ready = false;
+        if (overlayBmp != null) {
+            try { overlayBmp.recycle(); } catch (Throwable ignored) {}
+            overlayBmp = null;
+            overlayCanvas = null;
+        }
         mainHandler.post(() -> {
             if (webView != null) {
                 try {
@@ -219,7 +262,7 @@ public final class HtmlMotionRenderer {
                         .put("badge", sc.badge == null || sc.badge.trim().isEmpty() ? ("STEP " + (i + 1)) : sc.badge.trim())
                         .put("subtitle", sc.subtitle == null ? "" : sc.subtitle.trim())
                         .put("narration", sc.narration == null ? "" : sc.narration.trim())
-                        .put("recipe", (hudMode && !hasExplicitRecipe) ? (i == n - 1 ? "social_follow_cta" : "documentary_cut") : recipe)
+                        .put("recipe", recipe)
                         .put("sticker", (sceneStickers != null && i < sceneStickers.length && sceneStickers[i] != null) ? sceneStickers[i] : "")
                         .put("stat", numStr)
                         .put("transition", trKind)
@@ -299,12 +342,14 @@ public final class HtmlMotionRenderer {
                     + ".wipeLayer{position:absolute;inset:0;pointer-events:none;z-index:22;display:none}"
                     + ".capWrap{position:absolute;left:20px;right:20px;bottom:" + (portrait ? 54 : 24) + "px;display:flex;flex-direction:column;align-items:center;gap:6px;z-index:26}"
                     + ".capPill{padding:4px 10px;text-align:center;font-size:" + (portrait ? 54 : 44) + "px;font-weight:950;line-height:1.1;max-width:96%;letter-spacing:-0.8px}"
-                    + ".wOn{display:inline-block;color:#FACC15;-webkit-text-stroke:3.5px #020617;paint-order:stroke fill;transform:scale(1.13);text-shadow:0 8px 24px rgba(0,0,0,.95),0 0 24px " + cAcc + "99;margin:0 6px}"
-                    + ".wOff{display:inline-block;color:#ffffff;-webkit-text-stroke:3px #020617;paint-order:stroke fill;text-shadow:0 6px 18px rgba(0,0,0,.92);margin:0 6px}"
+                    + ".wOn{display:inline-block;color:#FFFFFF;background:rgba(4,12,28,.9);border:2.5px solid " + cAcc + ";border-radius:14px;padding:3px 12px;transform:scale(1.08);text-shadow:0 6px 20px rgba(0,0,0,.95);box-shadow:0 0 22px " + cAcc + "66;margin:0 5px}"
+                    + ".wOff{display:inline-block;color:#e2e8f0;-webkit-text-stroke:3px #020617;paint-order:stroke fill;text-shadow:0 6px 18px rgba(0,0,0,.92);margin:0 5px}"
+                    + ".bgWord{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);font-size:" + (portrait ? 150 : 130) + "px;font-weight:950;letter-spacing:4px;color:rgba(255,255,255,.04);white-space:nowrap;pointer-events:none;z-index:1;text-transform:uppercase}"
                     + ".wm{font-size:13px;font-weight:800;letter-spacing:2px;color:rgba(255,255,255,.48);text-shadow:0 2px 6px rgba(0,0,0,.8)}"
                     + "</style></head><body>"
                     + "<div class='stage'>"
                     + "  <div class='grid' id='bgGrid'></div>"
+                    + "  <div class='bgWord' id='bgWord'></div>"
                     + "  <div class='aura' id='bgAura'></div>"
                     + "  <svg class='particles' id='ptSvg' viewBox='0 0 " + w + " " + h + "'></svg>"
                     + "  <div class='progWrap'><div class='progBar' id='progBar'></div></div>"
@@ -489,7 +534,8 @@ public final class HtmlMotionRenderer {
                     + "    else if(sc.transition==='circle_iris'){wl.style.background=`radial-gradient(circle,${DATA.cAcc}44 0%,transparent ${(wt*90).toFixed(1)}%)`;}"
                     + "    else{wl.style.background=`linear-gradient(0deg,${DATA.cAcc}55 ${(100-wt*100).toFixed(1)}%,transparent ${(105-wt*100).toFixed(1)}%)`;}}"
                     + "  else{wl.style.display='none';}"
-                    + "  document.getElementById('brandPill').textContent=DATA.title.slice(0,26);document.getElementById('stepPill').textContent=`${sIdx+1} / ${DATA.scenes.length}`;"
+                    + "  document.getElementById('brandPill').textContent='• ' + DATA.title.slice(0,24).toUpperCase();document.getElementById('stepPill').textContent=sc.badge||`${sIdx+1} / ${DATA.scenes.length}`;"
+                    + "  const bgW=(sc.subtitle||DATA.title||'JARVIS').trim().split(/\\s+/)[0]||'JARVIS';document.getElementById('bgWord').textContent=bgW.slice(0,10);"
                     + "  const hero=document.getElementById('heroSlot');"
                     + "  const punch=elapsed<0.16?(1.055-(elapsed/0.16)*0.055):(1+e*0.025);"
                     + "  const shakeX=elapsed<0.12?Math.sin(elapsed*110)*4:0;"
@@ -501,9 +547,9 @@ public final class HtmlMotionRenderer {
                     + "  let wi=(wordIdx!=null&&wordIdx>=0)?wordIdx:-1;"
                     + "  if(wi<0&&ws.length){for(let i=0;i<ws.length;i++){if(t>=ws[i].s-0.04&&t<=ws[i].e+0.08){wi=i;break;}if(ws[i].s<=t)wi=i;}}"
                     + "  const capEl=document.getElementById('capPill');"
-                    + "  if(ws.length&&wi>=0){const st=Math.floor(wi/2)*2;const en=Math.min(ws.length,st+2);"
-                    + "    capEl.innerHTML=ws.slice(st,en).map((o,k)=>`<span class='${(st+k)===wi?'wOn':'wOff'}'>${esc(o.w.toUpperCase())}</span>`).join(' ');}"
-                    + "  else{capEl.innerHTML=`<span class='wOff'>${esc(sc.subtitle)}</span>`;}"
+                    + "  if(ws.length&&wi>=0){const st=Math.floor(wi/3)*3;const en=Math.min(ws.length,st+3);const cKey=st+':'+wi;"
+                    + "    if(window._lastCapKey!==cKey){window._lastCapKey=cKey;capEl.innerHTML=ws.slice(st,en).map((o,k)=>`<span class='${(st+k)===wi?'wOn':'wOff'}'>${esc(o.w)}</span>`).join(' ');}}"
+                    + "  else{const sKey='S:'+sIdx;if(window._lastCapKey!==sKey){window._lastCapKey=sKey;capEl.innerHTML=`<span class='wOff'>${esc(sc.subtitle)}</span>`;}}"
                     + "};"
                     + "let _t0=performance.now();window.__seekTo(0,0.2,-1);"
                     + "function _tick(now){if(window.__manualSeek)return;const t=((now-_t0)/1000)%DATA.total;window.__seekTo(t,0.35,-1);requestAnimationFrame(_tick);}"

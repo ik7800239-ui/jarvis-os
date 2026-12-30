@@ -223,10 +223,10 @@ public class VideoProviderEngine {
         }
         String low = sb.toString().toLowerCase(Locale.US);
         String[] kws = {
-            "documentary", "history", "historical", "ancient", "space", "nasa", "planet", "mars",
-            "universe", "cosmos", "earth", "ocean", "science", "biography", "empire", "civilization",
-            "discovery", "invention", "mystery", "wildlife", "nature", "war", "real footage",
-            "archive", "इतिहास", "डॉक्यूमेंट्री", "अंतरिक्ष", "पृथ्वी", "विज्ञान", "रहस्य"
+            "documentary", "history of", "historical archive", "nasa", "planet mars",
+            "deep space", "solar system", "wildlife documentary", "biography of",
+            "discovery of", "ancient civilization", "real archival footage",
+            "इतिहास", "डॉक्यूमेंट्री", "पृथ्वी का इतिहास"
         };
         for (String kw : kws) {
             if (low.contains(kw)) return true;
@@ -318,14 +318,10 @@ public class VideoProviderEngine {
             if (!prefs.getPixabayKey().isEmpty()) order.add("pixabay_stock");
             if (!prefs.getCustomVideoUrl().isEmpty()) order.add("custom_video_api");
             if (forceZeroGpu || !prefs.getHfVideoToken().isEmpty()) order.add("hf_zerogpu");
-            order.add("pollinations_motion");
-            order.add("archive_stock");
-            order.add("wikimedia_stock");
+            // Never fall back to random archive.org/wikimedia stock or doorway hallucinations in auto_cascade;
+            // exit cleanly so VideoRenderer2D renders jarvis_os_reel-grade HTML5 + WAAPI Motion Studio!
         } else {
             order.add(chosen);
-            if (!"pollinations_motion".equals(chosen)) order.add("pollinations_motion");
-            if (!"archive_stock".equals(chosen)) order.add("archive_stock");
-            if (!"wikimedia_stock".equals(chosen)) order.add("wikimedia_stock");
         }
 
         for (String pid : order) {

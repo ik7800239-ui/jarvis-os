@@ -1295,3 +1295,251 @@ def render_studio_video(
         "motion_html_path": str(html_file),
         "voice_provider": v_prov,
     }
+
+
+XFADE_TRANSITIONS = (
+    "fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright",
+    "slideup", "slidedown", "circlecrop", "rectcrop", "distance", "fadeblack",
+    "fadewhite", "radial", "smoothleft", "smoothright", "smoothup", "smoothdown",
+    "circleopen", "circleclose", "vertopen", "vertclose", "horzopen", "horzclose",
+    "dissolve", "pixelize", "diagtl", "diagtr", "diagbl", "diagbr", "hlslice",
+    "hrslice", "vuslice", "vdslice", "hblur", "fadegrays", "wipetl", "wipetr",
+    "wipebl", "wipebr", "zoomin",
+)
+
+
+def _ffmpeg_probe_media(input_path: str) -> dict[str, Any]:
+    fp = Path(str(input_path or "")).expanduser()
+    if not fp.is_file():
+        return {"ok": False, "error": f"File not found: {fp}"}
+    if not shutil.which("ffprobe"):
+        return {"ok": True, "path": str(fp), "bytes": fp.stat().st_size}
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_name,codec_type,width,height,r_frame_rate", "-of", "json", str(fp)],
+        capture_output=True, text=True, timeout=12,
+    )
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or "ffprobe failed")[-300:]}
+    try:
+        info = json.loads(r.stdout)
+    except Exception:
+        info = {"raw": r.stdout[:1000]}
+    return {"ok": True, "path": str(fp), "probe": info}
+
+
+def ffmpeg_video_tool(
+    op: str = "probe",
+    args: dict[str, Any] | None = None,
+    out_dir: Path | None = None,
+    vault: Any = None,
+    db: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Unified local FFmpeg + Pillow + edge-tts Studio tool (kajisho5/n0an/bryanwhl skills parity).
+
+    Zero cloud API or GPU required: supports probe, crop_vertical, trim, concat, xfade_merge (40+
+    transitions), burn_captions, normalize_audio, extract_frames, reel_from_slides, speed.
+    """
+    merged_args: dict[str, Any] = dict(args or {})
+    merged_args.update(kwargs)
+    args = merged_args
+    out_dir = out_dir or (Path(os.environ.get("JARVIS_OS_HOME", str(Path.home() / ".jarvis-os"))) / "media_vault")
+    clean_op = str(op or args.get("op") or "probe").strip().lower()
+    if clean_op == "probe":
+        return _ffmpeg_probe_media(str(args.get("input_path") or args.get("path") or ""))
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg binary not installed in PATH (pkg install ffmpeg)."}
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time())
+    out_path_raw = str(args.get("output_path") or "").strip()
+    out_file = Path(out_path_raw).expanduser() if out_path_raw else (out_dir / f"ffmpeg_{clean_op}_{stamp}.mp4")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    in_raw = str(args.get("input_path") or args.get("path") or "").strip()
+
+    if clean_op == "crop_vertical":
+        inp = Path(in_raw).expanduser()
+        if not inp.is_file():
+            return {"ok": False, "error": f"Input not found: {inp}"}
+        w = int(args.get("width") or 1080)
+        h = int(args.get("height") or 1920)
+        fps = max(15, min(60, int(args.get("fps") or 30)))
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},format=yuv420p"
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-c:a", "aac", str(out_file)],
+            capture_output=True, text=True, timeout=90,
+        )
+        return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
+
+    if clean_op == "trim":
+        inp = Path(in_raw).expanduser()
+        if not inp.is_file():
+            return {"ok": False, "error": f"Input not found: {inp}"}
+        ss = str(args.get("start_sec") or args.get("start") or "0")
+        dur_s = str(args.get("duration_sec") or args.get("duration") or "15")
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-ss", ss, "-i", str(inp), "-t", dur_s, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out_file)],
+            capture_output=True, text=True, timeout=90,
+        )
+        return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
+
+    if clean_op == "normalize_audio":
+        inp = Path(in_raw).expanduser()
+        if not inp.is_file():
+            return {"ok": False, "error": f"Input not found: {inp}"}
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-c:v", "copy", "-af", "loudnorm=I=-14:LRA=11:TP=-1.5", "-c:a", "aac", str(out_file)],
+            capture_output=True, text=True, timeout=90,
+        )
+        return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
+
+    if clean_op == "extract_frames":
+        inp = Path(in_raw).expanduser()
+        if not inp.is_file():
+            return {"ok": False, "error": f"Input not found: {inp}"}
+        frames_dir = Path(str(args.get("output_dir") or (out_dir / f"frames_{stamp}"))).expanduser()
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        fps_v = str(args.get("fps") or "1")
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-vf", f"fps={fps_v},scale=540:-1", str(frames_dir / "frame_%03d.jpg")],
+            capture_output=True, text=True, timeout=60,
+        )
+        files = sorted(str(p) for p in frames_dir.glob("frame_*.jpg"))[:30]
+        return {"ok": r.returncode == 0 and bool(files), "op": clean_op, "frames": files, "count": len(files)}
+
+    if clean_op == "concat":
+        inputs = [Path(str(x)).expanduser() for x in (args.get("inputs") or []) if Path(str(x)).expanduser().is_file()]
+        if len(inputs) < 2:
+            return {"ok": False, "error": "concat requires at least 2 valid file paths in `inputs`."}
+        w = int(args.get("width") or 1080)
+        h = int(args.get("height") or 1920)
+        fps = max(15, min(60, int(args.get("fps") or 30)))
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            norm_list: list[Path] = []
+            for idx_c, inp in enumerate(inputs[:16]):
+                np_clip = tdp / f"c_{idx_c}.mp4"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},format=yuv420p", "-an", "-c:v", "libx264", "-preset", "ultrafast", str(np_clip)],
+                    capture_output=True, timeout=45,
+                )
+                if np_clip.is_file():
+                    norm_list.append(np_clip)
+            if not norm_list:
+                return {"ok": False, "error": "Failed to normalize clips for concat."}
+            ltxt = tdp / "list.txt"
+            ltxt.write_text("".join(f"file '{p}'\n" for p in norm_list), encoding="utf-8")
+            r = subprocess.run(["ffmpeg", "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", str(ltxt), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_file)], capture_output=True, text=True, timeout=90)
+            return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
+
+    if clean_op in ("xfade_merge", "reel_from_slides"):
+        inputs = [Path(str(x)).expanduser() for x in (args.get("inputs") or []) if Path(str(x)).expanduser().is_file()]
+        prompt_txt = str(args.get("prompt") or args.get("narration") or "JarvisOS Studio Reel").strip()
+        if not inputs:
+            # Synthesize crisp 1080x1920 30fps studio reel via Pillow slides (if installed) or render_studio_video HD
+            hd_res = render_studio_video(
+                prompt=prompt_txt,
+                out_dir=out_dir,
+                vault=vault,
+                db=db,
+                aspect=int(args.get("aspect") or 0),
+                dur=max(8, min(60, int(args.get("duration_sec") or 20))),
+                scenes_override=args.get("scenes") if isinstance(args.get("scenes"), list) else None,
+            )
+            return {**hd_res, "op": clean_op, "transitions_available": list(XFADE_TRANSITIONS)}
+        w = int(args.get("width") or 1080)
+        h = int(args.get("height") or 1920)
+        fps = max(15, min(60, int(args.get("fps") or 30)))
+        slide_dur = max(1.5, float(args.get("slide_sec") or 3.5))
+        xfade_dur = max(0.2, min(1.2, float(args.get("transition_sec") or 0.45)))
+        trans_name = str(args.get("transition") or "fade").strip().lower()
+        if trans_name not in XFADE_TRANSITIONS:
+            trans_name = "fade"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            segs: list[Path] = []
+            for idx_s, src in enumerate(inputs[:12]):
+                seg_p = tdp / f"s_{idx_s}.mp4"
+                is_img = src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ppm")
+                if is_img:
+                    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},zoompan=z='min(zoom+0.0012,1.12)':d=1:s={w}x{h}:fps={fps},format=yuv420p"
+                    cmd = ["ffmpeg", "-y", "-threads", "2", "-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(src), "-vf", vf, "-an", "-c:v", "libx264", "-preset", "ultrafast", str(seg_p)]
+                else:
+                    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},format=yuv420p"
+                    cmd = ["ffmpeg", "-y", "-threads", "2", "-t", f"{slide_dur:.2f}", "-i", str(src), "-vf", vf, "-an", "-c:v", "libx264", "-preset", "ultrafast", str(seg_p)]
+                subprocess.run(cmd, capture_output=True, timeout=45)
+                if seg_p.is_file():
+                    segs.append(seg_p)
+            if not segs:
+                return {"ok": False, "error": "No valid media segments encoded."}
+            if len(segs) == 1:
+                shutil.copyfile(segs[0], out_file)
+            else:
+                fc_parts: list[str] = []
+                in_args: list[str] = []
+                for sp in segs:
+                    in_args.extend(["-i", str(sp)])
+                prev_lbl = "[0:v]"
+                for idx_x in range(1, len(segs)):
+                    offset = max(0.2, idx_x * (slide_dur - xfade_dur))
+                    tr = trans_name if trans_name != "auto" else XFADE_TRANSITIONS[(idx_x * 3) % len(XFADE_TRANSITIONS)]
+                    out_lbl = f"[v{idx_x}]" if idx_x < len(segs) - 1 else "[vout]"
+                    fc_parts.append(f"{prev_lbl}[{idx_x}:v]xfade=transition={tr}:duration={xfade_dur:.2f}:offset={offset:.2f}{out_lbl}")
+                    prev_lbl = out_lbl
+                subprocess.run(
+                    ["ffmpeg", "-y", "-threads", "2", *in_args, "-filter_complex", ";".join(fc_parts), "-map", "[vout]", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_file)],
+                    capture_output=True, text=True, timeout=120,
+                )
+            # Optional voiceover + ASS karaoke captions overlay when prompt or audio provided
+            aud_raw = str(args.get("audio_path") or "").strip()
+            aud_p = Path(aud_raw).expanduser() if aud_raw else None
+            total_t = max(2.0, len(segs) * slide_dur - max(0, len(segs) - 1) * xfade_dur)
+            if (aud_p is None or not aud_p.is_file()) and str(args.get("narration") or args.get("prompt") or "").strip():
+                vb, words, _ = synthesize_best_voice(prompt_txt, vault=vault, db=db)
+                if len(vb) > 512:
+                    vext = ".wav" if vb[:4] == b"RIFF" else ".mp3"
+                    aud_p = tdp / f"voice{vext}"
+                    aud_p.write_bytes(vb)
+                    if _ffmpeg_has_ass() and words and out_file.is_file():
+                        ass_f = tdp / "cap.ass"
+                        _write_ass_karaoke(ass_f, words, w, h)
+                        captioned = tdp / "captioned.mp4"
+                        ass_esc = str(ass_f).replace("\\", "/").replace(":", "\\:")
+                        r_mix = subprocess.run(
+                            ["ffmpeg", "-y", "-threads", "2", "-i", str(out_file), "-i", str(aud_p), "-vf", f"ass='{ass_esc}'", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(captioned)],
+                            capture_output=True, timeout=90,
+                        )
+                        if r_mix.returncode == 0 and captioned.is_file():
+                            shutil.copyfile(captioned, out_file)
+                            aud_p = None
+            if aud_p is not None and aud_p.is_file() and out_file.is_file():
+                muxed = tdp / "muxed.mp4"
+                r_m = subprocess.run(["ffmpeg", "-y", "-threads", "2", "-i", str(out_file), "-i", str(aud_p), "-c:v", "copy", "-c:a", "aac", "-shortest", str(muxed)], capture_output=True, timeout=60)
+                if r_m.returncode == 0 and muxed.is_file():
+                    shutil.copyfile(muxed, out_file)
+        return {"ok": out_file.is_file(), "op": clean_op, "video_path": str(out_file), "resolution": f"{w}x{h}", "fps": fps, "transition": trans_name}
+
+    if clean_op == "burn_captions":
+        inp = Path(in_raw).expanduser()
+        if not inp.is_file():
+            return {"ok": False, "error": f"Input not found: {inp}"}
+        txt = str(args.get("text") or args.get("narration") or args.get("subtitles") or "").strip()
+        if not txt:
+            return {"ok": False, "error": "Provide `text` or `narration` for burn_captions."}
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pr = _ffmpeg_probe_media(str(inp)).get("probe") or {}
+            streams = pr.get("streams") or []
+            vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+            w = int(vs.get("width") or 1080)
+            h = int(vs.get("height") or 1920)
+            dur_v = float((pr.get("format") or {}).get("duration") or 16.0)
+            words = estimate_word_timings(txt, dur_v)
+            ass_f = tdp / "burn.ass"
+            _write_ass_karaoke(ass_f, words, w, h)
+            ass_esc = str(ass_f).replace("\\", "/").replace(":", "\\:")
+            r = subprocess.run(["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-vf", f"ass='{ass_esc}'", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "copy", str(out_file)], capture_output=True, text=True, timeout=90)
+            return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
+
+    return {"ok": False, "error": f"Unsupported ffmpeg_video op: {clean_op}", "supported_ops": ["probe", "crop_vertical", "trim", "concat", "xfade_merge", "reel_from_slides", "burn_captions", "normalize_audio", "extract_frames"]}
+

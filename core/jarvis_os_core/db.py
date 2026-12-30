@@ -305,7 +305,8 @@ class JarvisDatabase:
                 "token_diet_enabled": "1",
                 "auto_switch_enabled": "1",
                 "auto_capabilities": "1",
-                "permission_mode": "auto_safe",
+                "permission_mode": "auto_run",
+                "banking_shield": "0",
                 "active_pet": json.dumps({
                     "id": "goku",
                     "name": "Goku",
@@ -833,9 +834,10 @@ class JarvisDatabase:
         cfg["last_latency_ms"] = r["last_latency_ms"]
         return cfg
 
-    def search_catalog(self, query: str = "", limit: int = 80) -> dict[str, Any]:
+    def search_catalog(self, query: str = "", limit: int = 120) -> dict[str, Any]:
         """Fast search across all pre-listed multi-providers and models."""
         q = query.strip().lower()
+        lim = max(10, min(400, int(limit or 120)))
         all_p = self.list_providers()
         matched_provs = []
         matched_models = []
@@ -844,10 +846,10 @@ class JarvisDatabase:
             mods = p.get("models") or []
             total_models += len(mods)
             if not q or q in p["name"].lower() or q in p["id"].lower():
-                if len(matched_provs) < limit:
+                if len(matched_provs) < lim:
                     matched_provs.append({**p, "models": mods[:12], "models_count": len(mods)})
             for m in mods:
-                if len(matched_models) >= limit:
+                if len(matched_models) >= lim:
                     continue
                 mid = m.get("id", "")
                 mname = m.get("name", "")

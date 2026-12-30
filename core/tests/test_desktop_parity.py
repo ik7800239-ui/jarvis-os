@@ -325,6 +325,14 @@ class TestDesktopParity(unittest.TestCase):
         self.assertTrue(jb_bundle["ok"])
         self.assertIn("oauth_tokens", jb_bundle)
 
+        cat = json.loads(self.bridge.dispatch("searchCatalog", ["", 160]))
+        self.assertGreaterEqual(int(cat.get("total_providers", 0)), 350)
+        bsrc = (ROOT_DIR / "android-app" / "assets" / "bridge" / "jarvis_bridge.py").read_text(encoding="utf-8")
+        self.assertIn("jarvis_ffmpeg_video", bsrc)
+        self.assertIn("jarvis_spawn_swarm", bsrc)
+        self.assertTrue(self.bridge.has_method("runSwarmTaskAsync"))
+        self.assertTrue(self.bridge.has_method("talkSwarmAgentAsync"))
+
 
 if __name__ == "__main__":
     unittest.main()

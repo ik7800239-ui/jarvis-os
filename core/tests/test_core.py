@@ -2564,7 +2564,7 @@ class V845MultiKeyCatalogLazyToolTests(unittest.TestCase):
             self.assertNotIn("mine=true", seen_urls[-1])
 
             ag_src = JarvisAgent(db=db, vault=vault)._build_system_prompt({"id": "t", "title": "t"})
-            self.assertIn("ON-DEMAND TOOL DISCIPLINE", ag_src)
+            self.assertIn("UNRESTRICTED AUTONOMOUS TOOL EXECUTION", ag_src)
 
         manifest = (root / "android-app" / "AndroidManifest.xml").read_text(encoding="utf-8")
         self.assertIn("READ_MEDIA_IMAGES", manifest)
@@ -3125,6 +3125,124 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
             srv_src = (repo / "core" / "jarvis_os_core" / "server.py").read_text(encoding="utf-8")
             self.assertIn("bridge_version", srv_src)
             self.assertIn("8.5.0", srv_src)
+
+    def test_v850_ffmpeg_toolkit_catalog_expansion_and_unrestricted_parity(self) -> None:
+        import gzip
+        import shutil as _shutil
+        import tempfile
+        from unittest.mock import patch
+        from jarvis_os_core.brain_sync import collect_local_device_bundle
+        from jarvis_os_core.config import BUILTIN_MCP_PACKS, BUILTIN_PROVIDERS
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.video_engine import XFADE_TRANSITIONS, ffmpeg_video_tool
+
+        repo = Path(__file__).resolve().parents[2]
+
+        # 1. Expanded built-in providers & catalogs (350+ providers, 14003+ skills/plugins/agents)
+        builtin_pids = {p["id"] for p in BUILTIN_PROVIDERS}
+        for pid in ("xai", "nvidia", "perplexity", "cohere", "sambanova", "fireworks-ai", "deepinfra"):
+            self.assertIn(pid, builtin_pids)
+        self.assertIn("ffmpeg_skill_local", {m["id"] for m in BUILTIN_MCP_PACKS})
+        self.assertIn("fade", XFADE_TRANSITIONS)
+
+        with gzip.open(repo / "core" / "jarvis_os_core" / "providers_catalog.json.gz", "rt", encoding="utf-8") as gz:
+            prov_cat = json.load(gz)
+        self.assertGreaterEqual(len(prov_cat), 350)
+        cat_ids = {p["id"] for p in prov_cat}
+        for req_p in ("xai", "nvidia", "perplexity", "fal", "replicate", "kie", "wireflow", "google_flow", "higgsfield"):
+            self.assertIn(req_p, cat_ids)
+
+        with gzip.open(repo / "core" / "jarvis_os_core" / "skills_plugins_catalog.json.gz", "rt", encoding="utf-8") as gz:
+            sk_cat = json.load(gz)
+        self.assertGreaterEqual(int(sk_cat["stats"]["total"]), 14003)
+        repo_urls = " ".join(str(r.get("url", "")) for r in sk_cat["repos"])
+        for expected_repo in (
+            "kajisho5/ffmpeg-skill",
+            "n0an/ffmpeg-skill",
+            "bryanwhl/ffmpeg-video-editor",
+            "remotion-dev/skills",
+            "haidrrrry/claude-remotion-skill",
+            "arisynn/remotion-gpu-bridge",
+        ):
+            self.assertIn(expected_repo, repo_urls)
+
+        # 2. Unrestricted defaults + multi-key runtime env/kaggle sync
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db = JarvisDatabase(tdir / "j.db")
+            self.assertEqual(db.get_setting("permission_mode"), "auto_run")
+            self.assertEqual(db.get_setting("banking_shield"), "0")
+
+            cfg_dir = tdir / ".config" / "jarvis"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "keys.env").write_text("GROQ_API_KEY=gsk_test_from_env\nNVIDIA_API_KEY=nvapi_test_123\n", encoding="utf-8")
+            kdir = tdir / ".kaggle"
+            kdir.mkdir(parents=True, exist_ok=True)
+            (kdir / "access_token").write_text("KGAT_test_token_1234567890", encoding="utf-8")
+
+            from jarvis_os_core.vault import SecretVault
+            v = SecretVault(tdir / "vault.json")
+            v.set_provider_keys("groq", ["gsk_existing_keep_me"])
+            with patch("pathlib.Path.home", return_value=tdir):
+                bundle = collect_local_device_bundle(db=db, vault=v)
+            self.assertIn("gsk_existing_keep_me", bundle["provider_keys"].get("groq", []))
+            self.assertIn("gsk_test_from_env", bundle["provider_keys"].get("groq", []))
+            self.assertIn("nvapi_test_123", bundle["provider_keys"].get("nvidia", []))
+            self.assertIn("KGAT_test_token_1234567890", str(bundle["mcp_tokens"].get("kaggle", "")))
+
+            # 3. ffmpeg_video_tool error handling + real probe/trim if ffmpeg exists
+            err_res = ffmpeg_video_tool(op="trim", input_path=str(tdir / "missing.mp4"), output_path=str(tdir / "out.mp4"))
+            self.assertFalse(err_res["ok"])
+            if _shutil.which("ffmpeg"):
+                sample_mp4 = tdir / "sample.mp4"
+                import subprocess as _sp
+                _sp.run([_shutil.which("ffmpeg"), "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1", str(sample_mp4)],
+                        capture_output=True, check=True)
+                probe_res = ffmpeg_video_tool(op="probe", input_path=str(sample_mp4))
+                self.assertTrue(probe_res["ok"])
+
+        # 4. Android Java / Bridge parity checks
+        vr_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "VideoRenderer2D.java").read_text(encoding="utf-8")
+        self.assertIn("isHighRamDevice", vr_src)
+        hm_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "HtmlMotionRenderer.java").read_text(encoding="utf-8")
+        self.assertIn("hasVisiblePaintedPixels", hm_src)
+        self.assertIn("overlayBmp", hm_src)
+        vp_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "VideoProviderEngine.java").read_text(encoding="utf-8")
+        self.assertNotIn("tryFetchWikimediaCommons(", vp_src.split("prepareForRender(")[1][:1800])
+        eng_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "AgentNativeEngine.java").read_text(encoding="utf-8")
+        self.assertIn("ffmpeg_video", eng_src)
+        self.assertIn("subagentDepth", eng_src)
+        db_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisDbHelper.java").read_text(encoding="utf-8")
+        self.assertIn("DB_VERSION = 22", db_src)
+
+        # 5. Parallel 10-agent Swarm (spawn_swarm + 3D interactive swarm room + 1-on-1 talk)
+        from jarvis_os_core.tools import ToolExecutor
+        from jarvis_os_core.providers import ProviderClient
+        from jarvis_os_core.vault import SecretVault
+        with tempfile.TemporaryDirectory() as tmp2:
+            t2 = Path(tmp2)
+            db2 = JarvisDatabase(t2 / "s.db")
+            v2 = SecretVault(t2 / "sv.json")
+            v2.set_provider_keys("gemini", ["AIzaFakeSwarmKey12345678901234567890"])
+            te = ToolExecutor(db2, v2)
+            with patch.object(ProviderClient, "chat_once", return_value={"content": "Deliverable ready", "tool_calls": [], "tokens_in": 4, "tokens_out": 4}):
+                sw = te.execute("spawn_swarm", {"task": "Design & test feature X", "count": 10}, "t_sw", "m_sw", [])
+                self.assertTrue(sw["ok"])
+                self.assertEqual(sw["agent_count"], 10)
+                self.assertEqual(sw["completed"], 10)
+                self.assertEqual(len(sw["agents"]), 10)
+                self.assertIn("Architect", sw["combined_summary"])
+                dm = te.talk_swarm_agent("designer", "UI / 3D Designer", "Make it 3D")
+                self.assertTrue(dm["ok"])
+                self.assertEqual(dm["reply"], "Deliverable ready")
+
+        ui_src = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("view-swarm", ui_src)
+        self.assertIn("swarm3dCanvas", ui_src)
+        self.assertIn("spawn_swarm", eng_src)
+        ma_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("runSwarmTaskAsync", ma_src)
+        self.assertIn("talkSwarmAgentAsync", ma_src)
 
 
 if __name__ == "__main__":

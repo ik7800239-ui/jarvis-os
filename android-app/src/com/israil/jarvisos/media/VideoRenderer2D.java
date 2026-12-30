@@ -32,6 +32,19 @@ public class VideoRenderer2D {
 
     public static final int FPS = 24;
 
+    private static boolean isHighRamDevice(android.content.Context ctx) {
+        if (ctx == null) return true;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) ctx.getSystemService(android.content.Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                return mi.totalMem >= 3_500_000_000L;
+            }
+        } catch (Exception ignored) {}
+        return true;
+    }
+
     public interface ProgressListener {
         void onProgress(int percent, String stage);
     }
@@ -93,9 +106,11 @@ public class VideoRenderer2D {
         }
         AudioMixer.TimelineAudio audio = AudioMixer.buildTimeline(voiceScenes, script.bgmMood, script.durationSec, FPS, customMusic, sceneWeights, sceneRecipes);
 
-        int width = (script.aspectMode == 0) ? 720 : 1280;
-        int height = (script.aspectMode == 0) ? 1280 : 720;
-        int totalFrames = Math.max(1, (int) Math.ceil(audio.totalDurationSec * FPS));
+        boolean hdDevice = isHighRamDevice(ctx);
+        int width = (script.aspectMode == 0) ? (hdDevice ? 1080 : 720) : (hdDevice ? 1920 : 1280);
+        int height = (script.aspectMode == 0) ? (hdDevice ? 1920 : 1280) : (hdDevice ? 1080 : 720);
+        int renderFps = hdDevice ? 30 : FPS;
+        int totalFrames = Math.max(1, (int) Math.ceil(audio.totalDurationSec * renderFps));
 
         VideoProviderEngine.PreparedMedia preparedMedia = VideoProviderEngine.prepareForRender(
             ctx, prefs, script, width, height, msg -> {
@@ -134,12 +149,12 @@ public class VideoRenderer2D {
 
         MediaFormat videoFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         videoFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        int targetBitrate = (width * height > 921_600) ? 2_800_000 : 2_200_000;
+        int targetBitrate = (width * height >= 2_000_000) ? 4_200_000 : ((width * height > 921_600) ? 2_800_000 : 2_200_000);
         videoFmt.setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate);
         try {
             videoFmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
         } catch (Throwable ignored) {}
-        videoFmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
+        videoFmt.setInteger(MediaFormat.KEY_FRAME_RATE, renderFps);
         videoFmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
         MediaCodec vEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -184,7 +199,7 @@ public class VideoRenderer2D {
                         vEnc.signalEndOfInputStream();
                         vInputDone = true;
                     } else {
-                        float tSec = frameIdx / (float) FPS;
+                        float tSec = frameIdx / (float) renderFps;
                         int sIdx = findSceneIndex(tSec, audio.sceneStartSec);
                         if (sIdx != lastSceneIdx && frameIdx > 0) {
                             prevCanvas.drawBitmap(frameBmp, 0, 0, null);
@@ -192,13 +207,15 @@ public class VideoRenderer2D {
                             lastSceneIdx = sIdx;
                         }
                         float sProg = Math.max(0f, Math.min(1f, (tSec - audio.sceneStartSec[sIdx]) / Math.max(0.1f, audio.sceneDurSec[sIdx])));
-                        float energy = audio.frameEnergy[Math.min(frameIdx, audio.frameEnergy.length - 1)];
+                        int energyIdx = Math.min(audio.frameEnergy.length - 1, Math.round(tSec * FPS));
+                        float energy = audio.frameEnergy[Math.max(0, energyIdx)];
 
                         boolean renderedHtml = false;
                         if (htmlActive && htmlRenderer != null) {
                             if (preparedMedia.hasBackdrops) {
                                 Bitmap bg = preparedMedia.backdropFor(sIdx, sProg);
                                 drawKenBurnsBackdrop(canvas, bg, width, height, sProg);
+                                canvas.drawColor(android.graphics.Color.argb(95, 4, 8, 20));
                             }
                             renderedHtml = htmlRenderer.renderFrame(canvas, tSec, energy, -1);
                         }
@@ -209,7 +226,7 @@ public class VideoRenderer2D {
                                     (sIdx > 0 && hasPrevSceneFrame) ? prevSceneFrame : null,
                                     audio.timelineWords);
                         }
-                        long ptsNs = (frameIdx * 1_000_000_000L) / FPS;
+                        long ptsNs = (frameIdx * 1_000_000_000L) / renderFps;
                         eglInput.uploadBitmapAndSwap(frameBmp, ptsNs, energy);
                         frameIdx++;
 

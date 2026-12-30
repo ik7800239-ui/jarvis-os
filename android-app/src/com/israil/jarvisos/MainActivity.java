@@ -2514,6 +2514,7 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             new Thread(() -> {
                 try {
                     String cmd = prepareTermuxConnectInstaller(includeAgy);
+                    mainHandler.post(() -> copyText(cmd));
                     boolean hasTermux = engine.isPackageInstalled("com.termux");
                     if (hasTermux && checkSelfPermission("com.termux.permission.RUN_COMMAND") == PackageManager.PERMISSION_GRANTED) {
                         try {
@@ -2526,11 +2527,18 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                             ri.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
                             if (Build.VERSION.SDK_INT >= 26) startForegroundService(ri);
                             else startService(ri);
-                            String j = new JSONObject().put("ok", true).put("mode", "termux_run_command")
-                                    .put("command", cmd)
-                                    .put("message", "Launched 1-Tap Termux auto-setup directly via RUN_COMMAND! Checking bridge health shortly...").toString();
-                            mainHandler.post(() -> uiWeb.evaluateJavascript("window.onHybridSetupDone && window.onHybridSetupDone(" + j + ");", null));
-                            return;
+                            boolean bridgeUp = false;
+                            for (int w = 0; w < 6; w++) {
+                                Thread.sleep(300);
+                                if (!engine.getActiveBridgeBaseUrl().isEmpty()) { bridgeUp = true; break; }
+                            }
+                            if (bridgeUp) {
+                                String j = new JSONObject().put("ok", true).put("mode", "termux_run_command")
+                                        .put("command", cmd)
+                                        .put("message", "Launched 1-Tap Termux auto-setup & Bridge is LIVE!").toString();
+                                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onHybridSetupDone && window.onHybridSetupDone(" + j + ");", null));
+                                return;
+                            }
                         } catch (Exception ignored) {}
                     }
                     if (!hasTermux && includeAgy) {
@@ -3667,6 +3675,36 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
         }
 
         @JavascriptInterface
+        public void runSwarmTaskAsync(String task, int count, String rolesJson) {
+            new Thread(() -> {
+                JarvisRuntimeHost host = JarvisRuntimeHost.get(MainActivity.this);
+                int c = Math.max(1, Math.min(10, count <= 0 ? 10 : count));
+                host.beginBackgroundJob("JarvisOS 3D Swarm", "Running " + c + " agents in parallel...");
+                try {
+                    JSONArray roles = new JSONArray(rolesJson == null || rolesJson.trim().isEmpty() ? "[]" : rolesJson);
+                    String res = engine.executeSpawnSwarm(task, c, roles, "", payload -> {
+                        final String ps = payload.toString();
+                        mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSwarmUpdate && window.onSwarmUpdate(" + ps + ");", null));
+                    });
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSwarmDone && window.onSwarmDone(" + res + ");", null));
+                } catch (Exception e) {
+                    final String err = "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
+                    mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSwarmDone && window.onSwarmDone(" + err + ");", null));
+                } finally {
+                    host.endBackgroundJob("Swarm ready");
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void talkSwarmAgentAsync(String agentId, String role, String message) {
+            new Thread(() -> {
+                String res = engine.talkSwarmAgentJson(agentId, role, message);
+                mainHandler.post(() -> uiWeb.evaluateJavascript("window.onSwarmAgentReply && window.onSwarmAgentReply(" + res + ");", null));
+            }).start();
+        }
+
+        @JavascriptInterface
         public String editSocialPost(String postId, String fieldsJson) {
             try {
                 JSONObject fields = new JSONObject(fieldsJson == null || fieldsJson.isEmpty() ? "{}" : fieldsJson);
@@ -3855,6 +3893,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
                 + "  command -v curl >/dev/null 2>&1 || PKG_NEED=\"$PKG_NEED curl\"\n"
                 + "  command -v openssl >/dev/null 2>&1 || PKG_NEED=\"$PKG_NEED openssl\"\n"
                 + "  if [ -n \"$PKG_NEED\" ]; then pkg update -y >/dev/null 2>&1 || true; pkg install -y $PKG_NEED; fi\n"
+                + "fi\n"
+                + "if command -v pip3 >/dev/null 2>&1 || command -v pip >/dev/null 2>&1; then\n"
+                + "  (pip3 install -q pillow edge-tts 2>/dev/null || pip install -q pillow edge-tts 2>/dev/null || true)\n"
                 + "fi\n"
                 + agyBlock
                 + "if [ -d \"$HOME/projects/jarvis-os/core\" ]; then\n"

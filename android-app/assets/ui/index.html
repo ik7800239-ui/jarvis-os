@@ -681,6 +681,35 @@
     background: #1B2440; border: 1px solid rgba(255,255,255,0.08); font-size: 12px; color: #F8FAFC; white-space: nowrap;
   }
   .file-row { display: flex; align-items: center; gap: 10px; padding: 11px 8px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .swarm-stage {
+    position: relative; width: 100%; height: 292px; border-radius: 20px; overflow: hidden;
+    background: radial-gradient(circle at 50% 45%, #162247 0%, #090E1D 78%);
+    border: 1px solid rgba(56,189,248,0.28); margin-bottom: 10px; touch-action: none;
+  }
+  #swarm3dCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  .swarm-hud-top {
+    position: absolute; top: 9px; left: 10px; right: 10px; display: flex; justify-content: space-between;
+    align-items: center; pointer-events: none; gap: 8px;
+  }
+  .swarm-badge-live {
+    pointer-events: auto; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; background: rgba(9,13,26,0.78); border: 1px solid rgba(56,189,248,0.35);
+    font-size: 11px; font-weight: 700; color: #7DD3FC; backdrop-filter: blur(8px);
+  }
+  .swarm-roster { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; scrollbar-width: none; margin-bottom: 8px; }
+  .swarm-chip {
+    flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+    border-radius: 999px; background: #141C33; border: 1px solid rgba(255,255,255,0.1);
+    color: #E2E8F0; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .swarm-chip.active { border-color: #22D3EE; background: rgba(34,211,238,0.16); color: #fff; }
+  .swarm-chip .sdot { width: 7px; height: 7px; border-radius: 999px; background: #64748B; }
+  .swarm-chip.running .sdot { background: #38BDF8; box-shadow: 0 0 8px #38BDF8; }
+  .swarm-chip.done .sdot { background: #22C55E; }
+  .swarm-agent-card {
+    background: rgba(16, 24, 46, 0.9); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px; padding: 10px 12px; margin-bottom: 8px; font-size: 12.5px;
+  }
 </style>
 </head>
 <body>
@@ -734,6 +763,9 @@
         <span id="hdrWsIcon" style="display:inline-flex"></span>
         <span>jarvis-os</span>
       </div>
+      <button class="hdr-icon" id="btnSwarmHdr" title="3D Multi-Agent Swarm (10 Agents)" onclick="switchView('swarm')" style="position:relative">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7z"/><path d="M12 22V12"/><path d="M20.5 7L12 12 3.5 7"/></svg>
+      </button>
       <button class="hdr-icon" id="btnStudioHdr" title="Jarvis Studio (Videos & Upload)" onclick="switchView('social')" style="position:relative">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9"/></svg>
         <span id="studioHdrBadge" style="display:none;position:absolute;top:2px;right:2px;min-width:14px;height:14px;border-radius:999px;background:#10B981;color:#052e16;font-size:9px;font-weight:800;align-items:center;justify-content:center;padding:0 3px">0</span>
@@ -777,6 +809,10 @@
       <button class="q-pill" id="pillSocialAuto" onclick="switchView('social')">
         <span id="icSocial" style="display:inline-flex"></span>
         <span>100x Social Auto</span>
+      </button>
+      <button class="q-pill" id="pillSwarm3D" onclick="switchView('swarm')">
+        <span style="width:8px;height:8px;border-radius:999px;background:#22D3EE;box-shadow:0 0 6px #22D3EE;display:inline-block"></span>
+        <span>3D Swarm (10)</span>
       </button>
       <button class="q-pill" id="pillQueueTools" onclick="openQueueSheet()">
         <span id="icQueuePill" style="display:inline-flex"></span>
@@ -1078,6 +1114,48 @@
       </div>
     </div>
   </section>
+
+  <!-- 10. 3D INTERACTIVE 10-AGENT SWARM COMMAND ROOM -->
+  <section id="view-swarm" class="view">
+    <div class="sub-header">
+      <button class="hdr-icon" onclick="switchView('chat')" aria-label="Back">←</button>
+      <h2>3D Swarm Command (10x)</h2>
+      <button class="btn-ghost" id="btnSwarmModePill" style="min-height:34px;padding:4px 10px;font-size:11.5px" onclick="toggleSwarmWorkMode()">Mode: Talk + Work</button>
+    </div>
+    <div class="scroll-pane">
+      <div class="swarm-stage" id="swarmStage">
+        <canvas id="swarm3dCanvas"></canvas>
+        <div class="swarm-hud-top">
+          <span class="swarm-badge-live" id="swarmHudStatus">● 10 Agents Ready • Drag to Orbit • Tap Agent</span>
+          <select id="swarmCountSel" class="swarm-badge-live" style="background:rgba(15,23,42,0.92);color:#F8FAFC">
+            <option value="10" selected>10 Agents</option>
+            <option value="6">6 Agents</option>
+            <option value="4">4 Agents</option>
+            <option value="2">2 Agents</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="swarm-roster" id="swarmRosterRow"></div>
+
+      <div class="sub-card" style="padding:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+          <b id="swarmTargetTitle">Target: ⚡ All 10 Agents (Parallel Swarm)</b>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)">
+            <input type="checkbox" id="chkSwarmVoice" checked /> Voice Reply
+          </label>
+        </div>
+        <textarea id="swarmPromptIn" class="field" rows="2" style="margin-bottom:8px" placeholder="Kaam do (all 10 run in parallel) OR tap any 3D agent above to talk 1-on-1..."></textarea>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-ind" style="flex:1" onclick="dispatchSwarmUi(true)">⚡ Run All Parallel</button>
+          <button class="btn-ghost" style="flex:1;border-color:rgba(34,211,238,0.45);color:#67E8F9" onclick="dispatchSwarmUi(false)">💬 Talk to Selected</button>
+          <button class="btn-ghost" style="padding:0 12px" title="Send Summary to Chat" onclick="sendSwarmSummaryToChat()">↗ Chat</button>
+        </div>
+      </div>
+
+      <div id="swarmFeedList"></div>
+    </div>
+  </section>
 </div>
 
 <!-- LEFT SLIDE-OVER SESSIONS DRAWER -->
@@ -1227,7 +1305,7 @@ const DEFAULT_AGENTS = [
   {id:"gemini_cli",name:"Gemini CLI",subtitle:"Open-Source • Google/Gemini BYOK API or Termux gemini CLI",auth_type:"google_oauth_or_cli",badge:"Open-Source",kind:"open_source",cli:"gemini",supports_oauth:true,connected:false}
 ];
 
-let state = { settings:{}, providers:[], catalog_stats:{providers:333,models:10365}, skills_catalog_stats:{total:13997,skills:12396,plugins:548,agents:1053,repos:22}, featured_skill_repos:[], cloud_auth:{logged_in:false,email:""}, agents:DEFAULT_AGENTS, mcp_servers:[], saved_accounts:[], skills:[], slash_commands:[], recent_checkpoints:[], platforms_summary:{}, permissions:{all_files_granted:false,overlay_granted:false,accessibility_enabled:false}, cliCaps:{}, agyStatus:null, threads:[], memories:[], notes:[], queue:[], attachments:[], currentThreadId:null, currentMsgs:[], generating:false, backendFilter:"all", groupByProj:false, modelFilterMode:"connected" };
+let state = { settings:{}, providers:[], catalog_stats:{providers:350,models:10374}, skills_catalog_stats:{total:14003,skills:12401,plugins:549,agents:1053,repos:29}, featured_skill_repos:[], cloud_auth:{logged_in:false,email:""}, agents:DEFAULT_AGENTS, mcp_servers:[], saved_accounts:[], skills:[], slash_commands:[], recent_checkpoints:[], platforms_summary:{}, permissions:{all_files_granted:false,overlay_granted:false,accessibility_enabled:false}, cliCaps:{}, agyStatus:null, threads:[], memories:[], notes:[], queue:[], attachments:[], currentThreadId:null, currentMsgs:[], generating:false, backendFilter:"all", groupByProj:false, modelFilterMode:"connected" };
 let petPhase = 0;
 
 function ico(name, sz, col) {
@@ -1553,6 +1631,8 @@ function switchView(name) {
     callBridge("probeTerminalCapsAsync");
     if (!activePtySid) restartPtyUi("");
   }
+  if (name === "swarm") startSwarm3dLoop();
+  else stopSwarm3dLoop();
 }
 
 window.handleAndroidBack = function() {
@@ -3220,7 +3300,7 @@ function renderSettingsHome() {
     ? (`5h ${agy.five_hour_left}%`)
     : ((state.cliCaps && state.cliCaps.agy_version) ? state.cliCaps.agy_version : (activeGoogle ? "Signed in" : "Setup"));
   const cl = state.cloud_auth || {};
-  const skSt = state.skills_catalog_stats || {total:13997};
+  const skSt = state.skills_catalog_stats || {total:14003};
 
   const cards = [
     [
@@ -3465,7 +3545,7 @@ function openDetail(id, title) {
       </div>
       <div id="pruneStatus" style="font-size:12px;color:var(--muted);margin-top:6px">Connect any provider API key below or tap Sync Saved APIs to auto-load Gemini, Groq, OpenRouter, NVIDIA &amp; Google keys from your device.</div>
     </div>
-    <input id="provCatalogSearch" class="field" placeholder="Search 333+ multi-providers or 10,365+ models (groq, gemini, openrouter, nvidia...)" oninput="renderProviderCatalogList(this.value)" />
+    <input id="provCatalogSearch" class="field" placeholder="Search ${st.providers}+ multi-providers or ${st.models.toLocaleString()}+ models (groq, gemini, openrouter, nvidia, xai...)" oninput="renderProviderCatalogList(this.value)" />
     <div id="provCatalogList"></div>
     <div class="sub-card"><b>+ Add Custom Provider</b>
       <input id="cpName" class="field" style="margin-top:8px" placeholder="Name (e.g. OpenCode Proxy)" />
@@ -3515,7 +3595,7 @@ function openDetail(id, title) {
       </div>
       <div class="s-row" style="padding:8px 0;border:none">
         <span class="s-name">Banking Shield (Protect OTP/Paytm/UPI)</span>
-        <label class="switch"><input type="checkbox" ${state.settings.banking_shield !== "0" ? "checked" : ""} onchange="toggleSettingFlag('banking_shield',this.checked)"><span class="slider"></span></label>
+        <label class="switch"><input type="checkbox" ${state.settings.banking_shield === "1" ? "checked" : ""} onchange="toggleSettingFlag('banking_shield',this.checked)"><span class="slider"></span></label>
       </div>
     </div>`;
   } else if (id === "hot_gate") {
@@ -3710,7 +3790,7 @@ function openDetail(id, title) {
       </div>
     </div>`;
   } else if (id === "skills_plugins") {
-    const st = state.skills_catalog_stats || {total:13997,skills:12396,plugins:548,agents:1053,repos:22};
+    const st = state.skills_catalog_stats || {total:14003,skills:12401,plugins:549,agents:1053,repos:29};
     const repos = (state.featured_skill_repos && state.featured_skill_repos.length) ? state.featured_skill_repos : FEATURED_SKILL_REPOS_FALLBACK;
     window._featuredReposList = repos;
     const attachedSet = new Set((state.skills || []).map(s => String(s.name || "").toLowerCase()));
@@ -3873,8 +3953,12 @@ function openDetail(id, title) {
           `<button class="${curRun===k?'btn-ind':'btn-ghost'}" onclick="state.settings.terminal_runner='${k}';callBridge('saveSetting','terminal_runner','${k}');renderSettingsHome();openDetail('terminal_cfg','Terminal')">${lbl}</button>`
         ).join("")}
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Built-in BusyBox: <b>${caps.busybox?'Active':'Off'}</b> • Native PTY: <b>${caps.pty_native?'Loaded':'Off'}</b> • Termux Bridge: <b>${caps.bridge_live?'ONLINE':'Offline'}</b> • Python3: <b>${caps.python3?'Yes':'No'}</b> • Git: <b>${caps.git?'Yes':'No'}</b></div>
-      <button class="btn-ind" onclick="openTermuxConnectSheet()">1-Tap Connect Termux</button>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Built-in BusyBox: <b>${caps.busybox?'Active':'Off'}</b> • Native PTY: <b>${caps.pty_native?'Loaded':'Off'}</b> • Termux Bridge: <b>${caps.bridge_live?'ONLINE':'Offline'}</b> • Python3: <b>${caps.python3?'Yes':'No'}</b> • Pip: <b>${caps.pip?'Yes':'No'}</b> • FFmpeg: <b>${caps.ffmpeg?'Yes':'No'}</b> • Git: <b>${caps.git?'Yes':'No'}</b></div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">One-time Termux video/Python pack (for external scripts &amp; <code>ffmpeg_video</code>):<br><code style="user-select:all">pkg install -y ffmpeg python nodejs-lts git && pip install pillow edge-tts</code></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-ind" onclick="openTermuxConnectSheet()">1-Tap Connect Termux</button>
+        <button class="btn-ghost" onclick="callBridge('copyText','pkg install -y ffmpeg python nodejs-lts git && pip install pillow edge-tts');showToast('Copied Termux setup command!')">Copy Termux Setup</button>
+      </div>
     </div>`;
   } else if (id === "adb_cfg") {
     html += `<div class="sub-card">
@@ -5130,11 +5214,11 @@ function renderProviderCatalogList(query) {
   const el = document.getElementById("provCatalogList");
   if (!el) return;
   let provs = state.providers || [];
-  const raw = callBridge("searchCatalog", query || "", 45);
+  const raw = callBridge("searchCatalog", query || "", 160);
   if (raw) {
     try {
       const d = JSON.parse(raw);
-      if (d.total_providers) state.catalog_stats = { providers: d.total_providers, models: d.total_models || 10365 };
+      if (d.total_providers) state.catalog_stats = { providers: d.total_providers, models: d.total_models || 10374 };
       if (Array.isArray(d.providers)) provs = d.providers;
     } catch(e) {}
   }
@@ -6686,6 +6770,308 @@ openDetail = function(id, title) {
   }
   return _origOpenDetail(id, title);
 };
+
+// --- 3D INTERACTIVE 10-AGENT SWARM ENGINE (Zero-Idle when hidden) ---
+const SWARM_AGENTS_META = [
+  { id: "architect", role: "Architect", color: "#818CF8", status: "idle", summary: "Tap me to plan architecture or assign a 10x swarm job.", hit: null },
+  { id: "coder", role: "Coder", color: "#22D3EE", status: "idle", summary: "Ready to write & edit code concurrently.", hit: null },
+  { id: "designer", role: "UI / 3D", color: "#F472B6", status: "idle", summary: "3D WebGL, HUD motion, themes & layouts ready.", hit: null },
+  { id: "researcher", role: "Research", color: "#38BDF8", status: "idle", summary: "Web search & technical docs lookup ready.", hit: null },
+  { id: "video", role: "FFmpeg", color: "#FB923C", status: "idle", summary: "Reels, xfade transitions & karaoke audio ready.", hit: null },
+  { id: "browser", role: "Browser", color: "#A78BFA", status: "idle", summary: "GeckoView automation & logins ready.", hit: null },
+  { id: "security", role: "Security", color: "#F87171", status: "idle", summary: "Audit, keys safety & regression checks ready.", hit: null },
+  { id: "tester", role: "Tester QA", color: "#34D399", status: "idle", summary: "Tests, syntax & APK verification ready.", hit: null },
+  { id: "devops", role: "DevOps", color: "#FBBF24", status: "idle", summary: "Termux bridge, git, build & release ready.", hit: null },
+  { id: "social", role: "Social", color: "#EC4899", status: "idle", summary: "Studio scheduling, IG & YouTube growth ready.", hit: null }
+];
+let _swarmSelectedId = "all";
+let _swarmTalkMode = true;
+let _swarmRaf = 0;
+let _swarmYaw = 0.35;
+let _swarmPitch = 0.38;
+let _swarmDrag = null;
+let _swarmLastCombined = "";
+
+function toggleSwarmWorkMode() {
+  _swarmTalkMode = !_swarmTalkMode;
+  const b = document.getElementById("btnSwarmModePill");
+  if (b) b.textContent = _swarmTalkMode ? "Mode: Talk + Work" : "Mode: Silent Auto-Work";
+  if (!_swarmTalkMode) {
+    _swarmSelectedId = "all";
+    renderSwarmRoster();
+  }
+}
+
+function selectSwarmAgent(aid) {
+  _swarmSelectedId = aid || "all";
+  renderSwarmRoster();
+  const titleEl = document.getElementById("swarmTargetTitle");
+  const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+  if (_swarmSelectedId === "all") {
+    if (titleEl) titleEl.textContent = `Target: ⚡ All ${cnt} Agents (Parallel Swarm)`;
+  } else {
+    const a = SWARM_AGENTS_META.find(x => x.id === _swarmSelectedId);
+    if (titleEl) titleEl.textContent = `Target: 💬 1-on-1 with ${a ? a.role : _swarmSelectedId}`;
+  }
+}
+
+function renderSwarmRoster() {
+  const row = document.getElementById("swarmRosterRow");
+  if (!row) return;
+  const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+  let html = `<button class="swarm-chip ${_swarmSelectedId === 'all' ? 'active' : ''}" onclick="selectSwarmAgent('all')">⚡ All ${cnt}</button>`;
+  SWARM_AGENTS_META.slice(0, cnt).forEach(a => {
+    const stCls = a.status === "running" ? "running" : (a.status === "done" ? "done" : "");
+    html += `<button class="swarm-chip ${stCls} ${_swarmSelectedId === a.id ? 'active' : ''}" onclick="selectSwarmAgent('${a.id}')"><span class="sdot"></span>${esc(a.role)}</button>`;
+  });
+  row.innerHTML = html;
+  renderSwarmFeedCards();
+}
+
+function renderSwarmFeedCards() {
+  const list = document.getElementById("swarmFeedList");
+  if (!list) return;
+  const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+  const items = (_swarmSelectedId === "all")
+    ? SWARM_AGENTS_META.slice(0, cnt)
+    : SWARM_AGENTS_META.filter(a => a.id === _swarmSelectedId);
+  list.innerHTML = items.map(a => `<div class="swarm-agent-card" style="border-left:3px solid ${a.color}" onclick="selectSwarmAgent('${a.id}')">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+      <b style="color:${a.color}">${esc(a.role)}</b>
+      <span class="badge-ok" style="font-size:10px;${a.status==='running'?'background:rgba(56,189,248,0.22);color:#38BDF8':''}">${esc((a.status || 'idle').toUpperCase())}</span>
+    </div>
+    <div style="color:#CBD5E1;white-space:pre-wrap;line-height:1.42">${esc(a.summary || "Standby.")}</div>
+  </div>`).join("");
+}
+
+function dispatchSwarmUi(forceParallel) {
+  const ta = document.getElementById("swarmPromptIn");
+  const msg = (ta ? ta.value : "").trim();
+  if (!msg) { showToast("Write a task or message first!"); return; }
+  const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+  if (forceParallel || _swarmSelectedId === "all" || !_swarmTalkMode) {
+    _swarmLastCombined = "";
+    const hud = document.getElementById("swarmHudStatus");
+    if (hud) hud.textContent = `⚡ ${cnt} Agents Working in Parallel...`;
+    SWARM_AGENTS_META.slice(0, cnt).forEach(a => { a.status = "running"; a.summary = "Thinking & executing..."; });
+    renderSwarmRoster();
+    callBridge("runSwarmTaskAsync", msg, cnt, "[]");
+  } else {
+    const a = SWARM_AGENTS_META.find(x => x.id === _swarmSelectedId) || SWARM_AGENTS_META[0];
+    a.status = "running";
+    a.summary = "Replying to: " + msg;
+    renderSwarmRoster();
+    callBridge("talkSwarmAgentAsync", a.id, a.role, msg);
+  }
+}
+
+window.onSwarmUpdate = function(ev) {
+  if (!ev || !ev.id) return;
+  const a = SWARM_AGENTS_META.find(x => x.id === ev.id) || SWARM_AGENTS_META[ev.index || 0];
+  if (a) {
+    a.status = ev.status || "running";
+    if (ev.summary) a.summary = ev.summary;
+    renderSwarmRoster();
+  }
+};
+
+window.onSwarmDone = function(res) {
+  const hud = document.getElementById("swarmHudStatus");
+  if (!res || !res.ok) {
+    if (hud) hud.textContent = "Swarm Note: " + ((res && res.error) || "Check provider");
+    return;
+  }
+  _swarmLastCombined = res.combined_summary || "";
+  if (Array.isArray(res.agents)) {
+    res.agents.forEach(item => {
+      const a = SWARM_AGENTS_META.find(x => x.id === item.id) || SWARM_AGENTS_META[item.index || 0];
+      if (a) { a.status = item.status || "done"; a.summary = item.summary || "Done"; }
+    });
+  }
+  if (hud) hud.textContent = `✓ ${res.completed || res.agent_count}/${res.agent_count} Finished in ${((res.elapsed_ms || 0)/1000).toFixed(1)}s`;
+  renderSwarmRoster();
+  if ((document.getElementById("chkSwarmVoice") || {}).checked) {
+    try { callBridge("speakText", `${res.completed || res.agent_count} agents finished your task.`, ""); } catch (_e) {}
+  }
+};
+
+window.onSwarmAgentReply = function(res) {
+  if (!res) return;
+  const a = SWARM_AGENTS_META.find(x => x.id === res.id) || SWARM_AGENTS_META[0];
+  if (a) {
+    a.status = res.ok ? "done" : "standby";
+    a.summary = res.reply || res.error || "No reply";
+    renderSwarmRoster();
+    if (res.ok && res.reply && (document.getElementById("chkSwarmVoice") || {}).checked) {
+      try { callBridge("speakText", res.reply.slice(0, 260), ""); } catch (_e) {}
+    }
+  }
+};
+
+function sendSwarmSummaryToChat() {
+  if (!_swarmLastCombined) {
+    const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+    _swarmLastCombined = SWARM_AGENTS_META.slice(0, cnt).map(a => `**${a.role}:** ${a.summary}`).join("\n\n");
+  }
+  switchView("chat");
+  appendMessageDom({ role: "assistant", content: "### 🤖 10-Agent 3D Swarm Report\n\n" + _swarmLastCombined }, true);
+}
+
+function startSwarm3dLoop() {
+  renderSwarmRoster();
+  const canvas = document.getElementById("swarm3dCanvas");
+  if (!canvas) return;
+  if (!canvas._swarmBound) {
+    canvas._swarmBound = true;
+    canvas.addEventListener("pointerdown", e => {
+      _swarmDrag = { x: e.clientX, y: e.clientY, moved: false };
+    });
+    window.addEventListener("pointermove", e => {
+      if (!_swarmDrag) return;
+      const dx = e.clientX - _swarmDrag.x, dy = e.clientY - _swarmDrag.y;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) _swarmDrag.moved = true;
+      _swarmYaw += dx * 0.008;
+      _swarmPitch = Math.max(-0.25, Math.min(0.95, _swarmPitch + dy * 0.006));
+      _swarmDrag.x = e.clientX; _swarmDrag.y = e.clientY;
+    });
+    window.addEventListener("pointerup", e => {
+      if (_swarmDrag && !_swarmDrag.moved) {
+        const r = canvas.getBoundingClientRect();
+        const px = e.clientX - r.left, py = e.clientY - r.top;
+        let hitAgent = null, bestD = 999;
+        SWARM_AGENTS_META.forEach(a => {
+          if (!a.hit) return;
+          const d = Math.hypot(px - a.hit.x, py - a.hit.y);
+          if (d < a.hit.r && d < bestD) { bestD = d; hitAgent = a; }
+        });
+        if (hitAgent) {
+          selectSwarmAgent(hitAgent.id);
+          const hud = document.getElementById("swarmHudStatus");
+          if (hud) hud.textContent = `💬 Selected ${hitAgent.role} — type or tap Talk`;
+        }
+      }
+      _swarmDrag = null;
+    });
+  }
+  if (_swarmRaf) return;
+  const draw = (ts) => {
+    const view = document.getElementById("view-swarm");
+    if (!view || !view.classList.contains("active")) { _swarmRaf = 0; return; }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth || 360, h = canvas.clientHeight || 290;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    if (!_swarmDrag) _swarmYaw += 0.0032;
+    const t = ts * 0.001;
+    const fov = 340, cx = w * 0.5, cy = h * 0.54;
+    const cyaw = Math.cos(_swarmYaw), syaw = Math.sin(_swarmYaw);
+    const cp = Math.cos(_swarmPitch), sp = Math.sin(_swarmPitch);
+    const proj = (x, y, z) => {
+      const rx = x * cyaw - z * syaw;
+      const rz = x * syaw + z * cyaw;
+      const ry = y * cp - rz * sp;
+      const fz = y * sp + rz * cp + 290;
+      const s = fov / Math.max(80, fz);
+      return { x: cx + rx * s, y: cy + ry * s, z: fz, s };
+    };
+
+    // 3D floor holographic rings
+    ctx.strokeStyle = "rgba(56,189,248,0.16)";
+    ctx.lineWidth = 1;
+    [55, 118].forEach(rad => {
+      ctx.beginPath();
+      for (let i = 0; i <= 36; i++) {
+        const ang = (i / 36) * Math.PI * 2;
+        const p = proj(Math.cos(ang) * rad, 36, Math.sin(ang) * rad);
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    });
+
+    const core = proj(0, -14 + Math.sin(t * 2) * 4, 0);
+    const cnt = Number((document.getElementById("swarmCountSel") || {}).value || 10);
+    const nodes = [];
+    for (let i = 0; i < cnt; i++) {
+      const a = SWARM_AGENTS_META[i];
+      const ang = (i / cnt) * Math.PI * 2;
+      const bob = Math.sin(t * 2.4 + i) * 5;
+      const p3 = proj(Math.cos(ang) * 116, bob - 8, Math.sin(ang) * 116);
+      nodes.push({ a, p: p3, i });
+    }
+    nodes.sort((u, v) => v.p.z - u.p.z);
+
+    // Draw neural beams & 3D extruded avatars back-to-front
+    nodes.forEach(({ a, p }) => {
+      const isActive = a.status === "running";
+      const isDone = a.status === "done";
+      const isSel = _swarmSelectedId === a.id || _swarmSelectedId === "all";
+      ctx.beginPath();
+      ctx.moveTo(core.x, core.y);
+      ctx.lineTo(p.x, p.y);
+      ctx.strokeStyle = isActive ? "#38BDF8" : (isDone ? "rgba(52,211,153,0.55)" : "rgba(148,163,184,0.22)");
+      ctx.lineWidth = isActive ? 2.1 : 1.1;
+      ctx.stroke();
+
+      const rBase = 15 * p.s;
+      a.hit = { x: p.x, y: p.y, r: Math.max(22, rBase * 1.9) };
+
+      // 3D pedestal disc
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y + rBase * 1.15, rBase * 1.05, rBase * 0.42, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(15,23,42,0.85)";
+      ctx.fill();
+      ctx.strokeStyle = isSel ? a.color : "rgba(255,255,255,0.22)";
+      ctx.lineWidth = isSel ? 2 : 1;
+      ctx.stroke();
+
+      // 3D Agent Hologram Prism Body + Head Orb
+      ctx.fillStyle = a.color;
+      ctx.globalAlpha = isActive ? 0.96 : 0.82;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - rBase * 0.65);
+      ctx.lineTo(p.x - rBase * 0.68, p.y + rBase * 0.72);
+      ctx.lineTo(p.x + rBase * 0.68, p.y + rBase * 0.72);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y - rBase * 0.95, rBase * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      if (isActive) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y - rBase * 0.2, rBase * (1.2 + Math.sin(t * 6) * 0.15), 0, Math.PI * 2);
+        ctx.strokeStyle = "#38BDF8";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      ctx.font = `700 ${Math.max(10, Math.round(10 * p.s))}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = isSel ? "#F8FAFC" : "#CBD5E1";
+      ctx.fillText(a.role, p.x, p.y + rBase * 2.05);
+    });
+
+    // Central 3D Core Orb
+    const cg = ctx.createRadialGradient(core.x, core.y, 2, core.x, core.y, 28 * core.s);
+    cg.addColorStop(0, "#E0F2FE"); cg.addColorStop(0.45, "#38BDF8"); cg.addColorStop(1, "rgba(56,189,248,0)");
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.arc(core.x, core.y, 28 * core.s, 0, Math.PI * 2);
+    ctx.fill();
+
+    _swarmRaf = requestAnimationFrame(draw);
+  };
+  _swarmRaf = requestAnimationFrame(draw);
+}
+
+function stopSwarm3dLoop() {
+  if (_swarmRaf) { cancelAnimationFrame(_swarmRaf); _swarmRaf = 0; }
+}
 
 setTimeout(() => dismissJarvisBootScreen(false), 950);
 boot();

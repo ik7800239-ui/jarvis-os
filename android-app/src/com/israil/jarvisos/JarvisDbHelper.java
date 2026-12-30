@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 21;
+    private static final int DB_VERSION = 22;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -273,6 +273,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 21) {
             ensureSocialQueueColumns(db);
         }
+        if (oldVersion < 22) {
+            db.execSQL("INSERT OR REPLACE INTO settings(key, value) VALUES "
+                    + "('command_permission_mode', 'auto_run'),"
+                    + "('permission_mode', 'auto_run'),"
+                    + "('banking_shield', '0')");
+        }
     }
 
     private void ensureSocialQueueColumns(SQLiteDatabase db) {
@@ -411,6 +417,72 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
                     "openai", 95,
                     new String[]{"openai", "openai-fast", "mistral"});
 
+            seedProvider(db, "xai", "xAI Grok", "xAI", "#111827", "openai", "api_key",
+                    "https://api.x.ai/v1",
+                    "https://api.x.ai/v1/models",
+                    "grok-3-mini-fast", 14,
+                    new String[]{"grok-3", "grok-3-mini-fast", "grok-2-vision-1212"});
+
+            seedProvider(db, "nvidia", "NVIDIA NIM Build", "NVIDIA", "#76B900", "openai", "api_key",
+                    "https://integrate.api.nvidia.com/v1",
+                    "https://integrate.api.nvidia.com/v1/models",
+                    "meta/llama-3.3-70b-instruct", 15,
+                    new String[]{"meta/llama-3.3-70b-instruct", "deepseek-ai/deepseek-r1", "qwen/qwen2.5-coder-32b-instruct"});
+
+            seedProvider(db, "perplexity", "Perplexity Sonar", "Perplexity", "#22D3EE", "openai", "api_key",
+                    "https://api.perplexity.ai",
+                    "https://api.perplexity.ai/models",
+                    "sonar-pro", 16,
+                    new String[]{"sonar", "sonar-pro", "sonar-reasoning-pro"});
+
+            seedProvider(db, "cohere", "Cohere Command", "Cohere", "#39594D", "openai", "api_key",
+                    "https://api.cohere.ai/compatibility/v1",
+                    "https://api.cohere.ai/compatibility/v1/models",
+                    "command-a-03-2025", 17,
+                    new String[]{"command-a-03-2025", "command-r-plus"});
+
+            seedProvider(db, "sambanova", "SambaNova Cloud", "SambaNova", "#F97316", "openai", "api_key",
+                    "https://api.sambanova.ai/v1",
+                    "https://api.sambanova.ai/v1/models",
+                    "Meta-Llama-3.3-70B-Instruct", 18,
+                    new String[]{"Meta-Llama-3.3-70B-Instruct", "DeepSeek-R1-Distill-Llama-70B"});
+
+            seedProvider(db, "fireworks-ai", "Fireworks AI", "Fireworks", "#EF4444", "openai", "api_key",
+                    "https://api.fireworks.ai/inference/v1",
+                    "https://api.fireworks.ai/inference/v1/models",
+                    "accounts/fireworks/models/llama-v3p3-70b-instruct", 19,
+                    new String[]{"accounts/fireworks/models/llama-v3p3-70b-instruct"});
+
+            seedProvider(db, "deepinfra", "DeepInfra", "DeepInfra", "#6366F1", "openai", "api_key",
+                    "https://api.deepinfra.com/v1/openai",
+                    "https://api.deepinfra.com/v1/openai/models",
+                    "meta-llama/Llama-3.3-70B-Instruct", 20,
+                    new String[]{"meta-llama/Llama-3.3-70B-Instruct", "Qwen/Qwen2.5-72B-Instruct"});
+
+            seedProvider(db, "fal", "fal.ai Video & Flux Studio", "fal.ai", "#8B5CF6", "video", "api_key",
+                    "https://queue.fal.run",
+                    "",
+                    "fal-ai/wan/v2.2-a14b/text-to-video", 21,
+                    new String[]{"fal-ai/wan/v2.2-a14b/text-to-video", "fal-ai/flux/schnell"});
+
+            seedProvider(db, "replicate", "Replicate Video & Image", "Replicate", "#EC4899", "video", "api_key",
+                    "https://api.replicate.com/v1",
+                    "",
+                    "minimax/video-01", 22,
+                    new String[]{"minimax/video-01", "wan-video/wan-2.1-t2v-480p"});
+
+            seedProvider(db, "kie", "Kie.ai Veo3 / Kling / Sora2", "Kie.ai", "#0EA5E9", "video", "api_key",
+                    "https://api.kie.ai/api/v1",
+                    "",
+                    "veo3_fast", 23,
+                    new String[]{"veo3_fast", "veo3", "kling/v2-1-master"});
+
+            seedProvider(db, "wireflow", "Wireflow AI Studio (2K-8K)", "Wireflow", "#06B6D4", "video", "api_key",
+                    "https://api.wireflow.ai/v1",
+                    "",
+                    "wireflow-pro", 24,
+                    new String[]{"wireflow-pro"});
+
             setDefaultSetting(db, "tts_provider", "auto_neural");
             setDefaultSetting(db, "elevenlabs_voice_id", "K24eC7JpUgk8zMtQYrpV");
             setDefaultSetting(db, "jarvis_voice_name", "hi-IN-MadhurNeural");
@@ -445,7 +517,8 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             setDefaultSetting(db, "termux_bridge_url", "http://127.0.0.1:18765");
             db.execSQL("UPDATE settings SET value='http://127.0.0.1:18765' WHERE key='termux_bridge_url' AND value='http://127.0.0.1:8765'");
             setDefaultSetting(db, "pc_bridge_url", "");
-            setDefaultSetting(db, "banking_shield", "1");
+            setDefaultSetting(db, "permission_mode", "auto_run");
+            setDefaultSetting(db, "banking_shield", "0");
             seedMemoryIfMissing(db, "Creator & Identity", "JarvisOS is created by Israil. Only mention Israil when asked who made or created Jarvis.", "global");
             seedMemoryIfMissing(db, "Execution & Tool Style", "Act autonomously and fast like a capable partner/bhai in the user's preferred language. Run real tools, web searches, browser actions, and terminal commands instead of claiming limits.", "global");
         } catch (JSONException ignored) {
@@ -1027,7 +1100,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
 
     public JSONObject getCatalogStatsJson() throws JSONException {
         if (cachedCatalog == null) {
-            return new JSONObject().put("providers", 333).put("models", 10365);
+            return new JSONObject().put("providers", 350).put("models", 10374);
         }
         JSONArray cat = loadCatalogFromAssets();
         JSONArray dbOnly = listDbProvidersOnly();
@@ -1164,7 +1237,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         JSONArray slim = new JSONArray();
         for (int i = 0; i < all.length(); i++) {
             JSONObject p = all.getJSONObject(i);
-            boolean keep = p.optBoolean("connected") || p.optBoolean("is_custom") || i < 40;
+            boolean keep = p.optBoolean("connected") || p.optBoolean("is_custom") || i < 160;
             if (!keep) continue;
             JSONObject s = new JSONObject(p.toString());
             JSONArray ms = s.optJSONArray("models");
@@ -1182,7 +1255,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     public String searchCatalogJson(String query, int limit) {
         try {
             String q = query == null ? "" : query.trim().toLowerCase();
-            int cap = Math.max(10, Math.min(80, limit));
+            int cap = Math.max(10, Math.min(250, limit));
             JSONArray rawAll = listProviders();
             JSONArray all = new JSONArray();
             for (int i = 0; i < rawAll.length(); i++) {
@@ -2221,7 +2294,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
     public JSONObject getSkillsCatalogStatsJson() {
         if (cachedSkillsCatalog == null) {
             try {
-                return new JSONObject().put("total", 13997).put("skills", 12396).put("plugins", 548).put("agents", 1053).put("repos", 22);
+                return new JSONObject().put("total", 14003).put("skills", 12401).put("plugins", 549).put("agents", 1053).put("repos", 29);
             } catch (Exception ignored) {
                 return new JSONObject();
             }
