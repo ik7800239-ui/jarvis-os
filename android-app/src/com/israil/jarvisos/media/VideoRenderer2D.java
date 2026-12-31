@@ -52,6 +52,7 @@ public class VideoRenderer2D {
     public static class RenderResult {
         public File mp4File;
         public File thumbFile;
+        public File threeHtmlFile;
         public Uri mediaStoreUri;
         public StoryScript script;
         public float durationSec;
@@ -134,16 +135,25 @@ public class VideoRenderer2D {
         if (cb != null) cb.onProgress(22, "Rendering with " + preparedMedia.providerLabel + "...");
 
         HtmlMotionRenderer htmlRenderer = null;
+        File exportedThreeHtml = null;
         boolean htmlActive = false;
-        if ("html_motion".equals(preparedMedia.providerUsed)) {
-            String htmlDoc = HtmlMotionRenderer.buildMotionHtml(
-                    script, width, height, audio.totalDurationSec,
-                    audio.sceneStartSec, audio.sceneDurSec, audio.timelineWords,
-                    preparedMedia.hasBackdrops, preparedMedia.sceneStickerUrls);
+        boolean isThree3d = "threejs_3d".equals(preparedMedia.providerUsed);
+        if (isThree3d || "html_motion".equals(preparedMedia.providerUsed)) {
+            String htmlDoc = isThree3d
+                    ? HtmlMotionRenderer.buildThreeJsHybridHtml(
+                            script, width, height, audio.totalDurationSec,
+                            audio.sceneStartSec, audio.sceneDurSec, audio.timelineWords,
+                            preparedMedia.hasBackdrops, preparedMedia.sceneStickerUrls)
+                    : HtmlMotionRenderer.buildMotionHtml(
+                            script, width, height, audio.totalDurationSec,
+                            audio.sceneStartSec, audio.sceneDurSec, audio.timelineWords,
+                            preparedMedia.hasBackdrops, preparedMedia.sceneStickerUrls);
             if (!htmlDoc.isEmpty()) {
-                HtmlMotionRenderer.exportHtmlFile(new File(vault, "jarvis_vid_" + stamp + ".motion.html"), htmlDoc);
+                File outHtmlFile = new File(vault, "jarvis_vid_" + stamp + (isThree3d ? ".3d.html" : ".motion.html"));
+                HtmlMotionRenderer.exportHtmlFile(outHtmlFile, htmlDoc);
+                if (isThree3d) exportedThreeHtml = outHtmlFile;
                 htmlRenderer = new HtmlMotionRenderer();
-                htmlActive = htmlRenderer.prepare(ctx, width, height, htmlDoc, preparedMedia.hasBackdrops);
+                htmlActive = htmlRenderer.prepare(ctx, width, height, htmlDoc, preparedMedia.hasBackdrops, isThree3d);
             }
         }
 
@@ -345,6 +355,7 @@ public class VideoRenderer2D {
         RenderResult rr = new RenderResult();
         rr.mp4File = outMp4;
         rr.thumbFile = outThumb;
+        rr.threeHtmlFile = exportedThreeHtml;
         rr.mediaStoreUri = savedUri;
         rr.script = script;
         rr.durationSec = audio.totalDurationSec;

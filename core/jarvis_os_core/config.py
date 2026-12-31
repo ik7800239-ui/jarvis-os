@@ -562,7 +562,7 @@ BUILTIN_MCP_PACKS: list[dict[str, Any]] = [
     {"id": "ghostviral", "name": "GhostViral AI Faceless Reels & Shorts MCP (OAuth · Free Trial)", "tools_count": 12, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://ghostviralai.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://ghostviralai.com/mcp", "pricing_tier": "daily_free", "category": "video"},
     {"id": "pictory", "name": "Pictory AI Script-to-Video MCP (OAuth · Free Trial)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.pictory.ai/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.pictory.ai/mcp", "pricing_tier": "daily_free", "category": "video"},
     {"id": "pollinations_mcp", "name": "Pollinations Local Zero-Auth MCP (Video/Image/Audio Free)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y @pollinations/model-context-protocol", "auth_type": "none", "oauth_url": "", "pricing_tier": "daily_free", "category": "video"},
-    {"id": "remotion_mcp", "name": "Remotion React Motion Video MCP (Zero-Auth Free)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y remotion-mcp", "auth_type": "none", "oauth_url": ""},
+    {"id": "remotion_mcp", "name": "Remotion React & @remotion/three 3D Motion Video MCP (Zero-Auth Free)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "npx -y remotion-mcp", "auth_type": "none", "oauth_url": ""},
     {"id": "video_gen_mcp", "name": "AI Video Gen MCP (Free CogVideoX / Wan / Kling / Hailuo)", "tools_count": 10, "builtin": False, "enabled": True, "transport": "stdio", "command_or_url": "uvx --from git+https://github.com/kevinten-ai/mcp-video-gen.git mcp-video-gen", "auth_type": "oauth_or_token", "oauth_url": ""},
     {"id": "supabase", "name": "Supabase Postgres & Edge MCP (OAuth)", "tools_count": 20, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.supabase.com/mcp", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.supabase.com/mcp"},
     {"id": "stripe", "name": "Stripe Payments & Invoices MCP (OAuth)", "tools_count": 16, "builtin": False, "enabled": True, "transport": "http", "command_or_url": "https://mcp.stripe.com/", "auth_type": "mcp_oauth", "oauth_url": "https://mcp.stripe.com/"},
@@ -825,7 +825,8 @@ _CAPABILITY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "monetag": ("monetag", "ad", "ads", "monetization", "banner", "vignette", "push", "sdk"),
     "openmontage": ("openmontage", "montage", "reel", "reels", "shorts", "video", "edit"),
     "ffmpeg": ("ffmpeg", "xfade", "zoompan", "drawtext", "captions", "loudnorm", "crop", "subtitles", "concat", "probe", "reel", "kajisho5", "n0an", "bryanwhl", "pillow", "edge_tts"),
-    "remotion": ("remotion", "motion", "animation", "video", "render", "haidrrrry", "arisynn", "gpu"),
+    "remotion": ("remotion", "remotion_three", "@remotion/three", "threecanvas", "motion", "animation", "video", "render", "haidrrrry", "arisynn", "gpu"),
+    "threejs": ("threejs", "three", "three.js", "threejs_3d", "threejs_hybrid", "3d_hybrid", "webgl", "3d", "zach-3d-films", "zach-d-films", "low-poly", "breakdown", "map-route", "ps2", "sims", "roblox", "minecraft", "kurzgesagt", "stick-figure", "artemnovitckii"),
     "video": ("video", "videos", "reel", "reels", "shorts"),
     "heygen": ("heygen", "avatar", "talking", "lipsync", "dub"),
     "invideo": ("invideo", "seedance"),
@@ -897,6 +898,8 @@ def auto_match_skills_plugins(user_text: str, limit: int = 3) -> list[dict[str, 
         "awesome-openclaw-skills", "kajisho5/ffmpeg-skill", "n0an/ffmpeg-skill",
         "bryanwhl/ffmpeg-video-editor", "haidrrrry/claude-remotion-skill",
         "arisynn/remotion-gpu-bridge", "jarvis-os/native-video", "remotion-dev/skills",
+        "artemnovitckii/claude-animation-skills", "cloudai-x/threejs-skills",
+        "mintdotgg/mint-threejs-skills",
     }
 
     scored: list[tuple[int, dict[str, Any]]] = []

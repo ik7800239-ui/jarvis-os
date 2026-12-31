@@ -315,7 +315,10 @@ public class JarvisSocialEngine {
             db.setSetting("tts_provider", "auto_neural");
         }
 
-        if (ve.contains("html")) {
+        if (ve.contains("remotion_three") || ve.contains("remotion-three") || ve.contains("@remotion/three")
+                || ve.contains("three") || ve.contains("zach") || ve.contains("low-poly")) {
+            db.setSetting("video_provider", "threejs_3d");
+        } else if (ve.contains("html")) {
             db.setSetting("video_provider", "html_motion");
         } else if (ve.contains("shotcraft") || ve.contains("auto2d") || ve.contains("auto3d")) {
             db.setSetting("video_provider", "auto2d_pro");
@@ -412,6 +415,7 @@ public class JarvisSocialEngine {
                 .put("video_uri", contentVideoUri.toString())
                 .put("thumb_path", rr.thumbFile.getAbsolutePath())
                 .put("thumb_uri", contentThumbUri.toString())
+                .put("three_html_path", rr.threeHtmlFile != null ? rr.threeHtmlFile.getAbsolutePath() : "")
                 .put("gallery_uri", rr.mediaStoreUri != null ? rr.mediaStoreUri.toString() : "");
         if (saveToStudio && db != null) {
             JSONObject stPost = db.upsertSingleVideoToStudio(res);

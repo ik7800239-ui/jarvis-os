@@ -3727,6 +3727,8 @@ function openDetail(id, title) {
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
         ${[
           ["auto_cascade", "Auto Cascade (AI Video -> Motion + Docu)"],
+          ["threejs_3d", "Three.js 3D Hybrid + Remotion-Three"],
+          ["remotion_three", "Remotion-Three (@remotion/three JSX)"],
           ["html_motion", "HTML5 + WAAPI Motion Studio"],
           ["wireflow_video", "Wireflow.ai Motion Workflow"],
           ["kie_video", "Kie.ai Video (Veo 3.1 / Kling)"],
@@ -5578,6 +5580,8 @@ window.onBrowserUrlChange = function(u) { if (u && !u.startsWith("data:")) docum
 
 const FEATURED_SKILL_REPOS_FALLBACK = [
   {id:"OpenMontage", name:"OpenMontage (91k⭐ Agentic Video Studio)", url:"https://github.com/OpenMontageInc/OpenMontage", stars:"91.1k", count_label:"141 Skills + 12 Video Pipelines", hint:"Agentic video editor: explainers, reels, documentaries, Remotion & FFmpeg."},
+  {id:"claude-animation-skills", name:"ArtemNovitckii Claude Animation Skills (16 Three.js & GSAP 9:16 Reels)", url:"https://github.com/artemnovitckii/claude-animation-skills", stars:"Three.js + GSAP", count_label:"16 Styles • zach-3d-films • ps2 • sims • roblox • vox • low-poly", hint:"Code-driven 1080x1920 3D Three.js, GSAP & HyperFrames reels with voiceover & captions."},
+  {id:"threejs-skills-pack", name:"CloudAI-X/threejs-skills + @remotion/three 3D Hybrid Engine", url:"https://github.com/CloudAI-X/threejs-skills", stars:"WebGL + ThreeCanvas", count_label:"Three.js Shaders • Procedural 3D • @remotion/three", hint:"Dedicated Three.js 3D Hybrid video renderer + @remotion/three <ThreeCanvas> workflow."},
   {id:"monetag-tg-sdk", name:"Monetag Official SDK + MCP & Publisher API", url:"https://github.com/propellerads/monetag-tg-sdk", stars:"Official", count_label:"SDK + MCP (mcp.monetag.com) + API v5", hint:"Monetag Rewarded Interstitial/Popup/In-App SDK + MCP zones & stats."},
   {id:"awesome-openclaw-skills", name:"VoltAgent Awesome OpenClaw Skills (54k⭐)", url:"https://github.com/VoltAgent/awesome-openclaw-skills", stars:"54.5k", count_label:"5,089+ Categorized Skills", hint:"Massive OpenClaw/ClawHub skills collection across 30 categories."},
   {id:"claude-plugins-official", name:"Anthropic Claude Plugins Official (50k⭐)", url:"https://github.com/anthropics/claude-plugins-official", stars:"50.6k", count_label:"57 Plugins + 62 Skills + 48 Agents", hint:"Official Anthropic plugins: LSP, GitHub, Playwright, Firebase, Figma."},
@@ -5733,11 +5737,11 @@ function useCatalogItemInChat(itemId, name, kind) {
 }
 
 function activateTopSkillsPackUi() {
-  const topIds = ["OpenMontage", "monetag-sdk-mcp", "superpowers-plan-verify", "openmontage-video-director", "ai-video-gen", "frontend-design", "mcp-builder", "skill-creator", "systematic-debugging"];
+  const topIds = ["OpenMontage", "zach-3d-films", "remotion-three-hybrid", "monetag-sdk-mcp", "superpowers-plan-verify", "openmontage-video-director", "ai-video-gen", "frontend-design", "mcp-builder", "skill-creator", "systematic-debugging"];
   topIds.forEach(id => { try { callBridge("activateCatalogSkill", id, ""); } catch(e) {} });
   boot();
   openDetail("skills_plugins", "Skills & Plugins");
-  showToast("Activated OpenMontage, Monetag & Top Pro Skills Pack!");
+  showToast("Activated OpenMontage, 3D Animation, Monetag & Top Pro Skills Pack!");
 }
 
 function attachFeaturedPackIdx(idx) {

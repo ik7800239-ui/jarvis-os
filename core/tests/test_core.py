@@ -3307,6 +3307,95 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
             cr = bc.action("colab_run", text="print('ok')")
             self.assertIsInstance(cr, dict)
 
+    def test_v850_threejs_3d_hybrid_remotion_three_and_animation_skills(self) -> None:
+        import gzip
+        import json
+        from unittest.mock import patch
+        from pathlib import Path
+        from jarvis_os_core.config import auto_match_skills_plugins
+        from jarvis_os_core.db import JarvisDatabase
+        from jarvis_os_core.vault import SecretVault
+        from jarvis_os_core.tools import ToolExecutor, CORE_TOOL_SCHEMAS
+        from jarvis_os_core.video_engine import build_threejs_hybrid_html, scaffold_remotion_three_project, ffmpeg_video_tool
+
+        repo = Path(__file__).resolve().parents[2]
+        with gzip.open(repo / "core" / "jarvis_os_core" / "skills_plugins_catalog.json.gz", "rt", encoding="utf-8") as gz:
+            cat = json.load(gz)
+        self.assertGreaterEqual(len(cat["items"]), 14020)
+        repo_urls = {str(r.get("url") or "") for r in cat["repos"]}
+        self.assertIn("https://github.com/artemnovitckii/claude-animation-skills", repo_urls)
+        self.assertIn("https://github.com/CloudAI-X/threejs-skills", repo_urls)
+        anim_names = {it.get("n") for it in cat["items"] if it.get("s") == "artemnovitckii/claude-animation-skills"}
+        for expected in ("zach-3d-films", "zach-d-films", "low-poly", "ps2", "sims", "roblox", "minecraft", "breakdown", "map-route", "stick-figure", "vox", "kurzgesagt", "anthropic", "graph"):
+            self.assertIn(expected, anim_names)
+
+        matched_3d = auto_match_skills_plugins("make a threejs zach-3d-films 3d reel", limit=5)
+        self.assertTrue(any("three" in str(m.get("n") or "").lower() or "zach" in str(m.get("n") or "").lower() for m in matched_3d))
+
+        html_3d = build_threejs_hybrid_html(
+            "Jarvis 3D Core",
+            [{"badge": "3D", "title": "Three.js Hybrid", "text": "WebGL + 3D Projection", "three_recipe": "three_orb_reactor", "start": 0.0, "dur": 4.0}],
+            [{"word": "Jarvis", "start": 0.0, "end": 1.0}],
+        )
+        self.assertIn("window.__seekTo", html_3d)
+        self.assertIn("JARVIS_THREE_COMPAT", html_3d)
+        self.assertIn("drawSoftware3D", html_3d)
+        self.assertIn("renderWebGlCore", html_3d)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            proj = scaffold_remotion_three_project("Jarvis 3D Remotion Test", tp, aspect=0, dur=10)
+            self.assertTrue(proj["ok"])
+            pd = Path(proj["project_dir"])
+            tsx = (pd / "src" / "JarvisThreeScene.tsx").read_text(encoding="utf-8")
+            self.assertIn("@remotion/three", tsx)
+            self.assertIn("<ThreeCanvas", tsx)
+            self.assertIn("useCurrentFrame()", tsx)
+            self.assertNotIn("useFrame(", tsx)
+            self.assertIn('<Sequence layout="none">', tsx)
+            pkg = json.loads((pd / "package.json").read_text(encoding="utf-8"))
+            self.assertIn("@remotion/three", pkg["dependencies"])
+            self.assertIn("three", pkg["dependencies"])
+
+            ff_init = ffmpeg_video_tool("remotion_three_init", {"prompt": "3D Orbit"}, out_dir=tp)
+            self.assertTrue(ff_init["ok"])
+            self.assertTrue(Path(ff_init["entry_file"]).is_file())
+
+            db = JarvisDatabase(tp / "t3d.db")
+            v = SecretVault(tp / "v3d.json")
+            te = ToolExecutor(db, v)
+            picked: list[str] = []
+
+            def _fake_render_3d(**kwargs):
+                picked.append(str(db.get_setting("video_provider", "")))
+                p_out = tp / "3d_out.mp4"
+                p_out.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+                h_out = tp / "3d_out.3d.html"
+                h_out.write_text(html_3d, encoding="utf-8")
+                return {"ok": True, "video_path": str(p_out), "three_html_path": str(h_out)}
+
+            with patch("jarvis_os_core.video_engine.render_studio_video", side_effect=_fake_render_3d):
+                r1 = te.execute("create_video", {"prompt": "Make a Three.js 3D breakdown explainer video", "research_first": False}, "t31", "m", [])
+                r2 = te.execute("create_video", {"prompt": "Build @remotion/three 3D scene reel", "research_first": False}, "t32", "m", [])
+            self.assertEqual(picked, ["threejs_3d", "remotion_three"])
+            self.assertTrue(r1["ok"])
+            self.assertTrue(str(r1.get("three_html_path") or "").endswith(".3d.html"))
+            self.assertTrue(r2["ok"])
+
+        ff_schema = next(s for s in CORE_TOOL_SCHEMAS if s.get("name") == "ffmpeg_video")
+        self.assertIn("remotion_three_init", ff_schema["description"])
+
+        hm_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "HtmlMotionRenderer.java").read_text(encoding="utf-8")
+        vp_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "VideoProviderEngine.java").read_text(encoding="utf-8")
+        vr_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "media" / "VideoRenderer2D.java").read_text(encoding="utf-8")
+        ui_src = (repo / "android-app" / "assets" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("buildThreeJsHybridHtml", hm_src)
+        self.assertIn("THREE_3D_RECIPES", hm_src)
+        self.assertIn("hasExplicitThreeJsKeyword", vp_src)
+        self.assertIn('"threejs_3d"', vr_src)
+        self.assertIn("artemnovitckii/claude-animation-skills", ui_src)
+        self.assertIn('["remotion_three"', ui_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -849,7 +849,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "create_video",
-        "description": "Create crisp motion-graphics (default html_motion) or B-roll HD MP4 videos in chat, or batch-schedule 1..100 videos daily. Pass varied `scenes` ({badge, narration, subtitle, recipe, duration_weight}) or `custom_html` so every video looks fresh! Recipes: phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group. Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.",
+        "description": "Create crisp Three.js 3D hybrid (`threejs_3d`), @remotion/three (`remotion_three`), 2D motion-graphics (`html_motion`, default), or B-roll HD MP4 videos in chat, or batch-schedule 1..100 videos daily. Pass varied `scenes` ({badge, narration, subtitle, recipe, duration_weight}) or `custom_html` so every video looks fresh! Motion recipes: phone_hud_orb, dot_matrix_100, progress_ring, node_network, growth_bar_chart, social_follow_cta, warning_hazard, terminal_code, bento_stagger, metric_counter, hero_spotlight, finale_group; 3D recipes: three_orb_reactor, three_holo_city, three_poly_prism, three_breakdown_layers, three_voxel_stack, three_data_pillars, three_orbital_rings, three_map_flyover. Voice personas: viraj, bunty, laksh, sherpa_piper_rohan, sherpa_piper_priyamvada, sherpa_kokoro_omega, sherpa_kokoro_alpha, edge_neural.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -872,11 +872,11 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "ffmpeg_video",
-        "description": "Local zero-API FFmpeg + Pillow + edge-tts video & reel toolkit (kajisho5/n0an/bryanwhl skills): probe, crop_vertical (9:16), trim, concat, xfade_merge (40+ transitions + Ken Burns), reel_from_slides (1080x1920 30fps + ASS karaoke), burn_captions, normalize_audio (loudnorm), extract_frames.",
+        "description": "Local zero-API FFmpeg + Pillow + edge-tts + @remotion/three video & reel toolkit (kajisho5/n0an/bryanwhl + artemnovitckii/claude-animation-skills + remotion-dev/skills): probe, crop_vertical (9:16), trim, concat, xfade_merge (40+ transitions + Ken Burns), reel_from_slides (1080x1920 30fps + ASS karaoke), burn_captions, normalize_audio (loudnorm), extract_frames, remotion_three_init, remotion_three_render.",
         "parameters": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "description": "probe | crop_vertical | trim | concat | xfade_merge | reel_from_slides | burn_captions | normalize_audio | extract_frames"},
+                "op": {"type": "string", "description": "probe | crop_vertical | trim | concat | xfade_merge | reel_from_slides | burn_captions | normalize_audio | extract_frames | remotion_three_init | remotion_three_render"},
                 "input_path": {"type": "string"},
                 "inputs": {"type": "array", "items": {"type": "string"}},
                 "output_path": {"type": "string"},
@@ -1712,6 +1712,8 @@ class ToolExecutor:
                 if not ve:
                     pl = prompt.lower()
                     wants_motion = bool(custom_html.strip()) or any(k in pl for k in ("motion graphic", "infographic", "chart", "hud", "explainer", "html_motion", "dashboard"))
+                    wants_remotion_three = any(k in pl for k in ("@remotion/three", "remotion_three", "remotion-three", "remotion three", "threecanvas"))
+                    wants_three_3d = any(k in pl for k in ("three.js", "threejs", "threejs_3d", "threejs_hybrid", "3d hybrid", "webgl 3d", "zach-3d", "zach-d-films", "low-poly", "3d breakdown", "3d explainer", "3d animation", "claude-animation-skills"))
                     is_ai_vid = bool(re.search(
                         r"\b(ai\s+video|real\s+video|realistic|photoreal(?:istic)?|cinematic\s+video|anime|cartoon|"
                         r"fight|battle|goku|gojo|superhero|stock\s+video|footage|b-roll|wireflow|google[\s_-]?flow|"
@@ -1719,7 +1721,11 @@ class ToolExecutor:
                         r"replicate|veo|runway|higgsfield|kling|wan\s?2?(?:\.\d)?|heygen|sora|pexels|pixabay)\b",
                         pl,
                     ))
-                    if any(k in pl for k in ("documentary", "history of", "nasa documentary", "wildlife", "biography")):
+                    if wants_remotion_three:
+                        ve = "remotion_three"
+                    elif wants_three_3d:
+                        ve = "threejs_3d"
+                    elif any(k in pl for k in ("documentary", "history of", "nasa documentary", "wildlife", "biography")):
                         ve = "documentary_free"
                     elif wants_motion:
                         ve = "html_motion"
@@ -1768,10 +1774,14 @@ class ToolExecutor:
                     self.db.set_setting("video_provider", prev_vp)
                 rendered_path = str(vres.get("video_path") or "")
                 motion_html_path = str(vres.get("motion_html_path") or "")
+                three_html_path = str(vres.get("three_html_path") or "")
+                rem_proj_dir = str(vres.get("remotion_project_dir") or "")
                 if rendered_path:
                     edited_files.append(rendered_path)
                 if motion_html_path and Path(motion_html_path).is_file():
                     edited_files.append(motion_html_path)
+                if three_html_path and Path(three_html_path).is_file():
+                    edited_files.append(three_html_path)
                 if sched:
                     items = build_batch_schedule_items(prompt, ref_url, count, dtime, plats, aspect, dur)
                     if rendered_path and items:
@@ -1790,6 +1800,8 @@ class ToolExecutor:
                         "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
                         "motion_html_path": motion_html_path,
                         "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
+                        "three_html_path": three_html_path,
+                        "remotion_project_dir": rem_proj_dir,
                         "stats": self.db.get_social_stats(),
                     }
                 res_obj = {
@@ -1806,6 +1818,8 @@ class ToolExecutor:
                     "video_uri": f"/api/media/vault/{Path(rendered_path).name}" if rendered_path else "",
                     "motion_html_path": motion_html_path,
                     "motion_html_uri": f"/api/media/vault/{Path(motion_html_path).name}" if motion_html_path else "",
+                    "three_html_path": three_html_path,
+                    "remotion_project_dir": rem_proj_dir,
                 }
                 st_post = self.db.upsert_single_video_to_studio(res_obj)
                 if st_post:

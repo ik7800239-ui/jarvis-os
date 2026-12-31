@@ -51,6 +51,11 @@ public final class HtmlMotionRenderer {
             "documentary_cut", "hero_spotlight", "finale_group"
     };
 
+    private static final String[] THREE_3D_RECIPES = {
+            "three_orb_reactor", "three_holo_city", "three_poly_prism", "three_breakdown_layers",
+            "three_voxel_stack", "three_data_pillars", "three_orbital_rings", "three_map_flyover"
+    };
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView webView;
     private int width;
@@ -63,10 +68,14 @@ public final class HtmlMotionRenderer {
     private long frameSeq = 1L;
 
     public boolean prepare(Context ctx, int w, int h, String htmlContent) {
-        return prepare(ctx, w, h, htmlContent, false);
+        return prepare(ctx, w, h, htmlContent, false, false);
     }
 
     public boolean prepare(Context ctx, int w, int h, String htmlContent, boolean transparentBg) {
+        return prepare(ctx, w, h, htmlContent, transparentBg, false);
+    }
+
+    public boolean prepare(Context ctx, int w, int h, String htmlContent, boolean transparentBg, boolean threeJsMode) {
         if (ctx == null || htmlContent == null || htmlContent.isEmpty()) return false;
         this.width = Math.max(320, w);
         this.height = Math.max(320, h);
@@ -83,7 +92,7 @@ public final class HtmlMotionRenderer {
                 } catch (Throwable ignored) {}
                 WebView wv = new WebView(ctx.getApplicationContext());
                 wv.setWillNotDraw(false);
-                wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+                wv.setLayerType(threeJsMode ? View.LAYER_TYPE_NONE : View.LAYER_TYPE_SOFTWARE, null);
                 wv.setBackgroundColor(transparentBg ? Color.TRANSPARENT : Color.parseColor("#070B14"));
                 WebSettings ws = wv.getSettings();
                 ws.setJavaScriptEnabled(true);
@@ -596,6 +605,247 @@ public final class HtmlMotionRenderer {
                     + "};"
                     + "let _t0=performance.now();window.__seekTo(0,0.2,-1);"
                     + "function _tick(now){if(window.__manualSeek)return;const t=((now-_t0)/1000)%DATA.total;window.__seekTo(t,0.35,-1);requestAnimationFrame(_tick);}"
+                    + "setTimeout(()=>{if(!window.__manualSeek)requestAnimationFrame(_tick);},180);"
+                    + "</script></body></html>";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String resolveThreeRecipe(StoryScript script, StoryScript.Scene sc, int idx, int seed, String prevRecipe) {
+        String txt = ((sc != null && sc.subtitle != null ? sc.subtitle : "") + " " + (sc != null && sc.narration != null ? sc.narration : "")).toLowerCase(Locale.US);
+        String cand = "";
+        if (idx == 0) cand = "three_orb_reactor";
+        else if (txt.contains("breakdown") || txt.contains("explode") || txt.contains("phone") || txt.contains("layer")) cand = "three_breakdown_layers";
+        else if (txt.contains("map") || txt.contains("route") || txt.contains("gps") || txt.contains("km") || txt.contains("vox")) cand = "three_map_flyover";
+        else if (txt.contains("city") || txt.contains("skyline") || txt.contains("ps2") || txt.contains("sims") || txt.contains("building")) cand = "three_holo_city";
+        else if (txt.contains("minecraft") || txt.contains("voxel") || txt.contains("roblox") || txt.contains("block") || txt.contains("cube")) cand = "three_voxel_stack";
+        else if (txt.contains("space") || txt.contains("planet") || txt.contains("earth") || txt.contains("orbit") || txt.contains("kurzgesagt")) cand = "three_orbital_rings";
+        else if (txt.contains("chart") || txt.contains("graph") || txt.contains("grow") || txt.contains("100") || txt.contains("%")) cand = "three_data_pillars";
+        else if (txt.contains("zach") || txt.contains("low-poly") || txt.contains("prism") || txt.contains("3d")) cand = "three_poly_prism";
+        if (cand.isEmpty() || cand.equals(prevRecipe)) {
+            for (int off = 0; off < THREE_3D_RECIPES.length; off++) {
+                String pick = THREE_3D_RECIPES[Math.abs(idx + seed + off) % THREE_3D_RECIPES.length];
+                if (!pick.equals(prevRecipe)) return pick;
+            }
+        }
+        return cand.isEmpty() ? THREE_3D_RECIPES[idx % THREE_3D_RECIPES.length] : cand;
+    }
+
+    public static String buildThreeJsHybridHtml(
+            StoryScript script, int w, int h, float totalDurSec,
+            float[] sceneStarts, float[] sceneDurs, List<EdgeTtsV2.WordTiming> words,
+            boolean hudMode, String[] sceneStickers) {
+        try {
+            if (script.customHtml != null && script.customHtml.trim().length() > 160
+                    && script.customHtml.contains("__seekTo")) {
+                return script.customHtml;
+            }
+            VideoStyleCloner.StyleBlueprint bp = script.blueprint;
+            int seed = Math.abs((script.title == null ? "jarvis" : script.title).hashCode()
+                    + (int) (System.currentTimeMillis() / 3000L));
+            String[] pal = PALETTES[seed % PALETTES.length];
+            String cTop = (bp != null && bp.colorBgTop != 0) ? toHex(bp.colorBgTop) : pal[0];
+            String cBot = (bp != null && bp.colorBgBottom != 0) ? toHex(bp.colorBgBottom) : pal[1];
+            String cAcc = (bp != null && bp.colorAccent != 0) ? toHex(bp.colorAccent) : pal[2];
+            String cSec = pal[3];
+
+            JSONArray scenesJson = new JSONArray();
+            int n = script.scenes.size();
+            String prev3 = "";
+            for (int i = 0; i < n; i++) {
+                StoryScript.Scene sc = script.scenes.get(i);
+                float st = (sceneStarts != null && i < sceneStarts.length) ? sceneStarts[i] : (i * (totalDurSec / Math.max(1, n)));
+                float dur = (sceneDurs != null && i < sceneDurs.length) ? sceneDurs[i] : (totalDurSec / Math.max(1, n));
+                String rec3 = resolveThreeRecipe(script, sc, i, seed, prev3);
+                prev3 = rec3;
+                scenesJson.put(new JSONObject()
+                        .put("idx", i)
+                        .put("badge", sc.badge == null || sc.badge.trim().isEmpty() ? ("3D BEAT " + (i + 1)) : sc.badge.trim())
+                        .put("title", sc.subtitle == null ? "" : sc.subtitle.trim())
+                        .put("text", sc.narration == null ? "" : sc.narration.trim())
+                        .put("three_recipe", rec3)
+                        .put("stat", extractNumericStat(sc.subtitle + " " + sc.narration))
+                        .put("start", st)
+                        .put("dur", Math.max(0.6f, dur)));
+            }
+            JSONArray wordsJson = new JSONArray();
+            if (words != null) {
+                for (EdgeTtsV2.WordTiming wt : words) {
+                    wordsJson.put(new JSONObject()
+                            .put("w", wt.word)
+                            .put("s", wt.startSec)
+                            .put("e", wt.endSec));
+                }
+            }
+            boolean portrait = h > w;
+            String dataJson = new JSONObject()
+                    .put("title", script.title == null ? "JarvisOS 3D Studio" : script.title)
+                    .put("total", Math.max(1.0f, totalDurSec))
+                    .put("w", w)
+                    .put("h", h)
+                    .put("portrait", portrait)
+                    .put("hudMode", hudMode)
+                    .put("cTop", cTop)
+                    .put("cBot", cBot)
+                    .put("cAcc", cAcc)
+                    .put("cSec", cSec)
+                    .put("scenes", scenesJson)
+                    .put("words", wordsJson)
+                    .toString();
+
+            return "<!doctype html><html><head><meta charset='utf-8'>"
+                    + "<meta name='viewport' content='width=" + w + ",initial-scale=1,maximum-scale=1,user-scalable=no'>"
+                    + "<style>*{box-sizing:border-box;margin:0;padding:0}"
+                    + "html,body{width:" + w + "px;height:" + h + "px;overflow:hidden;background:" + (hudMode ? "transparent" : cTop) + ";font-family:system-ui,-apple-system,sans-serif}"
+                    + "canvas{display:block;width:100%;height:100%}</style></head><body>"
+                    + "<canvas id='stage2d' width='" + w + "' height='" + h + "'></canvas>"
+                    + "<canvas id='gl3d' width='" + w + "' height='" + h + "' style='display:none'></canvas>"
+                    + "<script>"
+                    + "window.JARVIS_THREE_COMPAT=window.THREE||{"
+                    + "Color:function(c){this.v=c;},Vector3:function(x,y,z){this.x=x||0;this.y=y||0;this.z=z||0;},"
+                    + "Scene:function(){this.children=[];this.add=function(o){this.children.push(o);};},"
+                    + "PerspectiveCamera:function(fov,asp){this.fov=fov;this.aspect=asp;this.position={x:0,y:0,z:5,set:function(x,y,z){this.x=x;this.y=y;this.z=z;}};},"
+                    + "Group:function(){this.children=[];this.rotation={x:0,y:0,z:0};this.add=function(o){this.children.push(o);};},"
+                    + "WebGLRenderer:function(){this.setSize=function(){};this.render=function(){};}"
+                    + "};if(!window.THREE)window.THREE=window.JARVIS_THREE_COMPAT;"
+                    + "const DATA=" + dataJson + ";"
+                    + "const cv=document.getElementById('stage2d'),ctx=cv.getContext('2d'),glCv=document.getElementById('gl3d');"
+                    + "function hexRgb(hx){const m=String(hx||'#22D3EE').replace('#','');const n=parseInt(m.length===6?m:'22D3EE',16);return [(n>>16)&255,(n>>8)&255,n&255];}"
+                    + "const ACC=hexRgb(DATA.cAcc),SEC=hexRgb(DATA.cSec);"
+                    + "let glState=null;"
+                    + "function initGl(){"
+                    + "  if(glState!==null)return glState;"
+                    + "  try{"
+                    + "    const gl=glCv.getContext('webgl',{preserveDrawingBuffer:true,alpha:true,antialias:true});"
+                    + "    if(!gl){glState=false;return false;}"
+                    + "    const vs='attribute vec3 p;attribute vec3 n;uniform mat4 mvp;varying vec3 vN;void main(){vN=n;gl_Position=mvp*vec4(p,1.0);}';"
+                    + "    const fs='precision mediump float;varying vec3 vN;uniform vec3 uCol;uniform vec3 uSec;void main(){vec3 L=normalize(vec3(0.6,0.8,0.9));float d=max(0.22,abs(dot(normalize(vN),L)));vec3 c=mix(uSec,uCol,d*0.8+0.2);float rim=pow(1.0-abs(normalize(vN).z),2.0);gl_FragColor=vec4(c+vec3(0.22)*rim,0.88);}';"
+                    + "    function sh(tp,src){const s=gl.createShader(tp);gl.shaderSource(s,src);gl.compileShader(s);return s;}"
+                    + "    const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);"
+                    + "    if(!gl.getProgramParameter(pr,gl.LINK_STATUS)){glState=false;return false;}"
+                    + "    const rawV=[[0,1.15,0],[1.05,0,0],[0,0,1.05],[-1.05,0,0],[0,0,-1.05],[0,-1.15,0]];"
+                    + "    const tri=[[0,1,2],[0,2,3],[0,3,4],[0,4,1],[5,2,1],[5,3,2],[5,4,3],[5,1,4]];"
+                    + "    const pos=[],nrm=[];"
+                    + "    tri.forEach(f=>{const a=rawV[f[0]],b=rawV[f[1]],c=rawV[f[2]];"
+                    + "      const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];"
+                    + "      let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const ln=Math.hypot(nx,ny,nz)||1;nx/=ln;ny/=ln;nz/=ln;"
+                    + "      pos.push(...a,...b,...c);nrm.push(nx,ny,nz,nx,ny,nz,nx,ny,nz);});"
+                    + "    const bp=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bp);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pos),gl.STATIC_DRAW);"
+                    + "    const bn=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bn);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(nrm),gl.STATIC_DRAW);"
+                    + "    glState={gl,pr,bp,bn,cnt:tri.length*3,uMvp:gl.getUniformLocation(pr,'mvp'),uCol:gl.getUniformLocation(pr,'uCol'),uSec:gl.getUniformLocation(pr,'uSec')};"
+                    + "    return glState;"
+                    + "  }catch(e){glState=false;return false;}"
+                    + "}"
+                    + "function mat4Mul(a,b){const o=new Float32Array(16);for(let r=0;r<4;r++)for(let c=0;c<4;c++){let s=0;for(let k=0;k<4;k++)s+=a[r+k*4]*b[k+c*4];o[r+c*4]=s;}return o;}"
+                    + "function renderWebGlCore(t,energy){"
+                    + "  const g=initGl();if(!g)return false;"
+                    + "  const gl=g.gl;gl.viewport(0,0,DATA.w,DATA.h);gl.enable(gl.DEPTH_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);"
+                    + "  const asp=DATA.w/DATA.h,f=1/Math.tan(0.45),nf=-1/99;"
+                    + "  const proj=new Float32Array([f/asp,0,0,0,0,f,0,0,0,0,100.1*nf,-1,0,0,0.2*nf,0]);"
+                    + "  const ay=t*1.25,ax=0.45+Math.sin(t*0.8)*0.22,cy=Math.cos(ay),sy=Math.sin(ay),cx=Math.cos(ax),sx=Math.sin(ax),sc=1.0+energy*0.18;"
+                    + "  const rotY=new Float32Array([cy*sc,0,-sy*sc,0,0,sc,0,0,sy*sc,0,cy*sc,0,0,0.18,-4.5,1]);"
+                    + "  const rotX=new Float32Array([1,0,0,0,0,cx,sx,0,0,-sx,cx,0,0,0,0,1]);"
+                    + "  const mvp=mat4Mul(proj,mat4Mul(rotY,rotX));"
+                    + "  gl.useProgram(g.pr);"
+                    + "  const lp=gl.getAttribLocation(g.pr,'p');gl.bindBuffer(gl.ARRAY_BUFFER,g.bp);gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,3,gl.FLOAT,false,0,0);"
+                    + "  const ln=gl.getAttribLocation(g.pr,'n');gl.bindBuffer(gl.ARRAY_BUFFER,g.bn);gl.enableVertexAttribArray(ln);gl.vertexAttribPointer(ln,3,gl.FLOAT,false,0,0);"
+                    + "  gl.uniformMatrix4fv(g.uMvp,false,mvp);gl.uniform3f(g.uCol,ACC[0]/255,ACC[1]/255,ACC[2]/255);gl.uniform3f(g.uSec,SEC[0]/255,SEC[1]/255,SEC[2]/255);"
+                    + "  gl.drawArrays(gl.TRIANGLES,0,g.cnt);gl.finish();"
+                    + "  const px=new Uint8Array(4);gl.readPixels(Math.floor(DATA.w/2),Math.floor(DATA.h/2),1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);"
+                    + "  if(px[3]<5){glState=false;return false;}"
+                    + "  ctx.drawImage(glCv,0,0);return true;"
+                    + "}"
+                    + "function proj3(x,y,z,yaw,pitch,fov,cx,cy,dist){"
+                    + "  const cyy=Math.cos(yaw),syy=Math.sin(yaw),x1=x*cyy-z*syy,z1=x*syy+z*cyy;"
+                    + "  const cpx=Math.cos(pitch),spx=Math.sin(pitch),y2=y*cpx-z1*spx,z2=y*spx+z1*cpx+dist;"
+                    + "  if(z2<=0.2)return null;const k=fov/z2;return {x:cx+x1*k,y:cy-y2*k,z:z2};"
+                    + "}"
+                    + "function drawFloorGrid(t,cx,cy,fov){"
+                    + "  ctx.save();ctx.strokeStyle=`rgba(${ACC[0]},${ACC[1]},${ACC[2]},0.22)`;ctx.lineWidth=1.4;"
+                    + "  const dz=(t*1.6)%1.0,yaw=Math.sin(t*0.35)*0.12;"
+                    + "  for(let z=1;z<=12;z++){const zz=z-dz+1.4;const a=proj3(-5,-1.55,zz,yaw,0.22,fov,cx,cy,3.6),b=proj3(5,-1.55,zz,yaw,0.22,fov,cx,cy,3.6);if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}}"
+                    + "  for(let x=-5;x<=5;x++){const a=proj3(x,-1.55,1.2,yaw,0.22,fov,cx,cy,3.6),b=proj3(x,-1.55,13,yaw,0.22,fov,cx,cy,3.6);if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}}"
+                    + "  ctx.restore();"
+                    + "}"
+                    + "function drawCube3(cx3,cy3,cz3,sx,sy,sz,yaw,pitch,fov,cx,cy,dist,col){"
+                    + "  const hx=sx/2,hy=sy/2,hz=sz/2;"
+                    + "  const pts=[[cx3-hx,cy3-hy,cz3-hz],[cx3+hx,cy3-hy,cz3-hz],[cx3+hx,cy3+hy,cz3-hz],[cx3-hx,cy3+hy,cz3-hz],"
+                    + "    [cx3-hx,cy3-hy,cz3+hz],[cx3+hx,cy3-hy,cz3+hz],[cx3+hx,cy3+hy,cz3+hz],[cx3-hx,cy3+hy,cz3+hz]].map(v=>proj3(v[0],v[1],v[2],yaw,pitch,fov,cx,cy,dist));"
+                    + "  if(pts.some(p=>!p))return;"
+                    + "  const faces=[[0,1,2,3,0.55],[4,5,6,7,0.92],[0,4,7,3,0.72],[1,5,6,2,0.78],[3,2,6,7,1.0]];"
+                    + "  faces.sort((a,b)=>(pts[b[0]].z+pts[b[2]].z)-(pts[a[0]].z+pts[a[2]].z));"
+                    + "  faces.forEach(f=>{ctx.beginPath();ctx.moveTo(pts[f[0]].x,pts[f[0]].y);for(let k=1;k<4;k++)ctx.lineTo(pts[f[k]].x,pts[f[k]].y);ctx.closePath();"
+                    + "    ctx.fillStyle=`rgba(${Math.round(col[0]*f[4])},${Math.round(col[1]*f[4])},${Math.round(col[2]*f[4])},0.78)`;ctx.fill();"
+                    + "    ctx.strokeStyle=`rgba(${ACC[0]},${ACC[1]},${ACC[2]},0.65)`;ctx.lineWidth=1.5;ctx.stroke();});"
+                    + "}"
+                    + "function drawSoftware3D(sc,p,t,energy,glOk){"
+                    + "  const w=DATA.w,h=DATA.h,cx=w*0.5,cy=h*0.42,fov=Math.min(w,h)*0.78;"
+                    + "  drawFloorGrid(t,cx,cy,fov);"
+                    + "  const rec=sc.three_recipe||'three_orb_reactor';"
+                    + "  if(rec==='three_holo_city'){"
+                    + "    const yaw=0.45+t*0.35;for(let ix=-2;ix<=2;ix++)for(let iz=-1;iz<=1;iz++){"
+                    + "      const bh=0.55+((Math.abs(ix*7+iz*13)%5)*0.32)*(0.4+0.6*Math.min(1,p*1.6));"
+                    + "      drawCube3(ix*0.62,-1.1+bh/2,iz*0.62,0.42,bh,0.42,yaw,0.32,fov,cx,cy,4.8,(ix+iz)%2===0?ACC:SEC);}"
+                    + "  }else if(rec==='three_breakdown_layers'){"
+                    + "    const sep=Math.min(1,p*1.6)*0.58,yaw=0.55+Math.sin(t*1.1)*0.45;"
+                    + "    [-1.5,-0.5,0.5,1.5].forEach((lv,k)=>drawCube3(0,lv*sep,0,1.65,0.14,0.95,yaw,0.42,fov,cx,cy,4.6,k%2===0?ACC:SEC));"
+                    + "  }else if(rec==='three_voxel_stack'){"
+                    + "    const lit=Math.max(2,Math.round(12*Math.min(1,p*1.5))),yaw=0.6+t*0.55;"
+                    + "    for(let k=0;k<lit;k++){const bx=(k%3-1)*0.52,by=((Math.floor(k/3)%2)-0.5)*0.52,bz=(Math.floor(k/6)-0.5)*0.52;drawCube3(bx,by,bz,0.44,0.44,0.44,yaw,0.38,fov,cx,cy,4.5,k%2===0?ACC:SEC);}"
+                    + "  }else if(rec==='three_data_pillars'){"
+                    + "    const yaw=0.35+Math.sin(t*0.6)*0.25;"
+                    + "    [0.5,0.85,1.2,1.55,1.95,2.3].forEach((th,k)=>{const ch=th*Math.min(1,Math.max(0.15,p*1.5-k*0.08));drawCube3((k-2.5)*0.48,-1.1+ch/2,0,0.32,ch,0.32,yaw,0.3,fov,cx,cy,4.9,k%2===0?ACC:SEC);});"
+                    + "  }else{"
+                    + "    if(!glOk){"
+                    + "      const yaw=t*1.2,pitch=0.45+Math.sin(t*0.8)*0.22,sc0=1.15+energy*0.18;"
+                    + "      const rawV=[[0,sc0,0],[sc0,0,0],[0,0,sc0],[-sc0,0,0],[0,0,-sc0],[0,-sc0,0]];"
+                    + "      const pts=rawV.map(v=>proj3(v[0],v[1],v[2],yaw,pitch,fov,cx,cy,4.2));"
+                    + "      const tri=[[0,1,2,0.95],[0,2,3,0.75],[0,3,4,0.55],[0,4,1,0.8],[5,2,1,0.7],[5,3,2,0.5],[5,4,3,0.45],[5,1,4,0.65]];"
+                    + "      tri.sort((a,b)=>(pts[b[0]].z+pts[b[1]].z+pts[b[2]].z)-(pts[a[0]].z+pts[a[1]].z+pts[a[2]].z));"
+                    + "      tri.forEach(f=>{const a=pts[f[0]],b=pts[f[1]],c=pts[f[2]];if(!a||!b||!c)return;"
+                    + "        ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.closePath();"
+                    + "        ctx.fillStyle=`rgba(${Math.round(ACC[0]*f[3])},${Math.round(ACC[1]*f[3])},${Math.round(ACC[2]*f[3])},0.82)`;ctx.fill();"
+                    + "        ctx.strokeStyle='#fff';ctx.lineWidth=1.4;ctx.stroke();});"
+                    + "    }"
+                    + "    for(let ring=0;ring<3;ring++){"
+                    + "      ctx.beginPath();const ry=t*(0.9+ring*0.4),rp=ring*0.65+0.3;"
+                    + "      for(let s=0;s<=36;s++){const ang=(s/36)*Math.PI*2,r3=1.55+ring*0.24,q=proj3(Math.cos(ang)*r3,Math.sin(ang)*r3*0.35,Math.sin(ang)*r3*0.92,ry,rp,fov,cx,cy,4.3);if(q){if(s===0)ctx.moveTo(q.x,q.y);else ctx.lineTo(q.x,q.y);}}"
+                    + "      ctx.strokeStyle=`rgba(${(ring%2?SEC:ACC).join(',')},0.72)`;ctx.lineWidth=2.4;ctx.stroke();"
+                    + "    }"
+                    + "  }"
+                    + "}"
+                    + "function drawRounded(x,y,rw,rh,rad,fill,stroke,lw){ctx.beginPath();ctx.roundRect(x,y,rw,rh,rad);if(fill){ctx.fillStyle=fill;ctx.fill();}if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=lw||1.5;ctx.stroke();}}"
+                    + "function wrapCenter(text,cx,y,maxW,lh,col,font,strokeCol){"
+                    + "  ctx.font=font;ctx.textAlign='center';ctx.textBaseline='top';"
+                    + "  const ws=String(text||'').split(/\\s+/).filter(Boolean);let line='',lines=[];"
+                    + "  for(const wd of ws){const test=line?(line+' '+wd):wd;if(ctx.measureText(test).width>maxW&&line){lines.push(line);line=wd;}else line=test;}"
+                    + "  if(line)lines.push(line);lines.slice(0,3).forEach((ln,i)=>{if(strokeCol){ctx.strokeStyle=strokeCol;ctx.lineWidth=5;ctx.strokeText(ln,cx,y+i*lh);}ctx.fillStyle=col;ctx.fillText(ln,cx,y+i*lh);});"
+                    + "}"
+                    + "window.__seekTo=function(t,energy,wordIdx){"
+                    + "  window.__manualSeek=true;t=Math.max(0,t||0);const w=DATA.w,h=DATA.h,e=Math.max(0,Math.min(1,energy||0.3));"
+                    + "  if(DATA.hudMode){ctx.clearRect(0,0,w,h);}else{const grd=ctx.createLinearGradient(0,0,0,h);grd.addColorStop(0,DATA.cTop);grd.addColorStop(1,DATA.cBot);ctx.fillStyle=grd;ctx.fillRect(0,0,w,h);}"
+                    + "  const aura=ctx.createRadialGradient(w*0.5,h*0.42,10,w*0.5,h*0.42,w*0.65);aura.addColorStop(0,`rgba(${ACC[0]},${ACC[1]},${ACC[2]},${0.28+e*0.18})`);aura.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=aura;ctx.fillRect(0,0,w,h);"
+                    + "  let si=0;for(let i=0;i<DATA.scenes.length;i++){if(t>=DATA.scenes[i].start)si=i;}"
+                    + "  const sc=DATA.scenes[si]||DATA.scenes[0],p=Math.max(0,Math.min(1,(t-sc.start)/Math.max(0.4,sc.dur)));"
+                    + "  const glOk=renderWebGlCore(t,e);"
+                    + "  drawSoftware3D(sc,p,t,e,glOk);"
+                    + "  ctx.fillStyle='rgba(255,255,255,0.12)';ctx.fillRect(0,0,w,5);ctx.fillStyle=DATA.cAcc;ctx.fillRect(0,0,w*Math.min(1,t/DATA.total),5);"
+                    + "  drawRounded(24,28,274,38,19,'rgba(8,14,28,0.84)',DATA.cAcc,1.4);"
+                    + "  ctx.font='800 15px system-ui';ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle='#f8fafc';ctx.fillText('◆ JARVIS 3D // THREE.JS',40,47);"
+                    + "  drawRounded(w-150,28,126,38,19,'rgba(15,23,42,0.84)','rgba(148,163,184,0.35)',1.2);"
+                    + "  ctx.textAlign='center';ctx.fillStyle=DATA.cAcc;ctx.fillText(`${si+1}/${DATA.scenes.length} · ${sc.stat||'3D'}`,w-87,47);"
+                    + "  const cardY=h*(DATA.portrait?0.60:0.56);drawRounded(32,cardY,w-64,h*0.18,24,'rgba(8,13,28,0.88)',DATA.cAcc,1.6);"
+                    + "  wrapCenter((sc.badge||'3D SCENE').toUpperCase(),w/2,cardY+16,w-110,24,DATA.cAcc,'900 15px system-ui');"
+                    + "  wrapCenter(sc.title||DATA.title,w/2,cardY+46,w-100,40,'#ffffff','900 32px system-ui','#020617');"
+                    + "  let ws=DATA.words||[];if(!ws.length){const tk=(sc.text||sc.title||'').trim().split(/\\s+/).filter(Boolean),stp=sc.dur/Math.max(1,tk.length);ws=tk.map((wd,k)=>({w:wd,s:sc.start+k*stp,e:sc.start+(k+1)*stp}));}"
+                    + "  let wi=(wordIdx!=null&&wordIdx>=0)?wordIdx:-1;if(wi<0&&ws.length){for(let i=0;i<ws.length;i++){if(t>=ws[i].s-0.04&&t<=ws[i].e+0.08){wi=i;break;}if(ws[i].s<=t)wi=i;}}"
+                    + "  if(ws.length&&wi>=0){const st=Math.floor(wi/3)*3,chunk=ws.slice(st,st+3),cyCap=h-(DATA.portrait?112:64);"
+                    + "    ctx.font=`900 ${DATA.portrait?42:34}px system-ui`;ctx.textBaseline='middle';let tw=0;const widths=chunk.map(o=>ctx.measureText(o.w.toUpperCase()).width+26);widths.forEach(x=>tw+=x);let cxW=(w-tw)/2;"
+                    + "    chunk.forEach((o,k)=>{const on=(st+k)===wi,ww=widths[k];if(on)drawRounded(cxW-4,cyCap-28,ww,56,14,'rgba(6,17,36,0.92)',DATA.cAcc,2.4);"
+                    + "      ctx.textAlign='center';ctx.strokeStyle='#020617';ctx.lineWidth=5;ctx.strokeText(o.w.toUpperCase(),cxW+ww/2-2,cyCap);ctx.fillStyle=on?'#FFFFFF':'#F1F5F9';ctx.fillText(o.w.toUpperCase(),cxW+ww/2-2,cyCap);cxW+=ww;});}"
+                    + "};let _t0=performance.now();window.__seekTo(0,0.3,-1);"
+                    + "function _tick(now){if(window.__manualSeek)return;window.__seekTo(((now-_t0)/1000)%DATA.total,0.35,-1);requestAnimationFrame(_tick);}"
                     + "setTimeout(()=>{if(!window.__manualSeek)requestAnimationFrame(_tick);},180);"
                     + "</script></body></html>";
         } catch (Throwable t) {

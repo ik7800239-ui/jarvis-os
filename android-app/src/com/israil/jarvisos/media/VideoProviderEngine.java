@@ -217,6 +217,10 @@ public class VideoProviderEngine {
         if ("pexels_video".equals(c)) return "pexels_stock";
         if ("pixabay_video".equals(c)) return "pixabay_stock";
         if ("html5_motion".equals(c) || "shotcraft".equals(c)) return "html_motion";
+        if ("three".equals(c) || "threejs".equals(c) || "three_3d".equals(c)
+                || "threejs_3d".equals(c) || "threejs_hybrid".equals(c) || "3d_hybrid".equals(c)
+                || "remotion_three".equals(c) || "remotion-three".equals(c) || "@remotion/three".equals(c)
+                || "zach_3d".equals(c) || "animation_skills".equals(c)) return "threejs_3d";
         if ("google_flow_web".equals(c) || "flow_web".equals(c) || "labs_flow".equals(c)) return "google_flow";
         return c.isEmpty() ? "auto_cascade" : c;
     }
@@ -266,6 +270,14 @@ public class VideoProviderEngine {
             return media;
         }
 
+        if ("threejs_3d".equals(chosen)) {
+            attachSceneStickers(prefs, script, media);
+            media.providerUsed = "threejs_3d";
+            media.providerLabel = labelFor("threejs_3d");
+            if (cb != null) cb.onStage("Preparing Three.js 3D Hybrid + Remotion-Three Studio...");
+            prefs.addLog("Video Engine active: " + media.providerLabel);
+            return media;
+        }
         boolean wantAiVideo = isAiAnimPrompt(script);
         boolean forceHtml = (script != null && script.customHtml != null && !script.customHtml.trim().isEmpty())
                 || "html_motion".equals(chosen)
@@ -454,6 +466,7 @@ public class VideoProviderEngine {
     }
 
     private static String labelFor(String pid) {
+        if ("threejs_3d".equals(pid)) return "Three.js 3D Hybrid + Remotion-Three Studio";
         if ("html_motion".equals(pid)) return "HTML5 + WAAPI Motion Studio";
         if ("wireflow_video".equals(pid)) return "Wireflow.ai Motion Workflow";
         if ("kie_video".equals(pid)) return "Kie.ai AI Video (Veo/Kling)";
@@ -1665,6 +1678,17 @@ public class VideoProviderEngine {
     public static boolean hasExplicitAiVideoKeyword(String rawText) {
         if (rawText == null || rawText.trim().isEmpty()) return false;
         return EXPLICIT_AI_VID_PATTERN.matcher(rawText).find();
+    }
+
+    private static final java.util.regex.Pattern EXPLICIT_THREE_PATTERN = java.util.regex.Pattern.compile(
+            "\\b(threejs|three\\.js|threejs_3d|threejs_hybrid|3d\\s+hybrid|remotion_three|@remotion/three|remotion\\s+three|"
+            + "threecanvas|zach[-_\\s]?3d|zach[-_\\s]?d[-_\\s]?films|claude[-_\\s]?animation[-_\\s]?skills|"
+            + "low[-_\\s]?poly|3d\\s+breakdown|3d\\s+explainer|3d\\s+animation|webgl\\s+3d)\\b",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+    public static boolean hasExplicitThreeJsKeyword(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return false;
+        return EXPLICIT_THREE_PATTERN.matcher(rawText).find();
     }
 
     private static boolean isAiAnimPrompt(StoryScript script) {

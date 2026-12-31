@@ -123,6 +123,561 @@ def _extract_stat(txt: str) -> str:
     return "10x"
 
 
+THREE_3D_RECIPES = (
+    "three_orb_reactor",
+    "three_holo_city",
+    "three_poly_prism",
+    "three_breakdown_layers",
+    "three_voxel_stack",
+    "three_data_pillars",
+    "three_orbital_rings",
+    "three_map_flyover",
+)
+
+
+def _resolve_three_recipe(prompt: str, idx: int, total: int, seed: int = 0, prev_recipe: str = "", explicit: str = "") -> str:
+    ex = str(explicit or "").strip().lower()
+    if ex in THREE_3D_RECIPES:
+        return ex
+    low = str(prompt or "").lower()
+    cand = ""
+    if idx == 0 or any(k in low for k in ("jarvis", "core", "ai", "orb", "reactor")):
+        cand = "three_orb_reactor" if idx == 0 else ""
+    if not cand and any(k in low for k in ("breakdown", "explode", "phone", "layer", "component", "hardware")):
+        cand = "three_breakdown_layers"
+    elif not cand and any(k in low for k in ("map", "route", "gps", "km", "travel", "path", "vox")):
+        cand = "three_map_flyover"
+    elif not cand and any(k in low for k in ("city", "skyline", "gta", "ps2", "sims", "building", "house")):
+        cand = "three_holo_city"
+    elif not cand and any(k in low for k in ("minecraft", "voxel", "roblox", "block", "cube")):
+        cand = "three_voxel_stack"
+    elif not cand and any(k in low for k in ("space", "planet", "earth", "orbit", "kurzgesagt", "solar")):
+        cand = "three_orbital_rings"
+    elif not cand and any(k in low for k in ("chart", "graph", "grow", "100", "metric", "%", "bar")):
+        cand = "three_data_pillars"
+    elif not cand and any(k in low for k in ("zach", "low-poly", "prism", "3d", "crystal")):
+        cand = "three_poly_prism"
+    if not cand or cand == prev_recipe:
+        for off in range(len(THREE_3D_RECIPES)):
+            pick = THREE_3D_RECIPES[(idx + seed + off) % len(THREE_3D_RECIPES)]
+            if pick != prev_recipe:
+                return pick
+    return cand or THREE_3D_RECIPES[idx % len(THREE_3D_RECIPES)]
+
+
+def build_threejs_hybrid_html(
+    prompt: str,
+    scenes: list[dict[str, Any]],
+    words: list[dict[str, Any]],
+    w: int = 720,
+    h: int = 1280,
+    total_dur: float = 16.0,
+    custom_html: str = "",
+) -> str:
+    """Build deterministic Three.js WebGL + 3D Software Projection Hybrid + Remotion-Three style player."""
+    if custom_html and len(custom_html.strip()) > 160 and "__seekTo" in custom_html:
+        return custom_html
+    portrait = h > w
+    seed = abs(sum(ord(c) for c in str(prompt or "jarvis")) + int(time.time() // 3))
+    c_top, c_bot, c_acc, c_sec = _PALETTES[seed % len(_PALETTES)]
+    payload = json.dumps({
+        "title": str(prompt or "JarvisOS 3D Studio")[:72],
+        "total": max(1.0, float(total_dur)),
+        "w": w,
+        "h": h,
+        "portrait": portrait,
+        "cTop": c_top,
+        "cBot": c_bot,
+        "cAcc": c_acc,
+        "cSec": c_sec,
+        "scenes": scenes,
+        "words": words,
+    })
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<meta name='viewport' content='width={w},initial-scale=1,maximum-scale=1,user-scalable=no'>"
+        "<style>*{box-sizing:border-box;margin:0;padding:0}"
+        f"html,body{{width:{w}px;height:{h}px;overflow:hidden;background:{c_top};font-family:system-ui,-apple-system,sans-serif}}"
+        "canvas{display:block;width:100%;height:100%}</style></head><body>"
+        f"<canvas id='stage2d' width='{w}' height='{h}'></canvas>"
+        f"<canvas id='gl3d' width='{w}' height='{h}' style='display:none'></canvas>"
+        "<script>"
+        "window.JARVIS_THREE_COMPAT=window.THREE||{"
+        "Color:function(c){this.v=c;},Vector3:function(x,y,z){this.x=x||0;this.y=y||0;this.z=z||0;},"
+        "Scene:function(){this.children=[];this.add=function(o){this.children.push(o);};},"
+        "PerspectiveCamera:function(fov,asp,n,f){this.fov=fov;this.aspect=asp;this.position={x:0,y:0,z:5,set:function(x,y,z){this.x=x;this.y=y;this.z=z;}};},"
+        "Group:function(){this.children=[];this.rotation={x:0,y:0,z:0};this.add=function(o){this.children.push(o);};},"
+        "WebGLRenderer:function(){this.setSize=function(){};this.render=function(){};}"
+        "};if(!window.THREE)window.THREE=window.JARVIS_THREE_COMPAT;"
+        f"const DATA={payload};"
+        "const cv=document.getElementById('stage2d'),ctx=cv.getContext('2d');"
+        "const glCv=document.getElementById('gl3d');"
+        "function hexRgb(hx){const m=String(hx||'#22D3EE').replace('#','');const n=parseInt(m.length===6?m:'22D3EE',16);return [(n>>16)&255,(n>>8)&255,n&255];}"
+        "const ACC=hexRgb(DATA.cAcc),SEC=hexRgb(DATA.cSec),TOP=hexRgb(DATA.cTop),BOT=hexRgb(DATA.cBot);"
+        "let glState=null;"
+        "function initGl(){"
+        "  if(glState!==null)return glState;"
+        "  try{"
+        "    const gl=glCv.getContext('webgl',{preserveDrawingBuffer:true,alpha:true,antialias:true});"
+        "    if(!gl){glState=false;return false;}"
+        "    const vs='attribute vec3 p;attribute vec3 n;uniform mat4 mvp;varying vec3 vN;varying vec3 vP;void main(){vN=n;vP=p;gl_Position=mvp*vec4(p,1.0);}';"
+        "    const fs='precision mediump float;varying vec3 vN;varying vec3 vP;uniform vec3 uCol;uniform vec3 uSec;void main(){vec3 L=normalize(vec3(0.6,0.8,0.9));float d=max(0.2,abs(dot(normalize(vN),L)));vec3 c=mix(uSec,uCol,d*0.8+0.2);float rim=pow(1.0-abs(normalize(vN).z),2.0);gl_FragColor=vec4(c+vec3(0.22)*rim,0.88);}';"
+        "    function sh(tp,src){const s=gl.createShader(tp);gl.shaderSource(s,src);gl.compileShader(s);return s;}"
+        "    const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);"
+        "    if(!gl.getProgramParameter(pr,gl.LINK_STATUS)){glState=false;return false;}"
+        "    const rawV=[[0,1.15,0],[1.05,0,0],[0,0,1.05],[-1.05,0,0],[0,0,-1.05],[0,-1.15,0]];"
+        "    const tri=[[0,1,2],[0,2,3],[0,3,4],[0,4,1],[5,2,1],[5,3,2],[5,4,3],[5,1,4]];"
+        "    const pos=[],nrm=[];"
+        "    tri.forEach(f=>{const a=rawV[f[0]],b=rawV[f[1]],c=rawV[f[2]];"
+        "      const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];"
+        "      let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const ln=Math.hypot(nx,ny,nz)||1;nx/=ln;ny/=ln;nz/=ln;"
+        "      pos.push(...a,...b,...c);nrm.push(nx,ny,nz,nx,ny,nz,nx,ny,nz);});"
+        "    const bp=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bp);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pos),gl.STATIC_DRAW);"
+        "    const bn=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bn);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(nrm),gl.STATIC_DRAW);"
+        "    glState={gl,pr,bp,bn,cnt:tri.length*3,uMvp:gl.getUniformLocation(pr,'mvp'),uCol:gl.getUniformLocation(pr,'uCol'),uSec:gl.getUniformLocation(pr,'uSec')};"
+        "    return glState;"
+        "  }catch(e){glState=false;return false;}"
+        "}"
+        "function mat4Mul(a,b){const o=new Float32Array(16);for(let r=0;r<4;r++)for(let c=0;c<4;c++){let s=0;for(let k=0;k<4;k++)s+=a[r+k*4]*b[k+c*4];o[r+c*4]=s;}return o;}"
+        "function renderWebGlCore(t,energy){"
+        "  const g=initGl();if(!g)return false;"
+        "  const gl=g.gl;gl.viewport(0,0,DATA.w,DATA.h);gl.enable(gl.DEPTH_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);"
+        "  const asp=DATA.w/DATA.h,f=1/Math.tan(0.45),nf=-1/99;"
+        "  const proj=new Float32Array([f/asp,0,0,0,0,f,0,0,0,0,100.1*nf,-1,0,0,0.2*nf,0]);"
+        "  const ay=t*1.25,ax=0.45+Math.sin(t*0.8)*0.22,cy=Math.cos(ay),sy=Math.sin(ay),cx=Math.cos(ax),sx=Math.sin(ax);"
+        "  const sc=1.0+energy*0.18;"
+        "  const rotY=new Float32Array([cy*sc,0,-sy*sc,0,0,sc,0,0,sy*sc,0,cy*sc,0,0,0.18,-4.5,1]);"
+        "  const rotX=new Float32Array([1,0,0,0,0,cx,sx,0,0,-sx,cx,0,0,0,0,1]);"
+        "  const mvp=mat4Mul(proj,mat4Mul(rotY,rotX));"
+        "  gl.useProgram(g.pr);"
+        "  const lp=gl.getAttribLocation(g.pr,'p');gl.bindBuffer(gl.ARRAY_BUFFER,g.bp);gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,3,gl.FLOAT,false,0,0);"
+        "  const ln=gl.getAttribLocation(g.pr,'n');gl.bindBuffer(gl.ARRAY_BUFFER,g.bn);gl.enableVertexAttribArray(ln);gl.vertexAttribPointer(ln,3,gl.FLOAT,false,0,0);"
+        "  gl.uniformMatrix4fv(g.uMvp,false,mvp);"
+        "  gl.uniform3f(g.uCol,ACC[0]/255,ACC[1]/255,ACC[2]/255);"
+        "  gl.uniform3f(g.uSec,SEC[0]/255,SEC[1]/255,SEC[2]/255);"
+        "  gl.drawArrays(gl.TRIANGLES,0,g.cnt);gl.finish();"
+        "  const px=new Uint8Array(4);gl.readPixels(Math.floor(DATA.w/2),Math.floor(DATA.h/2),1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);"
+        "  if(px[3]<5){glState=false;return false;}"
+        "  ctx.drawImage(glCv,0,0);return true;"
+        "}"
+        "function proj3(x,y,z,yaw,pitch,fov,cx,cy,dist){"
+        "  const cyy=Math.cos(yaw),syy=Math.sin(yaw),x1=x*cyy-z*syy,z1=x*syy+z*cyy;"
+        "  const cpx=Math.cos(pitch),spx=Math.sin(pitch),y2=y*cpx-z1*spx,z2=y*spx+z1*cpx+dist;"
+        "  if(z2<=0.2)return null;const k=fov/z2;return {x:cx+x1*k,y:cy-y2*k,z:z2};"
+        "}"
+        "function drawFloorGrid(t,cx,cy,fov){"
+        "  ctx.save();ctx.strokeStyle=`rgba(${ACC[0]},${ACC[1]},${ACC[2]},0.22)`;ctx.lineWidth=1.4;"
+        "  const dz=(t*1.6)%1.0;const yaw=Math.sin(t*0.35)*0.12;"
+        "  for(let z=1;z<=12;z++){const zz=z-dz+1.4;const a=proj3(-5,-1.55,zz,yaw,0.22,fov,cx,cy,3.6),b=proj3(5,-1.55,zz,yaw,0.22,fov,cx,cy,3.6);"
+        "    if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}}"
+        "  for(let x=-5;x<=5;x++){const a=proj3(x,-1.55,1.2,yaw,0.22,fov,cx,cy,3.6),b=proj3(x,-1.55,13,yaw,0.22,fov,cx,cy,3.6);"
+        "    if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}}"
+        "  ctx.restore();"
+        "}"
+        "function drawCube3(cx3,cy3,cz3,sx,sy,sz,yaw,pitch,fov,cx,cy,dist,col){"
+        "  const hx=sx/2,hy=sy/2,hz=sz/2;"
+        "  const pts=[[cx3-hx,cy3-hy,cz3-hz],[cx3+hx,cy3-hy,cz3-hz],[cx3+hx,cy3+hy,cz3-hz],[cx3-hx,cy3+hy,cz3-hz],"
+        "    [cx3-hx,cy3-hy,cz3+hz],[cx3+hx,cy3-hy,cz3+hz],[cx3+hx,cy3+hy,cz3+hz],[cx3-hx,cy3+hy,cz3+hz]].map(v=>proj3(v[0],v[1],v[2],yaw,pitch,fov,cx,cy,dist));"
+        "  if(pts.some(p=>!p))return;"
+        "  const faces=[[0,1,2,3,0.55],[4,5,6,7,0.92],[0,4,7,3,0.72],[1,5,6,2,0.78],[3,2,6,7,1.0]];"
+        "  faces.sort((a,b)=>(pts[b[0]].z+pts[b[2]].z)-(pts[a[0]].z+pts[a[2]].z));"
+        "  faces.forEach(f=>{ctx.beginPath();ctx.moveTo(pts[f[0]].x,pts[f[0]].y);for(let k=1;k<4;k++)ctx.lineTo(pts[f[k]].x,pts[f[k]].y);ctx.closePath();"
+        "    ctx.fillStyle=`rgba(${Math.round(col[0]*f[4])},${Math.round(col[1]*f[4])},${Math.round(col[2]*f[4])},0.78)`;ctx.fill();"
+        "    ctx.strokeStyle=`rgba(${ACC[0]},${ACC[1]},${ACC[2]},0.65)`;ctx.lineWidth=1.5;ctx.stroke();});"
+        "}"
+        "function drawSoftware3D(sc,p,t,energy,glOk){"
+        "  const w=DATA.w,h=DATA.h,cx=w*0.5,cy=h*0.42,fov=Math.min(w,h)*0.78;"
+        "  drawFloorGrid(t,cx,cy,fov);"
+        "  const rec=sc.three_recipe||'three_orb_reactor';"
+        "  if(rec==='three_holo_city'){"
+        "    const yaw=0.45+t*0.35;for(let ix=-2;ix<=2;ix++)for(let iz=-1;iz<=1;iz++){"
+        "      const bh=0.55+((Math.abs(ix*7+iz*13)%5)*0.32)*(0.4+0.6*Math.min(1,p*1.6));"
+        "      drawCube3(ix*0.62,-1.1+bh/2,iz*0.62,0.42,bh,0.42,yaw,0.32,fov,cx,cy,4.8,(ix+iz)%2===0?ACC:SEC);}"
+        "  }else if(rec==='three_breakdown_layers'){"
+        "    const sep=Math.min(1,p*1.6)*0.58;const yaw=0.55+Math.sin(t*1.1)*0.45;"
+        "    [-1.5,-0.5,0.5,1.5].forEach((lv,k)=>drawCube3(0,lv*sep,0,1.65,0.14,0.95,yaw,0.42,fov,cx,cy,4.6,k%2===0?ACC:SEC));"
+        "  }else if(rec==='three_voxel_stack'){"
+        "    const lit=Math.max(2,Math.round(12*Math.min(1,p*1.5)));const yaw=0.6+t*0.55;"
+        "    for(let k=0;k<lit;k++){const bx=(k%3-1)*0.52,by=((Math.floor(k/3)%2)-0.5)*0.52,bz=(Math.floor(k/6)-0.5)*0.52;"
+        "      drawCube3(bx,by,bz,0.44,0.44,0.44,yaw,0.38,fov,cx,cy,4.5,k%2===0?ACC:SEC);}"
+        "  }else if(rec==='three_data_pillars'){"
+        "    const yaw=0.35+Math.sin(t*0.6)*0.25;"
+        "    [0.5,0.85,1.2,1.55,1.95,2.3].forEach((th,k)=>{const ch=th*Math.min(1,Math.max(0.15,p*1.5-k*0.08));"
+        "      drawCube3((k-2.5)*0.48,-1.1+ch/2,0,0.32,ch,0.32,yaw,0.3,fov,cx,cy,4.9,k%2===0?ACC:SEC);});"
+        "  }else{"
+        "    if(!glOk){"
+        "      const yaw=t*1.2,pitch=0.45+Math.sin(t*0.8)*0.22,sc0=1.15+energy*0.18;"
+        "      const rawV=[[0,sc0,0],[sc0,0,0],[0,0,sc0],[-sc0,0,0],[0,0,-sc0],[0,-sc0,0]];"
+        "      const pts=rawV.map(v=>proj3(v[0],v[1],v[2],yaw,pitch,fov,cx,cy,4.2));"
+        "      const tri=[[0,1,2,0.95],[0,2,3,0.75],[0,3,4,0.55],[0,4,1,0.8],[5,2,1,0.7],[5,3,2,0.5],[5,4,3,0.45],[5,1,4,0.65]];"
+        "      tri.sort((a,b)=>(pts[b[0]].z+pts[b[1]].z+pts[b[2]].z)-(pts[a[0]].z+pts[a[1]].z+pts[a[2]].z));"
+        "      tri.forEach(f=>{const a=pts[f[0]],b=pts[f[1]],c=pts[f[2]];if(!a||!b||!c)return;"
+        "        ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.closePath();"
+        "        ctx.fillStyle=`rgba(${Math.round(ACC[0]*f[3])},${Math.round(ACC[1]*f[3])},${Math.round(ACC[2]*f[3])},0.82)`;ctx.fill();"
+        "        ctx.strokeStyle='#fff';ctx.lineWidth=1.4;ctx.stroke();});"
+        "    }"
+        "    for(let ring=0;ring<3;ring++){"
+        "      ctx.beginPath();const ry=t*(0.9+ring*0.4),rp=ring*0.65+0.3;"
+        "      for(let s=0;s<=36;s++){const ang=(s/36)*Math.PI*2;const r3=1.55+ring*0.24;"
+        "        const q=proj3(Math.cos(ang)*r3,Math.sin(ang)*r3*0.35,Math.sin(ang)*r3*0.92,ry,rp,fov,cx,cy,4.3);"
+        "        if(q){if(s===0)ctx.moveTo(q.x,q.y);else ctx.lineTo(q.x,q.y);}}"
+        "      ctx.strokeStyle=`rgba(${(ring%2?SEC:ACC).join(',')},0.72)`;ctx.lineWidth=2.4;ctx.stroke();"
+        "    }"
+        "  }"
+        "}"
+        "function drawRounded(x,y,rw,rh,rad,fill,stroke,lw){"
+        "  ctx.beginPath();ctx.roundRect(x,y,rw,rh,rad);if(fill){ctx.fillStyle=fill;ctx.fill();}"
+        "  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=lw||1.5;ctx.stroke();}"
+        "}"
+        "function wrapCenter(text,cx,y,maxW,lh,col,font,strokeCol){"
+        "  ctx.font=font;ctx.textAlign='center';ctx.textBaseline='top';"
+        "  const ws=String(text||'').split(/\\s+/).filter(Boolean);let line='',lines=[];"
+        "  for(const wd of ws){const test=line?(line+' '+wd):wd;if(ctx.measureText(test).width>maxW&&line){lines.push(line);line=wd;}else line=test;}"
+        "  if(line)lines.push(line);lines.slice(0,3).forEach((ln,i)=>{if(strokeCol){ctx.strokeStyle=strokeCol;ctx.lineWidth=5;ctx.strokeText(ln,cx,y+i*lh);}ctx.fillStyle=col;ctx.fillText(ln,cx,y+i*lh);});"
+        "}"
+        "window.__seekTo=function(t,energy,wordIdx){"
+        "  window.__manual=true;t=Math.max(0,t||0);const w=DATA.w,h=DATA.h,e=Math.max(0,Math.min(1,energy||0.3));"
+        "  const grd=ctx.createLinearGradient(0,0,0,h);grd.addColorStop(0,DATA.cTop);grd.addColorStop(1,DATA.cBot);ctx.fillStyle=grd;ctx.fillRect(0,0,w,h);"
+        "  const aura=ctx.createRadialGradient(w*0.5,h*0.42,10,w*0.5,h*0.42,w*0.65);aura.addColorStop(0,`rgba(${ACC[0]},${ACC[1]},${ACC[2]},${0.28+e*0.18})`);aura.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=aura;ctx.fillRect(0,0,w,h);"
+        "  let si=0;for(let i=0;i<DATA.scenes.length;i++){if(t>=DATA.scenes[i].start)si=i;}"
+        "  const sc=DATA.scenes[si]||DATA.scenes[0];const p=Math.max(0,Math.min(1,(t-sc.start)/Math.max(0.4,sc.dur)));"
+        "  const glOk=renderWebGlCore(t,e);"
+        "  drawSoftware3D(sc,p,t,e,glOk);"
+        "  ctx.fillStyle='rgba(255,255,255,0.12)';ctx.fillRect(0,0,w,5);ctx.fillStyle=DATA.cAcc;ctx.fillRect(0,0,w*Math.min(1,t/DATA.total),5);"
+        "  drawRounded(24,28,260,38,19,'rgba(8,14,28,0.84)',DATA.cAcc,1.4);"
+        "  ctx.font='800 15px system-ui';ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle='#f8fafc';ctx.fillText('◆ JARVIS 3D // THREE.JS',40,47);"
+        "  drawRounded(w-150,28,126,38,19,'rgba(15,23,42,0.84)','rgba(148,163,184,0.35)',1.2);"
+        "  ctx.textAlign='center';ctx.fillStyle=DATA.cAcc;ctx.fillText(`${si+1}/${DATA.scenes.length} · ${sc.stat||'3D'}`,w-87,47);"
+        "  const cardY=h*(DATA.portrait?0.60:0.56);drawRounded(32,cardY,w-64,h*0.18,24,'rgba(8,13,28,0.88)',DATA.cAcc,1.6);"
+        "  wrapCenter((sc.badge||'3D SCENE').toUpperCase(),w/2,cardY+16,w-110,24,DATA.cAcc,'900 15px system-ui');"
+        "  wrapCenter(sc.title||DATA.title,w/2,cardY+46,w-100,40,'#ffffff','900 32px system-ui','#020617');"
+        "  let ws=DATA.words||[];if(!ws.length){const tk=(sc.text||sc.title||'').trim().split(/\\s+/).filter(Boolean);const stp=sc.dur/Math.max(1,tk.length);ws=tk.map((wd,k)=>({w:wd,s:sc.start+k*stp,e:sc.start+(k+1)*stp}));}"
+        "  let wi=(wordIdx!=null&&wordIdx>=0)?wordIdx:-1;if(wi<0&&ws.length){for(let i=0;i<ws.length;i++){if(t>=ws[i].s-0.04&&t<=ws[i].e+0.08){wi=i;break;}if(ws[i].s<=t)wi=i;}}"
+        "  if(ws.length&&wi>=0){const st=Math.floor(wi/3)*3;const chunk=ws.slice(st,st+3);const cyCap=h-(DATA.portrait?112:64);"
+        "    ctx.font=`900 ${DATA.portrait?42:34}px system-ui`;ctx.textBaseline='middle';let tw=0;const widths=chunk.map(o=>ctx.measureText(o.w.toUpperCase()).width+26);widths.forEach(x=>tw+=x);let cxW=(w-tw)/2;"
+        "    chunk.forEach((o,k)=>{const on=(st+k)===wi;const ww=widths[k];if(on)drawRounded(cxW-4,cyCap-28,ww,56,14,'rgba(6,17,36,0.92)',DATA.cAcc,2.4);"
+        "      ctx.textAlign='center';ctx.strokeStyle='#020617';ctx.lineWidth=5;ctx.strokeText(o.w.toUpperCase(),cxW+ww/2-2,cyCap);ctx.fillStyle=on?'#FFFFFF':'#F1F5F9';ctx.fillText(o.w.toUpperCase(),cxW+ww/2-2,cyCap);cxW+=ww;});}"
+        "};let _t0=performance.now();window.__seekTo(0,0.3,-1);"
+        "(function tick(now){if(window.__manual)return;window.__seekTo(((now-_t0)/1000)%DATA.total,0.35,-1);requestAnimationFrame(tick);})(performance.now());"
+        "</script></body></html>"
+    )
+
+
+def _render_threejs_3d_segment(
+    mp4_out: Path, w: int, h: int, seg_dur: float, si: int, three_rec: str, acc_rgb: tuple[int, int, int], sec_rgb: tuple[int, int, int], fps: int = 24
+) -> bool:
+    """Pure-stdlib 3D perspective wireframe+shaded animator piped directly to FFmpeg H.264."""
+    if not shutil.which("ffmpeg"):
+        return False
+    pw = 270 if h > w else 480
+    ph = 480 if h > w else 270
+    render_fps = 10
+    n_frames = max(6, int(math.ceil(seg_dur * render_fps)))
+    ar, ag, ab = acc_rgb
+    sr, sg, sb = sec_rgb
+    fov = min(pw, ph) * 0.85
+    cx, cy = pw // 2, int(ph * 0.42)
+
+    # Prebuild static #040814 cosmic background template for instant per-frame copy
+    bg_template = bytearray(pw * ph * 3)
+    for py in range(ph):
+        ty = py / float(max(1, ph - 1))
+        br, bg_c, bb = int(5 + 7 * ty), int(8 + 9 * ty), int(20 + 18 * ty)
+        row = bytes((br, bg_c, bb)) * pw
+        bg_template[py * pw * 3 : (py + 1) * pw * 3] = row
+
+    def _put(buf: bytearray, x: int, y: int, col: tuple[int, int, int]) -> None:
+        if 0 <= x < pw and 0 <= y < ph:
+            o = (y * pw + x) * 3
+            buf[o], buf[o + 1], buf[o + 2] = col
+
+    def _line(buf: bytearray, x0: int, y0: int, x1: int, y1: int, col: tuple[int, int, int]) -> None:
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx - dy
+        for _ in range(max(dx, dy) + 1):
+            _put(buf, x0, y0, col)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                x0 += sx
+            if e2 < dx:
+                err += dx
+                y0 += sy
+
+    def _proj(x: float, y: float, z: float, yaw: float, pitch: float, dist: float = 4.2) -> tuple[int, int] | None:
+        cyy, syy = math.cos(yaw), math.sin(yaw)
+        x1, z1 = x * cyy - z * syy, x * syy + z * cyy
+        cpx, spx = math.cos(pitch), math.sin(pitch)
+        y2, z2 = y * cpx - z1 * spx, y * spx + z1 * cpx + dist
+        if z2 <= 0.25:
+            return None
+        k = fov / z2
+        return int(cx + x1 * k), int(cy - y2 * k)
+
+    def _cube_wire(buf: bytearray, x0: float, y0: float, z0: float, sx: float, sy: float, sz: float, yaw: float, pitch: float, dist: float, col: tuple[int, int, int]) -> None:
+        hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+        verts = (
+            (x0 - hx, y0 - hy, z0 - hz), (x0 + hx, y0 - hy, z0 - hz),
+            (x0 + hx, y0 + hy, z0 - hz), (x0 - hx, y0 + hy, z0 - hz),
+            (x0 - hx, y0 - hy, z0 + hz), (x0 + hx, y0 - hy, z0 + hz),
+            (x0 + hx, y0 + hy, z0 + hz), (x0 - hx, y0 + hy, z0 + hz),
+        )
+        pts = [_proj(v[0], v[1], v[2], yaw, pitch, dist) for v in verts]
+        edges = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+        for a, b in edges:
+            pa, pb = pts[a], pts[b]
+            if pa and pb:
+                _line(buf, pa[0], pa[1], pb[0], pb[1], col)
+
+    cmd = [
+        "ffmpeg", "-y", "-threads", "2", "-f", "image2pipe", "-vcodec", "ppm",
+        "-framerate", str(render_fps), "-i", "-",
+        "-vf", f"scale={w}:{h}:flags=lanczos,fps={fps},format=yuv420p",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", str(mp4_out),
+    ]
+    header = f"P6\n{pw} {ph}\n255\n".encode("ascii")
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert proc.stdin is not None
+        grid_col = (min(255, ar // 3 + 12), min(255, ag // 3 + 18), min(255, ab // 3 + 30))
+        for fi in range(n_frames):
+            t = si * seg_dur + fi / float(render_fps)
+            p = fi / float(max(1, n_frames - 1))
+            buf = bytearray(bg_template)
+            dz = (t * 1.4) % 1.0
+            for gz in range(1, 10):
+                p0 = _proj(-4.5, -1.5, gz - dz + 1.2, 0.0, 0.24, 3.8)
+                p1 = _proj(4.5, -1.5, gz - dz + 1.2, 0.0, 0.24, 3.8)
+                if p0 and p1:
+                    _line(buf, p0[0], p0[1], p1[0], p1[1], grid_col)
+            for gx in range(-4, 5):
+                p0 = _proj(float(gx), -1.5, 1.2, 0.0, 0.24, 3.8)
+                p1 = _proj(float(gx), -1.5, 10.5, 0.0, 0.24, 3.8)
+                if p0 and p1:
+                    _line(buf, p0[0], p0[1], p1[0], p1[1], grid_col)
+            yaw = t * 1.1 + si * 0.4
+            if three_rec == "three_holo_city":
+                for ix in (-2, -1, 0, 1, 2):
+                    for iz in (-1, 0, 1):
+                        bh = (0.6 + ((abs(ix * 7 + iz * 13) % 4) * 0.35)) * (0.35 + 0.65 * min(1.0, p * 1.5))
+                        _cube_wire(buf, ix * 0.65, -1.1 + bh * 0.5, iz * 0.65, 0.4, bh, 0.4, yaw * 0.45, 0.35, 4.9, acc_rgb if (ix + iz) % 2 == 0 else sec_rgb)
+            elif three_rec == "three_breakdown_layers":
+                sep = 0.22 + min(1.0, p * 1.4) * 0.42
+                for k in range(4):
+                    _cube_wire(buf, 0.0, (k - 1.5) * sep, 0.0, 1.6, 0.14, 0.9, 0.5 + math.sin(t) * 0.5, 0.42, 4.6, acc_rgb if k % 2 == 0 else sec_rgb)
+            elif three_rec == "three_data_pillars":
+                for k, th in enumerate((0.5, 0.85, 1.2, 1.65, 2.0, 2.35)):
+                    ch = th * min(1.0, max(0.15, p * 1.45 - k * 0.07))
+                    _cube_wire(buf, (k - 2.5) * 0.48, -1.1 + ch * 0.5, 0.0, 0.32, ch, 0.32, 0.35 + math.sin(t * 0.7) * 0.25, 0.3, 4.9, acc_rgb if k % 2 == 0 else sec_rgb)
+            elif three_rec == "three_voxel_stack":
+                for k in range(max(2, int(12 * min(1.0, p * 1.4)))):
+                    _cube_wire(buf, ((k % 3) - 1) * 0.52, (((k // 3) % 2) - 0.5) * 0.52, ((k // 6) - 0.5) * 0.52, 0.42, 0.42, 0.42, yaw * 0.6, 0.38, 4.5, acc_rgb if k % 2 == 0 else sec_rgb)
+            else:
+                oct_v = ((0.0, 1.15, 0.0), (1.05, 0.0, 0.0), (0.0, 0.0, 1.05), (-1.05, 0.0, 0.0), (0.0, 0.0, -1.05), (0.0, -1.15, 0.0))
+                pts = [_proj(v[0], v[1], v[2], yaw, 0.4 + math.sin(t) * 0.2, 4.1) for v in oct_v]
+                for a, b in ((0, 1), (0, 2), (0, 3), (0, 4), (5, 1), (5, 2), (5, 3), (5, 4), (1, 2), (2, 3), (3, 4), (4, 1)):
+                    pa, pb = pts[a], pts[b]
+                    if pa and pb:
+                        _line(buf, pa[0], pa[1], pb[0], pb[1], acc_rgb)
+                for ring in range(2):
+                    r3 = 1.55 + ring * 0.28
+                    prev_pt = None
+                    for s in range(21):
+                        ang = (s / 20.0) * math.pi * 2.0
+                        pt = _proj(math.cos(ang) * r3, math.sin(ang) * r3 * 0.32, math.sin(ang) * r3 * 0.92, yaw * (0.8 + ring * 0.4), 0.3 + ring * 0.6, 4.1)
+                        if prev_pt and pt:
+                            _line(buf, prev_pt[0], prev_pt[1], pt[0], pt[1], sec_rgb if ring else (226, 232, 240))
+                        prev_pt = pt
+            for st_i in range(16):
+                sx = int((math.sin(st_i * 1.9 + t * 0.3) * 0.44 + 0.5) * pw)
+                sy = int((st_i * 37 + int(t * 24)) % ph)
+                _put(buf, sx, sy, (226, 232, 240))
+            proc.stdin.write(header)
+            proc.stdin.write(bytes(buf))
+        proc.stdin.close()
+        proc.wait(timeout=35)
+        return proc.returncode == 0 and mp4_out.is_file()
+    except Exception:
+        return False
+
+
+def scaffold_remotion_three_project(
+    prompt: str,
+    out_dir: Path,
+    scenes: list[dict[str, Any]] | None = None,
+    aspect: int = 0,
+    dur: int = 16,
+    words: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Generate a ready-to-render @remotion/three <ThreeCanvas> + useCurrentFrame() workspace."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time())
+    proj_dir = out_dir / f"remotion_three_{stamp}"
+    src_dir = proj_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    w, h = (1080, 1920) if int(aspect or 0) == 0 else (1920, 1080)
+    fps = 30
+    total_frames = max(60, int(dur or 16) * fps)
+    clean_title = str(prompt or "JarvisOS 3D Studio").strip()[:80]
+    sc_list = scenes or [{"badge": "3D CORE", "title": clean_title, "text": clean_title, "start": 0.0, "dur": float(dur or 16)}]
+
+    (proj_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": f"jarvis-remotion-three-{stamp}",
+                "version": "1.0.0",
+                "private": True,
+                "scripts": {
+                    "studio": "remotion studio src/index.ts",
+                    "render": "remotion render src/index.ts JarvisThree3D out.mp4 --gl=angle",
+                },
+                "dependencies": {
+                    "@react-three/fiber": "^8.17.10",
+                    "@remotion/cli": "^4.0.0",
+                    "@remotion/three": "^4.0.0",
+                    "react": "^18.3.1",
+                    "react-dom": "^18.3.1",
+                    "remotion": "^4.0.0",
+                    "three": "^0.169.0",
+                },
+                "devDependencies": {"@types/react": "^18.3.1", "@types/three": "^0.169.0", "typescript": "^5.6.0"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (proj_dir / "remotion.config.ts").write_text(
+        'import { Config } from "@remotion/cli/config";\n'
+        'Config.setChromiumOpenGlRenderer("angle");\n'
+        'Config.setVideoImageFormat("jpeg");\n',
+        encoding="utf-8",
+    )
+    (proj_dir / "tsconfig.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "ESNext",
+                    "moduleResolution": "bundler",
+                    "jsx": "react-jsx",
+                    "strict": True,
+                    "skipLibCheck": True,
+                },
+                "include": ["src"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (proj_dir / "src" / "index.ts").write_text(
+        'import { registerRoot } from "remotion";\n'
+        'import { RemotionRoot } from "./Root";\n'
+        "registerRoot(RemotionRoot);\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "src" / "Root.tsx").write_text(
+        'import React from "react";\n'
+        'import { Composition } from "remotion";\n'
+        'import { JarvisThreeScene } from "./JarvisThreeScene";\n\n'
+        "export const RemotionRoot: React.FC = () => (\n"
+        "  <Composition\n"
+        '    id="JarvisThree3D"\n'
+        "    component={JarvisThreeScene}\n"
+        f"    durationInFrames={{{total_frames}}}\n"
+        f"    fps={{{fps}}}\n"
+        f"    width={{{w}}}\n"
+        f"    height={{{h}}}\n"
+        "  />\n"
+        ");\n",
+        encoding="utf-8",
+    )
+    scenes_json = json.dumps(sc_list, ensure_ascii=False)
+    words_json = json.dumps(words or [], ensure_ascii=False)
+    (proj_dir / "src" / "JarvisThreeScene.tsx").write_text(
+        'import React from "react";\n'
+        'import { ThreeCanvas } from "@remotion/three";\n'
+        'import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotion";\n\n'
+        f"const TITLE = {json.dumps(clean_title)};\n"
+        f"const SCENES = {scenes_json} as Array<{{badge:string;title:string;text:string;start:number;dur:number}}>;\n"
+        f"const WORDS = {words_json} as Array<{{word:string;start:number;end:number}}>;\n\n"
+        "export const JarvisThreeScene: React.FC = () => {\n"
+        "  const frame = useCurrentFrame();\n"
+        "  const { width, height, fps } = useVideoConfig();\n"
+        "  const t = frame / fps;\n"
+        "  const rotY = frame * 0.035;\n"
+        "  const rotX = 0.35 + Math.sin(t * 0.9) * 0.2;\n"
+        "  let activeSc = SCENES[0];\n"
+        "  for (const s of SCENES) { if (t >= (s.start || 0)) activeSc = s; }\n"
+        "  const activeWord = WORDS.find((wd) => t >= wd.start && t <= wd.end)?.word || activeSc?.title || TITLE;\n"
+        "  return (\n"
+        '    <AbsoluteFill style={{ backgroundColor: "#040814" }}>\n'
+        "      <ThreeCanvas width={width} height={height} camera={{ position: [0, 0.5, 5.2], fov: 48 }}>\n"
+        "        <ambientLight intensity={0.45} />\n"
+        "        <directionalLight position={[4, 6, 5]} intensity={1.1} color=\"#22D3EE\" />\n"
+        "        <pointLight position={[-4, -2, 3]} intensity={0.8} color=\"#A855F7\" />\n"
+        '        <Sequence layout="none">\n'
+        "          <group rotation={[rotX, rotY, 0]}>\n"
+        "            <mesh>\n"
+        "              <icosahedronGeometry args={[1.25, 0]} />\n"
+        '              <meshStandardMaterial color="#22D3EE" metalness={0.7} roughness={0.2} />\n'
+        "            </mesh>\n"
+        "            <mesh rotation={[Math.PI / 2.2, 0, rotY * 0.6]}>\n"
+        "              <torusGeometry args={[1.85, 0.04, 16, 64]} />\n"
+        '              <meshStandardMaterial color="#A855F7" emissive="#6366F1" emissiveIntensity={0.6} />\n'
+        "            </mesh>\n"
+        "          </group>\n"
+        "          <gridHelper args={[14, 14, \"#22D3EE\", \"#1E293B\"]} position={[0, -1.9, 0]} />\n"
+        "        </Sequence>\n"
+        "      </ThreeCanvas>\n"
+        '      <AbsoluteFill style={{ justifyContent: "space-between", padding: 36, pointerEvents: "none" }}>\n'
+        '        <div style={{ color: "#22D3EE", fontWeight: 900, fontSize: 22 }}>JARVIS // @REMOTION/THREE</div>\n'
+        '        <div style={{ textAlign: "center", color: "#FFFFFF", fontSize: 44, fontWeight: 900, textShadow: "0 6px 20px #000" }}>\n'
+        "          {String(activeWord).toUpperCase()}\n"
+        "        </div>\n"
+        "      </AbsoluteFill>\n"
+        "    </AbsoluteFill>\n"
+        "  );\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "render_three.sh").write_text(
+        "#!/usr/bin/env bash\nset -e\n"
+        "cd \"$(dirname \"$0\")\"\n"
+        "if command -v pnpm >/dev/null 2>&1; then\n"
+        "  [ -d node_modules ] || pnpm install\n"
+        "  pnpm exec remotion render src/index.ts JarvisThree3D out.mp4 --gl=angle\n"
+        "else\n"
+        "  [ -d node_modules ] || npm install --no-audit --no-fund\n"
+        "  npx remotion render src/index.ts JarvisThree3D out.mp4 --gl=angle\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(proj_dir / "render_three.sh", 0o755)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "project_dir": str(proj_dir),
+        "entry_file": str(proj_dir / "src" / "JarvisThreeScene.tsx"),
+        "render_script": str(proj_dir / "render_three.sh"),
+        "render_cmd": f"cd '{proj_dir}' && bash render_three.sh",
+        "files": [
+            "package.json",
+            "remotion.config.ts",
+            "tsconfig.json",
+            "src/index.ts",
+            "src/Root.tsx",
+            "src/JarvisThreeScene.tsx",
+            "render_three.sh",
+        ],
+    }
+
+
 def build_motion_html(
     prompt: str,
     scenes: list[dict[str, Any]],
@@ -1171,7 +1726,11 @@ def apply_voice_and_video_overrides(db: Any, voice_persona: str = "", video_engi
         db.set_setting("jarvis_voice_name", "hi-IN-SwaraNeural")
         db.set_setting("tts_provider", "auto_neural")
 
-    if "html" in ve:
+    if "remotion_three" in ve or "remotion-three" in ve or "@remotion/three" in ve:
+        db.set_setting("video_provider", "remotion_three")
+    elif "three" in ve or "zach" in ve or "low-poly" in ve:
+        db.set_setting("video_provider", "threejs_3d")
+    elif "html" in ve:
         db.set_setting("video_provider", "html_motion")
     elif any(k in ve for k in ("shotcraft", "auto2d", "auto3d")):
         db.set_setting("video_provider", "auto2d_pro")
@@ -1257,13 +1816,37 @@ def render_studio_video(
         encoding="utf-8",
     )
 
+    v_mode_pre = str(db.get_setting("video_provider", "html_motion") if db else "html_motion").strip().lower()
+    is_remotion_three = v_mode_pre in ("remotion_three", "remotion-three", "@remotion/three")
+    is_three_3d = is_remotion_three or v_mode_pre in ("threejs_3d", "threejs", "threejs_hybrid", "3d_hybrid", "three", "zach_3d")
+    three_html_file = out_dir / f"jarvis_vid_{stamp}.3d.html"
+    remotion_proj_dir = ""
+    if is_three_3d:
+        prev_3r = ""
+        for si_3, sm_3 in enumerate(scenes_meta):
+            tr3 = _resolve_three_recipe(f"{sm_3.get('title', '')} {sm_3.get('text', '')}", si_3, len(scenes_meta), seed, prev_3r)
+            prev_3r = tr3
+            sm_3["three_recipe"] = tr3
+        three_html_file.write_text(
+            build_threejs_hybrid_html(prompt, scenes_meta, words, w=w, h=h, total_dur=float(dur), custom_html=custom_html),
+            encoding="utf-8",
+        )
+        if is_remotion_three:
+            rp = scaffold_remotion_three_project(prompt, out_dir, scenes=scenes_meta, aspect=aspect, dur=dur, words=words)
+            remotion_proj_dir = str(rp.get("project_dir") or "")
+
     if not shutil.which("ffmpeg"):
-        return {
+        res_no_ff = {
             "ok": False,
             "video_path": "",
             "motion_html_path": str(html_file),
             "voice_provider": v_prov,
         }
+        if three_html_file.is_file():
+            res_no_ff["three_html_path"] = str(three_html_file)
+        if remotion_proj_dir:
+            res_no_ff["remotion_project_dir"] = remotion_proj_dir
+        return res_no_ff
 
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
@@ -1278,7 +1861,7 @@ def render_studio_video(
         if use_ass:
             _write_ass_karaoke(ass_path, words, w, h, scenes_meta=scenes_meta, title=prompt[:42])
 
-        v_mode = str(db.get_setting("video_provider", "html_motion") if db else "html_motion").strip().lower()
+        v_mode = v_mode_pre
         is_docu_mode = v_mode == "documentary_free"
         is_motion_default = (v_mode in ("html_motion", "html5_motion", "auto2d_pro", "auto3d_pro", "")) and not is_docu_mode
 
@@ -1301,7 +1884,13 @@ def render_studio_video(
             got_seg = False
             sc_prompt = f"{prompt[:120]}. {sc_meta.get('title') or ''} {sc_meta.get('text') or ''}".strip()
             allow_scene_gen = si < 4 or v_mode in ("pexels_stock", "pixabay_stock", "documentary_free")
-            if not is_motion_default and allow_scene_gen and _try_download_broll_clip(
+            if is_three_3d:
+                _, c_bot, c_acc = palettes[(si + seed) % len(palettes)]
+                c_sec = (168, 85, 247) if si % 2 == 0 else (56, 189, 248)
+                got_seg = _render_threejs_3d_segment(
+                    norm_mp4, w, h, seg_dur, si, str(sc_meta.get("three_recipe") or "three_orb_reactor"), c_acc, c_sec, fps=24
+                )
+            if not got_seg and not is_motion_default and not is_three_3d and allow_scene_gen and _try_download_broll_clip(
                 kw, vault, raw_vid, portrait=(aspect == 0), allow_docu_free=is_docu_mode,
                 v_mode=v_mode, db=db, full_prompt=sc_prompt,
             ):
@@ -1318,7 +1907,7 @@ def render_studio_video(
             if not got_seg:
                 raw_img = tdp / f"ai_{si}.jpg"
                 src_still: Path | None = None
-                if not is_motion_default:
+                if not is_motion_default and not is_three_3d:
                     try:
                         q_enc = urllib.parse.quote(f"{kw}, {prompt[:60]}, cinematic studio lighting, zero text, zero watermark")
                         req_h = min(1440, int(h * 1.14))
@@ -1415,12 +2004,17 @@ def render_studio_video(
         else:
             subprocess.run([*base_cmd, *tail_args], capture_output=True, timeout=65)
 
-    return {
+    out_obj: dict[str, Any] = {
         "ok": mp4_file.is_file(),
         "video_path": str(mp4_file) if mp4_file.is_file() else "",
         "motion_html_path": str(html_file),
         "voice_provider": v_prov,
     }
+    if three_html_file.is_file():
+        out_obj["three_html_path"] = str(three_html_file)
+    if remotion_proj_dir:
+        out_obj["remotion_project_dir"] = remotion_proj_dir
+    return out_obj
 
 
 XFADE_TRANSITIONS = (
@@ -1473,6 +2067,31 @@ def ffmpeg_video_tool(
     clean_op = str(op or args.get("op") or "probe").strip().lower()
     if clean_op == "probe":
         return _ffmpeg_probe_media(str(args.get("input_path") or args.get("path") or ""))
+    if clean_op == "remotion_three_init":
+        p_txt = str(args.get("prompt") or args.get("text") or "JarvisOS 3D Remotion Short").strip()
+        asp = int(args.get("aspect") or 0)
+        d_sec = max(6, min(60, int(args.get("duration_sec") or 16)))
+        sc_arr = args.get("scenes") if isinstance(args.get("scenes"), list) else None
+        return scaffold_remotion_three_project(p_txt, out_dir, scenes=sc_arr, aspect=asp, dur=d_sec)
+    if clean_op == "remotion_three_render":
+        p_txt = str(args.get("prompt") or args.get("text") or "JarvisOS 3D Remotion Short").strip()
+        asp = int(args.get("aspect") or 0)
+        d_sec = max(6, min(60, int(args.get("duration_sec") or 16)))
+        sc_arr = args.get("scenes") if isinstance(args.get("scenes"), list) else None
+        rp = scaffold_remotion_three_project(p_txt, out_dir, scenes=sc_arr, aspect=asp, dur=d_sec)
+        proj_d = Path(rp["project_dir"])
+        rem_out = proj_d / "out.mp4"
+        if (proj_d / "node_modules" / "@remotion" / "cli").exists():
+            subprocess.run(["npx", "--no-install", "remotion", "render", "src/index.ts", "JarvisThree3D", str(rem_out), "--gl=angle"], cwd=str(proj_d), capture_output=True, timeout=180)
+        if rem_out.is_file():
+            return {"ok": True, "op": clean_op, "video_path": str(rem_out), **rp}
+        prev_vp = str(db.get_setting("video_provider", "html_motion") if db else "html_motion")
+        if db is not None:
+            db.set_setting("video_provider", "threejs_3d")
+        vres = render_studio_video(prompt=p_txt, out_dir=out_dir, vault=vault, db=db, aspect=asp, dur=d_sec, scenes_override=sc_arr)
+        if db is not None:
+            db.set_setting("video_provider", prev_vp)
+        return {**rp, **vres, "op": clean_op, "fallback_engine": "threejs_3d"}
     if not shutil.which("ffmpeg"):
         return {"ok": False, "error": "ffmpeg binary not installed in PATH (pkg install ffmpeg)."}
 
@@ -1667,5 +2286,5 @@ def ffmpeg_video_tool(
             r = subprocess.run(["ffmpeg", "-y", "-threads", "2", "-i", str(inp), "-vf", f"ass='{ass_esc}'", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "copy", str(out_file)], capture_output=True, text=True, timeout=90)
             return {"ok": r.returncode == 0 and out_file.is_file(), "op": clean_op, "video_path": str(out_file), "stderr": (r.stderr or "")[-400:]}
 
-    return {"ok": False, "error": f"Unsupported ffmpeg_video op: {clean_op}", "supported_ops": ["probe", "crop_vertical", "trim", "concat", "xfade_merge", "reel_from_slides", "burn_captions", "normalize_audio", "extract_frames"]}
+    return {"ok": False, "error": f"Unsupported ffmpeg_video op: {clean_op}", "supported_ops": ["probe", "crop_vertical", "trim", "concat", "xfade_merge", "reel_from_slides", "burn_captions", "normalize_audio", "extract_frames", "remotion_three_init", "remotion_three_render"]}
 
