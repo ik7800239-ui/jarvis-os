@@ -88,11 +88,12 @@
       });
       return resp || { ok: false, error: "File input hook returned empty response" };
     }
-    if (op === "click" || op === "type" || op === "submit" || op === "wait_for" || op === "snapshot" || op === "get_text" || op === "press_key" || op === "hover" || op === "select_option") {
+    if (op === "click" || op === "type" || op === "submit" || op === "wait_for" || op === "snapshot" || op === "get_text" || op === "press_key" || op === "hover" || op === "select_option" || op === "colab_run") {
       const resp = await browser.tabs.sendMessage(tab.id, {
         jarvis_dom_op: op,
         ref: String(msg.ref || ""),
         text: String(msg.text || ""),
+        script: String(msg.script || ""),
       });
       return resp || { ok: false, error: "Empty content script response" };
     }

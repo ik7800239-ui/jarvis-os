@@ -2037,9 +2037,9 @@ public class MainActivity extends Activity implements AgentNativeEngine.BrowserB
             new Thread(() -> {
                 try {
                     String req = (requestedMode == null || requestedMode.trim().isEmpty())
-                            ? db.getSetting("terminal_runner", "builtin").trim().toLowerCase()
+                            ? db.getSetting("terminal_runner", "auto").trim().toLowerCase()
                             : requestedMode.trim().toLowerCase();
-                    boolean wantsExternalBridge = "bridge".equals(req) || "bridge_pty".equals(req) || "termux".equals(req);
+                    boolean wantsExternalBridge = "auto".equals(req) || "bridge".equals(req) || "bridge_pty".equals(req) || "termux".equals(req);
                     String bridgeUrl = wantsExternalBridge ? engine.getActiveBridgeBaseUrlForWork() : "";
                     String cwdPath = db.getSetting("terminal_cwd", "");
                     File cwdDir = (cwdPath != null && !cwdPath.isEmpty() && new File(cwdPath).isDirectory())

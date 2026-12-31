@@ -37,7 +37,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class JarvisDbHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "jarvis_os_android.db";
-    private static final int DB_VERSION = 22;
+    private static final int DB_VERSION = 23;
     private static JSONArray cachedCatalog = null;
     private static int cachedTotalModels = 0;
     private static JSONArray cachedMcpCatalog = null;
@@ -273,11 +273,12 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
         if (oldVersion < 21) {
             ensureSocialQueueColumns(db);
         }
-        if (oldVersion < 22) {
+        if (oldVersion < 23) {
             db.execSQL("INSERT OR REPLACE INTO settings(key, value) VALUES "
                     + "('command_permission_mode', 'auto_run'),"
                     + "('permission_mode', 'auto_run'),"
-                    + "('banking_shield', '0')");
+                    + "('banking_shield', '0'),"
+                    + "('terminal_runner', 'auto')");
         }
     }
 
@@ -497,6 +498,7 @@ public class JarvisDbHelper extends SQLiteOpenHelper {
             setDefaultSetting(db, "active_agent", "antigravity");
             setDefaultSetting(db, "thinking_level", "extra_high");
             setDefaultSetting(db, "command_permission_mode", "auto_run");
+            setDefaultSetting(db, "terminal_runner", "auto");
             setDefaultSetting(db, "cloud_agents_enabled", "1");
             setDefaultSetting(db, "voice_calls_floating", "0");
             setDefaultSetting(db, "stem_diagrams_enabled", "1");

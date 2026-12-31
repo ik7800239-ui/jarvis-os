@@ -535,7 +535,7 @@ def execute_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(b_req, timeout=25) as br:
+                with urllib.request.urlopen(b_req, timeout=32) as br:
                     return json.loads(br.read().decode("utf-8", "replace") or "{}")
             except Exception as bex:
                 return {"ok": False, "error": f"GeckoView RPC error: {bex}"}
@@ -2669,7 +2669,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     {"name": "jarvis_spawn_swarm", "description": "Dispatch up to 10 AI agents in parallel for a single task and return merged results.", "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "count": {"type": "integer"}, "roles": {"type": "array", "items": {"type": "string"}}}, "required": ["task"]}},
                     {"name": "jarvis_create_video", "description": "Render motion-graphics, documentary or AI video MP4 and return playable path.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "reference_url": {"type": "string"}, "video_engine": {"type": "string"}, "voice_persona": {"type": "string"}, "duration_sec": {"type": "integer"}}, "required": ["prompt"]}},
                     {"name": "jarvis_remove_watermark", "description": "Remove company watermarks/logos (HeyGen, InVideo, Runway, Kling, etc.) from video path or URL.", "inputSchema": {"type": "object", "properties": {"video_path_or_url": {"type": "string"}, "company": {"type": "string"}, "regions": {"type": "string"}}, "required": ["video_path_or_url"]}},
-                    {"name": "jarvis_browser_action", "description": "Control JarvisOS Brain+Eyes GeckoView browser invisibly (open, snapshot, screenshot, click ref or xy:x,y, type, submit, press_key, hover, select_option, scroll, wait_for, list_profiles, save_profile, switch_profile, new_profile, delete_profile)", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"}, "text": {"type": "string"}, "script": {"type": "string"}}, "required": ["op"]}},
+                    {"name": "jarvis_browser_action", "description": "Control JarvisOS Brain+Eyes GeckoView browser invisibly (open, snapshot, screenshot, click ref or xy:x,y, type, submit, press_key combos, colab_run Monaco Colab cell runner, hover, select_option, scroll, wait_for, list_profiles, save_profile, switch_profile, new_profile, delete_profile)", "inputSchema": {"type": "object", "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "ref": {"type": "string"}, "text": {"type": "string"}, "script": {"type": "string"}}, "required": ["op"]}},
                 ]
                 self._send(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": mcp_tools}})
                 return
@@ -2707,7 +2707,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             },
                             method="POST",
                         )
-                        with urllib.request.urlopen(b_req, timeout=25) as br:
+                        with urllib.request.urlopen(b_req, timeout=32) as br:
                             t_res = json.loads(br.read().decode("utf-8", "replace") or "{}")
                     except Exception as bex:
                         t_res = {"ok": False, "error": f"GeckoView RPC error: {bex}"}

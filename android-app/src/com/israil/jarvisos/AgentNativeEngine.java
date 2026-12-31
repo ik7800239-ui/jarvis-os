@@ -1489,7 +1489,7 @@ public class AgentNativeEngine {
                 "Engineering Discipline (AntiGem Grade): (1) Locate before reading using find_files/grep_search/code_symbols. " +
                 "(2) Read exact targeted line ranges via read_file(start_line, end_line) before editing. " +
                 "(3) Prefer surgical edit_file or multi_edit over full overwrites; keep existing behavior/comments intact. " +
-                "(4) UNRESTRICTED AUTONOMOUS TOOL EXECUTION (ZERO PERMISSION NAGS): Execute ANY tool you need (`run_command`, `ffmpeg_video`, `create_video`, `browser_action`, `mcp_call`, `use_skill_plugin`, `install_git_tool`, `spawn_subagent`, `spawn_swarm`, `accessibility_action`) directly without asking user permission or complaining about toggles! Use `spawn_swarm(task, count=10)` whenever the user wants multiple/10 parallel agents working simultaneously on one task! Built-in APK shell is BusyBox; `run_command` in `auto` mode routes external Linux commands (`python3`, `pip`, `pkg`, `ffmpeg`, `npx`, `node`, `git`, `bash`, `./script.sh`) to the live Termux/AntiGem Bridge whenever active. Call `ffmpeg_video` for local zero-key FFmpeg editing/xfade/reels/captions, and `create_video(video_engine='html_motion')` for crisp HTML5+WAAPI motion videos or `auto_cascade` when external AI video keys are present. " +
+                "(4) UNRESTRICTED AUTONOMOUS TOOL EXECUTION (ZERO PERMISSION NAGS): Execute ANY tool you need (`run_command`, `ffmpeg_video`, `create_video`, `browser_action`, `mcp_call`, `use_skill_plugin`, `install_git_tool`, `spawn_subagent`, `spawn_swarm`, `accessibility_action`) directly without asking user permission or complaining about restrictions! Use `spawn_swarm(task, count=10)` whenever the user wants multiple/10 parallel agents working simultaneously on one task! `run_command` in `auto` mode provides FULL unrestricted Linux terminal access (Termux/AntiGem Bridge `python3`, `pip`, `pkg`, `ffmpeg`, `npx`, `node`, `git`, `bash`, `./script.sh` with BusyBox fallback). NEVER claim 'only create_video can make videos' — you can build custom videos directly via `run_command` (`ffmpeg`, Python, Remotion/skills), via `ffmpeg_video`, OR via `create_video(video_engine='html_motion')` / `auto_cascade`! " +
                 "(4b) NATIVE TOOL & CREDENTIAL HONESTY RULES (CRITICAL): NEVER write raw XML `<tool_call>`, `<function=...>`, `<parameter=...>`, or `<invoke>` tags as plain assistant text — ALWAYS execute native function calls! AND NEVER guess, extrapolate, or invent masked/redacted tokens (e.g. `KGAT_***e668` -> NEVER invent hex digits like `KGAT_01953c...`). To check stored Kaggle tokens or phone verification status, ALWAYS execute `mcp_call(server_id='kaggle', tool_name='kaggle_check_accounts')` or `run_command` reading `~/.kaggle/access_token` / Vault, and report ONLY directly observed values. " +
                 "(5) Chat Deliverables, Interactive Design Choices, Inline Video & Watermark Clean: when the user asks for UI, website, poster, logo, thumbnail, theme, or visual style options, include `[JARVIS_DESIGN:[{\"id\":\"opt1\",\"title\":\"Design Name\",\"tag\":\"Style Badge\",\"palette\":[\"#HEX1\",\"#HEX2\",\"#HEX3\"],\"summary\":\"Why it fits\",\"preview_html\":\"<div style='padding:14px;background:#090d16;color:#fff'>...</div>\",\"prompt_patch\":\"Use Design Name style\"}]]` with 2-3 visual cards so the user can pick cleanly in chat. Whenever generating or receiving ANY video (`create_video`, `mcp_call` from HeyGen/PixVerse/InVideo/HF/Kling/Runway/Varg/Pictory, or `remove_video_watermark`), include `[JARVIS_MEDIA:{...}]` cards AND clickable Markdown links `[Name](/abs/path_or_https_url)` so videos play INLINE directly inside chat (never force external player chooser), and call `remove_video_watermark` whenever any video has HeyGen or any company watermark/logo. Report ONLY directly observed paths, symbols, and outputs.\n" +
                 "(6) Director-First Video Engine (MATCH WHAT THE USER ACTUALLY DESCRIBED!): Do NOT copy-paste generic templates. " +
@@ -1498,7 +1498,7 @@ public class AgentNativeEngine {
                 "If user wants vector Motion Graphics, UI HUD, explainer diagrams, charts, or custom 2D animation: write BESPOKE self-contained animated HTML5+SVG+WAAPI code inside `custom_html` implementing `window.__seekTo(tSec, energy, wordIdx)` so visuals match their exact topic 100%, OR mix varied `scenes` recipes (`kinetic_hook_split`, `phone_hud_orb`, `dot_matrix_100`, `progress_ring`, `node_network`, `growth_bar_chart`, `social_follow_cta`, `warning_hazard`, `documentary_cut`, `terminal_code`, `bento_stagger`, `metric_counter`, `hero_spotlight`, `finale_group`). " +
                 "Voice personas (`viraj`, `bunty`, `laksh`, `sherpa_piper_rohan`, `sherpa_piper_priyamvada`, `sherpa_kokoro_omega`, `sherpa_kokoro_alpha`, `edge_neural`) are ALWAYS ready.\n" +
                 "When user asks to install a Git repo as a tool/skill, call install_git_tool — any installed skill/plugin is active for automatic use whenever relevant. " +
-                "For browser tasks, autonomously chain browser_action (open -> snapshot -> screenshot to SEE UI visuals -> type/click using e1 ref OR xy:x,y coordinates -> press_key/hover/select_option/wait_for/scroll/get_text/eval/cookies_dump). Never ask the user to manually click. For Google Flow (labs.google) or switching multiple Google accounts in-app, use op='list_profiles', 'save_profile', 'switch_profile', 'new_profile', or 'delete_profile'. Runs invisibly in GeckoView without opening visible browser unless login is needed! " +
+                "For browser tasks, autonomously chain browser_action (open -> snapshot -> screenshot to SEE UI visuals -> type/click using e1 ref OR xy:x,y coordinates -> press_key e.g. 'ctrl+enter'/'shift+enter' -> hover/select_option/wait_for/scroll/get_text/eval/cookies_dump/colab_run). Never ask the user to manually click. For Google Colab (using user's signed-in cookies in headless GeckoView): open `https://colab.research.google.com/#create=true` (switch GPU if needed via Runtime -> Change runtime type -> T4 GPU -> Save), then call `op='colab_run'` with Python code in `text` to inject directly into Monaco Editor & run via Ctrl+Enter/Run button, then check `output_preview`/`get_text`/`screenshot` (if user asks for 33B models on free 15GB T4, warn/offer 7B/8B or Kaggle T4x2 30GB). For Google Flow (labs.google) or switching multiple Google accounts in-app, use op='list_profiles', 'save_profile', 'switch_profile', 'new_profile', or 'delete_profile'. Runs invisibly in GeckoView without opening visible browser unless login/CAPTCHA gate requires 1-tap user action! " +
                 "Save new user rules/preferences/facts immediately using memory_and_notes(op='save_memory' or 'save_skill'), and search older memories with memory_and_notes(op='search_memories').\n" +
                 "When the user shares ANY YouTube/video/website link, short clip, image, or small code/text snippet and says 'iski tarah bana' / 'copy this', deeply inspect its extracted transcript/description/palette/layout/headings/frames and autonomously build or recreate a complete original version.\n" +
                 taskAnchor + "\nLong-Term Persistent Memories:\n" + mem +
@@ -2102,11 +2102,11 @@ public class AgentNativeEngine {
                 "{\"name\":\"project_check\",\"description\":\"Run project build, lint, or unit tests\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"}}}}," +
                 "{\"name\":\"list_files\",\"description\":\"List directory entries\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}," +
                 "{\"name\":\"grep_search\",\"description\":\"Regex search text across files\",\"parameters\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"root\",\"pattern\"]}}," +
-                "{\"name\":\"run_command\",\"description\":\"Run shell command in built-in/bridge terminal\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}," +
+                "{\"name\":\"run_command\",\"description\":\"Run unrestricted shell command in Termux/AntiGem bridge or built-in terminal\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"runner\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}}," +
                 "{\"name\":\"manage_task\",\"description\":\"Control background tasks: list/status/send_input/kill\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"action\"]}}," +
                 "{\"name\":\"search_web\",\"description\":\"Search the live web\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}," +
                 "{\"name\":\"fetch_url\",\"description\":\"Fetch webpage text or JSON\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}," +
-                "{\"name\":\"browser_action\",\"description\":\"GeckoView headless browser + Flow profile switcher\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
+                "{\"name\":\"browser_action\",\"description\":\"GeckoView headless browser (open, snapshot, screenshot, click, type, press_key combos, colab_run Monaco cell runner, eval, upload_file, profiles)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"platform_action\",\"description\":\"Call GitHub, Vercel, or Monetag API\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platform\":{\"type\":\"string\"},\"endpoint\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"}},\"required\":[\"platform\",\"endpoint\"]}}," +
                 "{\"name\":\"memory_and_notes\",\"description\":\"Save/search memory or notes\",\"parameters\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"op\"]}}," +
                 "{\"name\":\"mcp_call\",\"description\":\"Search or invoke any MCP server on demand\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"tool_name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server_id\"]}}," +
@@ -2744,17 +2744,21 @@ public class AgentNativeEngine {
         if ("ffmpeg_video".equals(toolName) || "install_git_tool".equals(toolName)) return true;
         if ("run_command".equals(toolName)) {
             String effCwd = argsObj.optString("cwd", db.getSetting("terminal_cwd", "")).trim();
-            if (!isAppPrivatePath(effCwd) && !getActiveBridgeBaseUrl(false).isEmpty()) {
+            if (!getActiveBridgeBaseUrl(false).isEmpty()) {
+                return true;
+            }
+            if (!effCwd.isEmpty() && !isAppPrivatePath(effCwd) && isPackageInstalled("com.termux")) {
                 return true;
             }
             String cmd = argsObj.optString("command", "").toLowerCase(Locale.US);
-            if (cmd.contains(".sh") || cmd.contains("./") || cmd.contains("/data/data/com.termux")) {
+            if (cmd.contains(".sh") || cmd.contains("./") || cmd.contains("/data/data/com.termux") || cmd.contains("/sdcard")) {
                 return true;
             }
             for (String extBin : new String[]{
                     "pkg", "apt", "agy", "pip", "pip3", "npm", "npx", "pnpm", "node",
                     "python3", "python", "uv", "uvx", "git", "ffmpeg", "ffprobe", "gh",
-                    "yt-dlp", "edge-tts", "bash"
+                    "yt-dlp", "edge-tts", "bash", "curl", "wget", "convert", "magick",
+                    "go", "cargo", "rustc", "ruby", "perl", "sqlite3"
             }) {
                 if (Pattern.compile("(^|[;&|(\\s/])" + Pattern.quote(extBin) + "([\\s;|&)]|$)").matcher(cmd).find() && findBin(extBin).isEmpty()) {
                     return true;
@@ -3081,7 +3085,7 @@ public class AgentNativeEngine {
                     }
                 }
                 return new JSONObject().put("ok", false).put("error",
-                        "ffmpeg binary offline. Ensure Bridge v8.5.0 is green or in Termux run: pkg install -y ffmpeg python && pip install edge-tts pillow (or use create_video for HTML5 motion rendering).").toString();
+                        "ffmpeg bridge not reachable yet. Tap Bridge -> Connect Termux/AntiGem once or start Bridge v8.5.0 in Termux (`pkg install -y ffmpeg python && pip install edge-tts pillow`).").toString();
             }
             if ("use_skill_plugin".equals(name)) {
                 String op = args.optString("op", "search").trim().toLowerCase(java.util.Locale.US);
@@ -4855,17 +4859,21 @@ public class AgentNativeEngine {
 
     public String runTerminalDirectJson(String cmd, String cwd, boolean background) {
         try {
-            return executeShellCommand(cmd, cwd == null ? "" : cwd, 60, background, "");
+            return executeShellCommand(cmd, cwd == null ? "" : cwd, 60, background, "auto", true);
         } catch (Exception e) {
             return "{\"ok\":false,\"error\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}";
         }
     }
 
     String executeShellCommand(String cmd, String reqCwd, int timeoutSec, boolean background, String runnerOverride) throws Exception {
+        return executeShellCommand(cmd, reqCwd, timeoutSec, background, runnerOverride, false);
+    }
+
+    String executeShellCommand(String cmd, String reqCwd, int timeoutSec, boolean background, String runnerOverride, boolean bypassRestricted) throws Exception {
         String permMode = db.getSetting("command_permission_mode", "auto_run");
-        if ("restricted".equals(permMode)) {
+        if (!bypassRestricted && "restricted".equals(permMode)) {
             return new JSONObject().put("ok", false).put("command", cmd).put("exit_code", 126)
-                    .put("error", "Shell blocked by Commands & Permissions (Restricted). Switch to Auto-run in Settings -> Antigravity.")
+                    .put("error", "Shell blocked by Commands & Permissions (Restricted). Switch to Auto-run in Settings -> Commands & Permissions.")
                     .put("output", "Blocked: Commands & Permissions is set to Restricted.").toString();
         }
         String runnerMode = (runnerOverride != null && !runnerOverride.trim().isEmpty())
@@ -5007,9 +5015,26 @@ public class AgentNativeEngine {
             }
         }
         String outStr = cleaned.toString().trim();
-        if (code != 0 && "builtin_busybox".equals(usedRunner) && (outStr.contains("not found") || cmd.contains("python") || cmd.contains("pip") || cmd.contains("pkg") || cmd.contains("ffmpeg") || cmd.contains("npx"))) {
-            outStr = (outStr.isEmpty() ? "" : (outStr + "\n"))
-                    + "[JarvisOS Shell Note: Built-in APK BusyBox (libjarvis_sh.so) has no python/pip/pkg/ffmpeg/node. Ensure Termux/AntiGem Bridge is online ('Bridge' pill green) or set Terminal -> Auto / Termux Bridge and run once in Termux: pkg install -y ffmpeg python nodejs-lts git && pip install pillow edge-tts]";
+        if (code != 0 && usingBuiltInSh && (!"builtin".equals(runnerMode))) {
+            String woken = getActiveBridgeBaseUrlForWork();
+            if (!woken.isEmpty()) {
+                try {
+                    JSONObject bArgs = new JSONObject().put("command", cmd).put("cwd", reqCwd).put("timeout_sec", timeoutSec).put("background", false);
+                    JSONObject jRetry = bridgePostAt(woken, "/api/tools/run", new JSONObject().put("tool", "run_command").put("args", bArgs), Math.max(8000, timeoutSec * 1000));
+                    JSONObject resObj = (jRetry.has("result") && jRetry.optJSONObject("result") != null) ? jRetry.getJSONObject("result") : jRetry;
+                    if (resObj != null && (resObj.has("exit_code") || resObj.has("stdout") || resObj.has("output"))) {
+                        String comb = (resObj.optString("stdout", "") + (resObj.optString("stderr", "").isEmpty() ? "" : "\n" + resObj.optString("stderr", ""))).trim();
+                        if (!resObj.has("output") && !comb.isEmpty()) resObj.put("output", comb);
+                        resObj.put("command", cmd);
+                        resObj.put("runner", "termux_bridge");
+                        return resObj.toString();
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (outStr.contains("not found") || cmd.contains("python") || cmd.contains("pip") || cmd.contains("pkg") || cmd.contains("ffmpeg") || cmd.contains("npx")) {
+                outStr = (outStr.isEmpty() ? "" : (outStr + "\n"))
+                        + "[JarvisOS Shell Note: Built-in APK BusyBox has no python/pip/pkg/ffmpeg/node. Ensure Termux Bridge is running ('Bridge' pill green) for full Linux CLI access.]";
+            }
         }
         return new JSONObject().put("ok", code == 0).put("command", cmd).put("exit_code", code)
                 .put("cwd", newCwd).put("runner", usedRunner).put("output", outStr).toString();

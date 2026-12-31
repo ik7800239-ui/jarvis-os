@@ -3213,7 +3213,7 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
         self.assertIn("ffmpeg_video", eng_src)
         self.assertIn("subagentDepth", eng_src)
         db_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "JarvisDbHelper.java").read_text(encoding="utf-8")
-        self.assertIn("DB_VERSION = 22", db_src)
+        self.assertIn("DB_VERSION = 23", db_src)
 
         # 5. Parallel 10-agent Swarm (spawn_swarm + 3D interactive swarm room + 1-on-1 talk)
         from jarvis_os_core.tools import ToolExecutor
@@ -3278,6 +3278,34 @@ class V846WorkingKeysFlowBrainTests(unittest.TestCase):
                 te3.execute("create_video", {"prompt": "API cookies fallback explainer video", "research_first": False}, "tv1", "m", [])
                 te3.execute("create_video", {"prompt": "Goku vs Gojo realistic anime fight AI video", "research_first": False}, "tv2", "m", [])
             self.assertEqual(captured_modes, ["html_motion", "auto_cascade"])
+
+        # 7. Headless Colab Monaco automation + Unrestricted Direct Terminal access parity
+        cs_src = (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "content.js").read_text(encoding="utf-8")
+        bg_src = (repo / "android-app" / "assets" / "jarvis_gecko_ext" / "background.js").read_text(encoding="utf-8")
+        gb_src = (repo / "android-app" / "src" / "com" / "israil" / "jarvisos" / "GeckoBrowserEngine.java").read_text(encoding="utf-8")
+        self.assertIn("injectCodeIntoMonaco", cs_src)
+        self.assertIn("wrappedJSObject", cs_src)
+        self.assertIn("parseKeyCombo", cs_src)
+        self.assertIn("ctrlKey", cs_src)
+        self.assertIn('op === "colab_run"', cs_src)
+        self.assertIn("colab-run-button", cs_src)
+        self.assertIn('"colab_run"', bg_src)
+        self.assertIn('"colab_run".equals(op)', gb_src)
+
+        self.assertIn('DB_VERSION = 23', db_src)
+        self.assertIn('setDefaultSetting(db, "terminal_runner", "auto")', db_src)
+        self.assertIn('"auto".equals(req)', ma_src)
+        self.assertIn("boolean bypassRestricted", eng_src)
+        self.assertIn("usingBuiltInSh &&", eng_src)
+        self.assertIn("colab_run", eng_src)
+
+        from jarvis_os_core.tools import AutonomousBrowserController, CORE_TOOL_SCHEMAS
+        with tempfile.TemporaryDirectory() as tmp4:
+            bc = AutonomousBrowserController(state_dir=Path(tmp4))
+            b_schema = next(s for s in CORE_TOOL_SCHEMAS if s.get("name") == "browser_action")
+            self.assertIn("colab_run", b_schema["parameters"]["properties"]["op"]["enum"])
+            cr = bc.action("colab_run", text="print('ok')")
+            self.assertIsInstance(cr, dict)
 
 
 if __name__ == "__main__":

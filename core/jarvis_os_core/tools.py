@@ -467,6 +467,41 @@ class AutonomousBrowserController:
             snap = self.snapshot()
             snap["screenshot_note"] = "Desktop HTTP DOM fallback (visual screenshot available inside Android GeckoView / Playwright)"
             return snap
+        if op == "colab_run":
+            code_txt = str(script or text or "").strip()
+            target_url = str(url or self.url or "https://colab.research.google.com/#create=true").strip()
+            try:
+                import importlib.util
+                if importlib.util.find_spec("playwright"):
+                    from playwright.sync_api import sync_playwright  # type: ignore
+                    self.profile_dir.mkdir(parents=True, exist_ok=True)
+                    with sync_playwright() as pw:
+                        ctx = pw.chromium.launch_persistent_context(str(self.profile_dir), headless=True)
+                        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        pg.goto(target_url, timeout=30000)
+                        pg.wait_for_timeout(1500)
+                        u_now = pg.url.lower()
+                        if "accounts.google.com" in u_now or "signin" in u_now:
+                            ctx.close()
+                            return {"ok": False, "gate_detected": "login_required", "url": pg.url}
+                        if code_txt:
+                            ok_mon = pg.evaluate(
+                                """(c) => {
+                                    const ed = window.monaco && window.monaco.editor && window.monaco.editor.getEditors && window.monaco.editor.getEditors();
+                                    if (ed && ed.length) { const tgt = ed[ed.length - 1]; tgt.focus(); const m = tgt.getModel && tgt.getModel(); if (m) { m.setValue(c); return true; } }
+                                    return false;
+                                }""",
+                                code_txt,
+                            )
+                            if ok_mon:
+                                pg.keyboard.press("Control+Enter")
+                                pg.wait_for_timeout(1800)
+                        out_txt = pg.evaluate("() => Array.from(document.querySelectorAll('.output_area,.output_text')).map(x=>x.innerText).join('\\n').slice(-2000)")
+                        ctx.close()
+                        return {"ok": True, "colab_ran": True, "injected_chars": len(code_txt), "output_preview": out_txt, "url": target_url}
+            except Exception as exc:
+                return {"ok": False, "error": f"Playwright colab_run failed: {exc}", "url": target_url}
+            return {"ok": False, "needs_browser_or_tunnel": True, "url": target_url, "error": "Install playwright or use Android GeckoView browser_action(op='colab_run') / Colab 1-Cell MCP."}
         if op in ("press_key", "hover", "select_option"):
             return {"ok": True, "op": op, "ref": ref, "text": text, "url": self.url}
         if op == "login_visible":
@@ -728,11 +763,11 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "browser_action",
-        "description": "Autonomous self-controlling browser: open URL, snapshot DOM elements, click, type, submit, scroll, back, or get_text.",
+        "description": "Autonomous self-controlling browser: open URL, snapshot DOM elements, click, type, submit, press_key combos, colab_run (Monaco Colab cell runner), scroll, back, or get_text.",
         "parameters": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["open", "snapshot", "screenshot", "click", "type", "submit", "press_key", "hover", "select_option", "scroll", "back", "get_text", "eval", "wait_for", "cookies_dump", "clear_cookies", "list_profiles", "save_profile", "switch_profile", "new_profile", "delete_profile"]},
+                "op": {"type": "string", "enum": ["open", "snapshot", "screenshot", "click", "type", "submit", "press_key", "colab_run", "hover", "select_option", "scroll", "back", "get_text", "eval", "wait_for", "cookies_dump", "clear_cookies", "list_profiles", "save_profile", "switch_profile", "new_profile", "delete_profile"]},
                 "url": {"type": "string"},
                 "ref": {"type": "string"},
                 "text": {"type": "string"},

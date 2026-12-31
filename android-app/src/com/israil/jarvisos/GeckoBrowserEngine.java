@@ -878,7 +878,8 @@ public class GeckoBrowserEngine {
                     .put("text", text == null ? "" : text)
                     .put("script", script == null ? "" : script)
                     .put("targetUrl", targetUrl == null ? "" : targetUrl);
-            JSONObject res = callExtPort(cmd, 15000);
+            int domTimeoutMs = "colab_run".equals(op) ? 25000 : 15000;
+            JSONObject res = callExtPort(cmd, domTimeoutMs);
             res.put("headless_mode", !useVisible);
             if (!lastDownloadedPath.isEmpty()) res.put("last_download", lastDownloadedPath);
             return res.toString();

@@ -44,10 +44,15 @@
 
   function isVisible(el) {
     try {
+      const cls = String(el.className || "");
+      const isCodeSurface = cls.indexOf("monaco-editor") >= 0 || cls.indexOf("inputarea") >= 0
+        || cls.indexOf("cm-editor") >= 0 || cls.indexOf("CodeMirror") >= 0;
       const r = el.getBoundingClientRect();
-      if (!r || r.width < 2 || r.height < 2) return false;
+      if (!r) return false;
+      if (!isCodeSurface && (r.width < 2 || r.height < 2)) return false;
       const st = getComputedStyle(el);
-      if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") <= 0.02) return false;
+      if (!st || st.display === "none" || st.visibility === "hidden") return false;
+      if (!isCodeSurface && parseFloat(st.opacity || "1") <= 0.02) return false;
       if (r.bottom < -400 || r.top > window.innerHeight + 1200) return false;
       return true;
     } catch (_e) {
@@ -56,7 +61,7 @@
   }
 
   function snapshotDom() {
-    const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[role="textbox"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+    const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[role="textbox"],[role="radio"],[role="checkbox"],[role="switch"],md-filled-button,md-text-button,md-outlined-button,md-icon-button,md-radio,mwc-button,paper-icon-button,colab-run-button,.monaco-editor,.cm-editor,.CodeMirror,[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
     const raw = [];
     const seenEls = new Set();
     collectRoots().forEach(function (root) {
@@ -86,10 +91,12 @@
       const r = "e" + idx++;
       try { el.setAttribute("data-jref", r); } catch (_e) {}
       const rect = el.getBoundingClientRect();
-      const lbl = (el.innerText || el.textContent || el.value || el.placeholder || el.getAttribute("aria-label") || el.getAttribute("title") || el.name || "").replace(/\s+/g, " ").trim().slice(0, 90);
+      const isMonaco = el.classList && el.classList.contains("monaco-editor");
+      const monacoText = isMonaco ? ((el.querySelector(".view-lines") && el.querySelector(".view-lines").innerText) || "Monaco Code Cell") : "";
+      const lbl = (monacoText || el.innerText || el.textContent || el.value || el.placeholder || el.getAttribute("aria-label") || el.getAttribute("title") || el.name || "").replace(/\s+/g, " ").trim().slice(0, 90);
       els.push({
         ref: r,
-        tag: (el.tagName || "").toLowerCase(),
+        tag: isMonaco ? "monaco-editor" : (el.tagName || "").toLowerCase(),
         type: el.getAttribute("type") || "",
         role: el.getAttribute("role") || "",
         label: lbl,
@@ -183,7 +190,125 @@
     if (typeof el.click === "function") el.click();
   }
 
+  function injectCodeIntoMonaco(editorRoot, v) {
+    const monacoBox = (editorRoot && editorRoot.classList && editorRoot.classList.contains("monaco-editor"))
+      ? editorRoot
+      : (editorRoot && editorRoot.closest ? editorRoot.closest(".monaco-editor") : null);
+    const area = (monacoBox && monacoBox.querySelector("textarea.inputarea, textarea"))
+      || (editorRoot && editorRoot.tagName === "TEXTAREA" ? editorRoot : null);
+    try {
+      const viewLines = (monacoBox && monacoBox.querySelector(".view-lines")) || monacoBox;
+      if (viewLines) firePointerClick(viewLines);
+    } catch (_c) {}
+    if (area) {
+      try { area.focus(); } catch (_f) {}
+    }
+
+    // 1. Update page-world Monaco Editor instance directly (Firefox/Gecko Xray unwrap via wrappedJSObject)
+    try {
+      const pw = (typeof window !== "undefined" && window.wrappedJSObject) ? window.wrappedJSObject : window;
+      const monacoObj = pw && pw.monaco;
+      if (monacoObj && monacoObj.editor) {
+        const eds = typeof monacoObj.editor.getEditors === "function" ? monacoObj.editor.getEditors() : [];
+        let targetEd = null;
+        for (let i = 0; i < eds.length; i++) {
+          const dn = eds[i] && typeof eds[i].getDomNode === "function" ? eds[i].getDomNode() : null;
+          if (dn && (dn === monacoBox || (monacoBox && (monacoBox.contains(dn) || dn.contains(monacoBox))))) {
+            targetEd = eds[i];
+            break;
+          }
+        }
+        if (!targetEd && eds.length) {
+          targetEd = eds.find(function (e) { try { return e.hasTextFocus && e.hasTextFocus(); } catch (_x) { return false; } }) || eds[eds.length - 1];
+        }
+        if (targetEd) {
+          try { targetEd.focus(); } catch (_ef) {}
+          const model = typeof targetEd.getModel === "function" ? targetEd.getModel() : null;
+          if (model && typeof model.setValue === "function") {
+            model.setValue(v);
+            return true;
+          }
+          if (typeof targetEd.setValue === "function") {
+            targetEd.setValue(v);
+            return true;
+          }
+        }
+        const models = typeof monacoObj.editor.getModels === "function" ? monacoObj.editor.getModels() : [];
+        if (models.length) {
+          const allBoxes = Array.from(document.querySelectorAll(".monaco-editor"));
+          const bIdx = monacoBox ? Math.max(0, allBoxes.indexOf(monacoBox)) : models.length - 1;
+          const m = models[Math.min(bIdx, models.length - 1)] || models[models.length - 1];
+          if (m && typeof m.setValue === "function") {
+            m.setValue(v);
+            return true;
+          }
+        }
+      }
+    } catch (_xm) {}
+
+    // 2. Fallback via DataTransfer paste / execCommand on Monaco inputarea
+    if (area) {
+      try {
+        area.focus();
+        if (document.execCommand) {
+          document.execCommand("selectAll", false, null);
+          if (document.execCommand("insertText", false, v)) return true;
+        }
+      } catch (_ex) {}
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", v);
+        area.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        return true;
+      } catch (_cp) {}
+    }
+    return false;
+  }
+
+  function parseKeyCombo(comboRaw) {
+    const parts = String(comboRaw || "Enter").split("+").map(function (p) { return p.trim(); }).filter(Boolean);
+    const out = { key: "Enter", code: "Enter", keyCode: 13, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+    parts.forEach(function (part) {
+      const low = part.toLowerCase();
+      if (low === "ctrl" || low === "control") out.ctrlKey = true;
+      else if (low === "shift") out.shiftKey = true;
+      else if (low === "alt" || low === "option") out.altKey = true;
+      else if (low === "meta" || low === "cmd" || low === "command") out.metaKey = true;
+      else {
+        const cap = low === "enter" ? "Enter" : low === "escape" || low === "esc" ? "Escape" : low === "tab" ? "Tab"
+          : low === "backspace" ? "Backspace" : low === "arrowdown" ? "ArrowDown" : low === "arrowup" ? "ArrowUp"
+          : low === "space" ? " " : part;
+        out.key = cap;
+        out.code = cap === " " ? "Space" : (cap.length === 1 && /[a-z]/i.test(cap) ? "Key" + cap.toUpperCase() : cap);
+        out.keyCode = cap === "Enter" ? 13 : cap === "Escape" ? 27 : cap === "Tab" ? 9 : cap === "Backspace" ? 8
+          : cap === "ArrowDown" ? 40 : cap === "ArrowUp" ? 38 : cap === " " ? 32 : cap.toUpperCase().charCodeAt(0);
+      }
+    });
+    return out;
+  }
+
+  function dispatchKeyCombo(tgt, comboRaw) {
+    const ev = parseKeyCombo(comboRaw);
+    const el = tgt || document.activeElement || document.body;
+    ["keydown", "keypress", "keyup"].forEach(function (kEv) {
+      const init = {
+        key: ev.key, code: ev.code, keyCode: ev.keyCode, which: ev.keyCode,
+        ctrlKey: ev.ctrlKey, shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey,
+        bubbles: true, cancelable: true,
+      };
+      try { el.dispatchEvent(new KeyboardEvent(kEv, init)); } catch (_e1) {}
+      try { if (el !== document) document.dispatchEvent(new KeyboardEvent(kEv, init)); } catch (_e2) {}
+    });
+    return ev;
+  }
+
   function setInputValue(el, v, doSubmit) {
+    const isMonacoTarget = (el.classList && (el.classList.contains("monaco-editor") || el.classList.contains("inputarea")))
+      || (el.closest && el.closest(".monaco-editor"));
+    if (isMonacoTarget && injectCodeIntoMonaco(el, v)) {
+      if (doSubmit) dispatchKeyCombo(document.activeElement || el, "ctrl+enter");
+      return;
+    }
     el.focus();
     try {
       el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: v }));
@@ -255,13 +380,110 @@
         setTimeout(function () { resolve(snapshotDom()); }, 350);
       });
     }
+    if (op === "colab_run") {
+      const gate = detectGate();
+      if (gate) {
+        return Promise.resolve({ ok: false, gate_detected: gate, url: location.href, error: "Colab requires interactive sign-in or CAPTCHA first (" + gate + ")" });
+      }
+      const code = String(msg.script || text || "");
+      function findColabCells() {
+        const list = [];
+        const seen = new Set();
+        collectRoots().forEach(function (root) {
+          let found = [];
+          try { found = root.querySelectorAll(".cell.code, colab-cell.code, .monaco-editor"); } catch (_e) {}
+          for (let i = 0; i < found.length; i++) {
+            const c = found[i];
+            if (!seen.has(c)) { seen.add(c); list.push(c); }
+          }
+        });
+        return list;
+      }
+      function executeColabCell(cells) {
+        if (!cells.length) {
+          return Promise.resolve({ ok: false, url: location.href, error: "No Colab code cells found yet (page still loading or blocked)", snapshot: snapshotDom() });
+        }
+        let targetIdx = cells.length - 1;
+        const mCell = ref.match(/cell:(\d+)/i);
+        if (mCell) {
+          targetIdx = Math.max(0, Math.min(cells.length - 1, parseInt(mCell[1], 10)));
+        } else {
+          const foc = cells.findIndex(function (c) { return c.classList && c.classList.contains("focused"); });
+          if (foc >= 0) targetIdx = foc;
+        }
+        const cell = cells[targetIdx];
+        const edBox = (cell.classList && cell.classList.contains("monaco-editor"))
+          ? cell
+          : (cell.querySelector && cell.querySelector(".monaco-editor")) || cell;
+        let injected = true;
+        if (code) injected = injectCodeIntoMonaco(edBox, code);
+
+        // Locate Colab cell Run button across Shadow DOM or fall back to Ctrl+Enter
+        let runBtn = null;
+        const cellHost = (cell.closest && cell.closest(".cell, colab-cell")) || cell;
+        collectRoots().some(function (root) {
+          if (root === document || (cellHost && cellHost.contains && cellHost.contains(root.host || root))) {
+            const b = root.querySelector && root.querySelector('colab-run-button, .run-button, [aria-label*="Run cell"], [command="run-focused"]');
+            if (b && isVisible(b)) { runBtn = b; return true; }
+          }
+          return false;
+        });
+        if (runBtn) {
+          firePointerClick(runBtn);
+        } else {
+          const inp = (edBox && edBox.querySelector && edBox.querySelector("textarea.inputarea")) || document.activeElement || edBox;
+          dispatchKeyCombo(inp, "ctrl+enter");
+        }
+
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            let outText = "";
+            let rtText = "";
+            try {
+              const outs = [];
+              collectRoots().forEach(function (root) {
+                if (!root.querySelectorAll) return;
+                root.querySelectorAll(".output_area, .output_text, .output, colab-static-output-renderer").forEach(function (o) {
+                  const t = (o.innerText || o.textContent || "").trim();
+                  if (t) outs.push(t);
+                });
+                root.querySelectorAll('#connect, colab-connect-button, [aria-label*="RAM"], [aria-label*="GPU"]').forEach(function (rb) {
+                  const t = (rb.innerText || rb.getAttribute("aria-label") || "").trim();
+                  if (t && !rtText) rtText = t;
+                });
+              });
+              outText = outs.join("\n").slice(-2000);
+            } catch (_ro) {}
+            const snap = snapshotDom();
+            snap.ok = true;
+            snap.colab_ran = true;
+            snap.injected_ok = injected;
+            snap.injected_chars = code.length;
+            snap.cell_index = targetIdx;
+            snap.cell_count = cells.length;
+            snap.runtime_status = rtText;
+            snap.output_preview = outText;
+            resolve(snap);
+          }, 1400);
+        });
+      }
+
+      let cells = findColabCells();
+      if (!cells.length) {
+        const addBtn = findEl("#toolbar-add-code") || findEl("Add code") || findEl("New notebook") || findEl("+ Code");
+        if (addBtn) {
+          firePointerClick(addBtn);
+          return new Promise(function (resolve) {
+            setTimeout(function () { executeColabCell(findColabCells()).then(resolve); }, 900);
+          });
+        }
+      }
+      return executeColabCell(cells);
+    }
     if (op === "press_key") {
       const keyName = text || ref || "Enter";
       const tgt = (ref && findEl(ref)) || document.activeElement || document.body;
-      const kc = keyName === "Enter" ? 13 : keyName === "Escape" ? 27 : keyName === "Tab" ? 9 : keyName === "Backspace" ? 8 : keyName === "ArrowDown" ? 40 : keyName === "ArrowUp" ? 38 : 0;
-      ["keydown", "keypress", "keyup"].forEach(function (kEv) {
-        tgt.dispatchEvent(new KeyboardEvent(kEv, { key: keyName, code: keyName, keyCode: kc, which: kc, bubbles: true, cancelable: true }));
-      });
+      dispatchKeyCombo(tgt, keyName);
       return new Promise(function (resolve) {
         setTimeout(function () { resolve(snapshotDom()); }, 450);
       });
